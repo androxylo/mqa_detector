@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 androxylo
+
+[package]
+name = "mqd-match"
+description = "Audio fingerprinting, tag normalization, master grouping, and replacement recommendations"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["mqd-db/bundled-sqlite"]
+system-sqlite = ["mqd-db/system-sqlite"]
+
+[dependencies]
+mqd-core.workspace = true
+mqd-db = { path = "../mqd-db", default-features = false }
+rusty-chromaprint.workspace = true
+serde.workspace = true
+serde_json.workspace = true

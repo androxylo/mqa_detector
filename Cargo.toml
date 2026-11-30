@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 androxylo
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/mqd-core",
+    "crates/mqd-db",
+    "crates/mqd-match",
+    "crates/mqd-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["androxylo"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/androxylo/mqa_detector"
+
+[workspace.dependencies]
+mqd-core = { path = "crates/mqd-core" }
+flac-codec = "1.3"
+realfft = "3.4"
+rusqlite = { version = "0.32", default-features = false, features = ["modern_sqlite"] }
+rusty-chromaprint = "0.3"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.mqd-core]
+opt-level = 2

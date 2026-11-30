@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 androxylo
+
+[package]
+name = "mqd-cli"
+description = "Read-only FLAC library scanner for MQA, surround/matrix, dynamic range, and quality ranking"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mqa-detector"
+path = "src/main.rs"
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["mqd-db/bundled-sqlite", "mqd-match/bundled-sqlite"]
+system-sqlite = ["mqd-db/system-sqlite", "mqd-match/system-sqlite"]
+
+[dependencies]
+mqd-core.workspace = true
+mqd-db = { path = "../mqd-db", default-features = false }
+mqd-match = { path = "../mqd-match", default-features = false }
+clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+flac-codec.workspace = true
