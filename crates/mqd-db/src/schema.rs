@@ -7,23 +7,25 @@
 //! - Early bootstrap versions (`schema_version < MIN_MIGRATABLE_SCHEMA_VERSION`) may drop and
 //!   recreate the database cleanly rather than carrying throwaway prototype migrations.
 //! - Once settled (`schema_version >= MIN_MIGRATABLE_SCHEMA_VERSION`), every schema bump adds an
-//!   ordered transactional forward migration in [`run_forward_migrations`] preserving user data,
+//!   ordered transactional forward migration in [`FORWARD_MIGRATIONS`] preserving user data,
 //!   roots, and scan history, recorded in `schema_migrations`.
 //! - Opening a database created by a *newer* schema version (`stored > DB_SCHEMA_VERSION`) fails
 //!   safely with an actionable error instead of dropping or corrupting data.
-//! - Tables carry `extra_json` columns and EAV tables (`metrics`, `detections`, `tags`, `meta`)
-//!   so new detectors, metrics, and metadata fields rarely require DDL changes at all.
+//! - SQLite `PRAGMA application_id = 0x4D514431` (`"MQD1"`) guards against accidentally dropping
+//!   tables in an unrelated foreign database that happens to contain a `meta` table.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::queries::now_utc_rfc3339_and_epoch;
 
 /// Current SQLite schema version.
-pub const DB_SCHEMA_VERSION: u32 = 2;
+pub const DB_SCHEMA_VERSION: u32 = 4;
 
 /// Lowest schema version that migrates forward in place rather than dropping & recreating.
-/// Versions `< 2` (initial prototype v1) are recreated cleanly; v2+ migrate forward in place.
 pub const MIN_MIGRATABLE_SCHEMA_VERSION: u32 = 2;
+
+/// SQLite `PRAGMA application_id` marker (`"MQD1"` = `0x4D514431`).
+pub const MQD_APPLICATION_ID: i32 = 0x4D51_4431;
 
 /// Outcome returned by [`init_schema`] for diagnostics/logging.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,9 +34,10 @@ pub enum SchemaInitOutcome {
     UpToDate { version: u32 },
     RecreatedFromEarlyVersion { from_version: u32, to_version: u32 },
     MigratedForward { from_version: u32, to_version: u32 },
+    ReadOnly { version: u32 },
 }
 
-pub const SCHEMA_V2_SQL: &str = r#"
+pub const SCHEMA_LATEST_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -75,6 +78,7 @@ CREATE TABLE IF NOT EXISTS files (
     rel_path TEXT NOT NULL,
     size INTEGER NOT NULL,
     mtime INTEGER NOT NULL,
+    file_created_at INTEGER,
     file_sha256 TEXT NOT NULL,
     streaminfo_md5 TEXT,
     audio_md5 TEXT,
@@ -96,11 +100,11 @@ CREATE TABLE IF NOT EXISTS files (
     UNIQUE(root_id, rel_path)
 );
 
-CREATE INDEX IF NOT EXISTS idx_files_root_rel ON files(root_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(file_sha256);
 CREATE INDEX IF NOT EXISTS idx_files_streaminfo_md5 ON files(streaminfo_md5);
 CREATE INDEX IF NOT EXISTS idx_files_code_ver ON files(detector_version, code_checksum);
 CREATE INDEX IF NOT EXISTS idx_files_analyzed_epoch ON files(analyzed_at_epoch);
+CREATE INDEX IF NOT EXISTS idx_files_created_at ON files(file_created_at);
 
 CREATE TABLE IF NOT EXISTS tags (
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -168,6 +172,7 @@ CREATE TABLE IF NOT EXISTS recording_members (
     master_group INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (recording_id, file_id)
 );
+CREATE INDEX IF NOT EXISTS idx_rec_members_file ON recording_members(file_id);
 
 CREATE TABLE IF NOT EXISTS recommendations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -182,6 +187,7 @@ CREATE TABLE IF NOT EXISTS recommendations (
     extra_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_rec_current ON recommendations(current_file_id);
+CREATE INDEX IF NOT EXISTS idx_rec_candidate ON recommendations(candidate_file_id);
 "#;
 
 const DROP_ALL_TABLES_SQL: &str = r#"
@@ -202,14 +208,10 @@ DROP TABLE IF EXISTS meta;
 PRAGMA foreign_keys = ON;
 "#;
 
-pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
-    conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;",
-    )
-    .map_err(|e| format!("failed to configure SQLite PRAGMAs: {e}"))?;
+/// Verify an existing database opened strictly read-only without mutating anything.
+pub fn verify_readonly_schema(conn: &Connection) -> Result<SchemaInitOutcome, String> {
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| format!("failed to configure read-only PRAGMA: {e}"))?;
 
     let meta_exists: bool = conn
         .query_row(
@@ -220,10 +222,75 @@ pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
         .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
 
     if !meta_exists {
-        create_fresh_v2(conn)?;
+        return Err("database is not initialized (missing 'meta' table); run `mqa-detector scan` first".into());
+    }
+
+    let stored_ver: u32 = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to read meta.schema_version: {e}"))?
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| "database is missing a valid 'schema_version' entry".to_string())?;
+
+    if stored_ver > DB_SCHEMA_VERSION {
+        return Err(format!(
+            "database schema version {stored_ver} is newer than this binary supports (v{DB_SCHEMA_VERSION})"
+        ));
+    }
+    if stored_ver < DB_SCHEMA_VERSION {
+        return Err(format!(
+            "database schema version {stored_ver} requires migration to v{DB_SCHEMA_VERSION}; run a write command (e.g. `mqa-detector scan` or `rank`) first"
+        ));
+    }
+
+    Ok(SchemaInitOutcome::ReadOnly { version: stored_ver })
+}
+
+pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(|e| format!("failed to configure SQLite PRAGMAs: {e}"))?;
+
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
+
+    if table_count == 0 {
+        create_fresh_latest(conn)?;
         return Ok(SchemaInitOutcome::CreatedFresh {
             version: DB_SCHEMA_VERSION,
         });
+    }
+
+    let app_id: i32 = conn
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    let meta_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
+
+    if !meta_exists {
+        return Err(
+            "refusing to overwrite a non-empty SQLite database that was not created by mqa_detector"
+                .into(),
+        );
     }
 
     let stored_ver: Option<u32> = conn
@@ -236,11 +303,23 @@ pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
         .map_err(|e| format!("failed to read meta.schema_version: {e}"))?
         .and_then(|s| s.parse::<u32>().ok());
 
+    // Guard foreign DBs: if application_id is set to some other app, OR schema_version is absent
+    // and application_id != MQD_APPLICATION_ID, refuse to drop tables.
+    if app_id != 0 && app_id != MQD_APPLICATION_ID {
+        return Err(format!(
+            "refusing to open foreign SQLite database (application_id=0x{app_id:08X}, expected 0x{MQD_APPLICATION_ID:08X})"
+        ));
+    }
     let Some(cur_ver) = stored_ver else {
-        // Corrupt or unversioned early DB -> recreate cleanly.
+        if app_id != MQD_APPLICATION_ID {
+            return Err(
+                "refusing to overwrite foreign SQLite database with 'meta' table but no mqa_detector schema_version"
+                    .into(),
+            );
+        }
         conn.execute_batch(DROP_ALL_TABLES_SQL)
             .map_err(|e| format!("failed to drop unversioned DB: {e}"))?;
-        create_fresh_v2(conn)?;
+        create_fresh_latest(conn)?;
         return Ok(SchemaInitOutcome::RecreatedFromEarlyVersion {
             from_version: 0,
             to_version: DB_SCHEMA_VERSION,
@@ -254,24 +333,24 @@ pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
     }
 
     if cur_ver == DB_SCHEMA_VERSION {
-        // Ensure any new idempotent indexes exist without touching data.
-        conn.execute_batch(SCHEMA_V2_SQL)
+        conn.execute_batch(SCHEMA_LATEST_SQL)
             .map_err(|e| format!("failed to verify schema v{DB_SCHEMA_VERSION}: {e}"))?;
+        if app_id == 0 {
+            let _ = conn.execute_batch(&format!("PRAGMA application_id = {MQD_APPLICATION_ID};"));
+        }
         return Ok(SchemaInitOutcome::UpToDate { version: cur_ver });
     }
 
     if cur_ver < MIN_MIGRATABLE_SCHEMA_VERSION {
-        // Early bootstrap version: dropping and recreating is explicitly allowed.
         conn.execute_batch(DROP_ALL_TABLES_SQL)
             .map_err(|e| format!("failed to drop early schema v{cur_ver}: {e}"))?;
-        create_fresh_v2(conn)?;
+        create_fresh_latest(conn)?;
         return Ok(SchemaInitOutcome::RecreatedFromEarlyVersion {
             from_version: cur_ver,
             to_version: DB_SCHEMA_VERSION,
         });
     }
 
-    // Settled version (cur_ver >= MIN_MIGRATABLE_SCHEMA_VERSION): run forward migrations in place.
     run_forward_migrations(conn, cur_ver, DB_SCHEMA_VERSION)?;
     Ok(SchemaInitOutcome::MigratedForward {
         from_version: cur_ver,
@@ -279,12 +358,12 @@ pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
     })
 }
 
-fn create_fresh_v2(conn: &mut Connection) -> Result<(), String> {
+fn create_fresh_latest(conn: &mut Connection) -> Result<(), String> {
     let (now_str, _) = now_utc_rfc3339_and_epoch();
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("failed to start schema creation tx: {e}"))?;
-    tx.execute_batch(SCHEMA_V2_SQL)
+    tx.execute_batch(SCHEMA_LATEST_SQL)
         .map_err(|e| format!("failed to apply schema v{DB_SCHEMA_VERSION}: {e}"))?;
     tx.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
@@ -306,23 +385,44 @@ fn create_fresh_v2(conn: &mut Connection) -> Result<(), String> {
          VALUES (?1, ?2, ?3)",
         params![
             DB_SCHEMA_VERSION,
-            "Extensible v2 baseline with extra_json columns, weights_hash, run mode, and migration audit",
+            "Extensible v3 schema with FK cascade indexes, extra_json columns, weights_hash, and application_id",
             now_str
         ],
     )
     .map_err(|e| format!("{e}"))?;
     tx.commit()
         .map_err(|e| format!("failed to commit schema creation: {e}"))?;
+    let _ = conn.execute_batch(&format!("PRAGMA application_id = {MQD_APPLICATION_ID};"));
     Ok(())
 }
 
 type MigrationStep = (u32, &'static str, fn(&rusqlite::Transaction<'_>) -> Result<(), String>);
 
 /// Ordered transactional forward migration steps for settled schema versions (`>= v2`).
-/// Each entry upgrades `from_version -> from_version + 1` in place without dropping user data.
 const FORWARD_MIGRATIONS: &[MigrationStep] = &[
-    // Example for future v2 -> v3:
-    // (2, "Add album_groups table", |tx| { tx.execute_batch("...").map_err(|e| e.to_string()) }),
+    (
+        2,
+        "Add FK cascade indexes on recommendations(candidate_file_id) and recording_members(file_id); drop duplicate idx_files_root_rel",
+        |tx| {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_rec_candidate ON recommendations(candidate_file_id);
+                 CREATE INDEX IF NOT EXISTS idx_rec_members_file ON recording_members(file_id);
+                 DROP INDEX IF EXISTS idx_files_root_rel;",
+            )
+            .map_err(|e| format!("v2->v3 DDL failed: {e}"))
+        },
+    ),
+    (
+        3,
+        "Add files.file_created_at column (OS file creation timestamp) and index for date-cohort trend analysis",
+        |tx| {
+            tx.execute_batch(
+                "ALTER TABLE files ADD COLUMN file_created_at INTEGER;
+                 CREATE INDEX IF NOT EXISTS idx_files_created_at ON files(file_created_at);",
+            )
+            .map_err(|e| format!("v3->v4 DDL failed: {e}"))
+        },
+    ),
 ];
 
 fn run_forward_migrations(
@@ -340,7 +440,7 @@ fn run_forward_migrations(
         };
         let (now_str, _) = now_utc_rfc3339_and_epoch();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("failed to start migration v{ver}->v{next}: {e}"))?;
         apply_fn(&tx)?;
         tx.execute(
@@ -363,5 +463,6 @@ fn run_forward_migrations(
             .map_err(|e| format!("failed to commit migration v{ver}->v{next}: {e}"))?;
         ver = next;
     }
+    let _ = conn.execute_batch(&format!("PRAGMA application_id = {MQD_APPLICATION_ID};"));
     Ok(())
 }

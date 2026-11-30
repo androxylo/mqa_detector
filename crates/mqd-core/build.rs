@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Build script that computes a deterministic SHA-256 checksum over all Rust source files
-//! in `crates/mqd-core/src` (plus `Cargo.toml`).
-//!
-//! This checksum (`MQD_CODE_CHECKSUM`) is stored on every analyzed track row in SQLite so
-//! that ANY change to detector math, thresholds, or decoding automatically marks previous
-//! records as stale and triggers purging on the next scan or `purge` command.
+//! Build script computing a deterministic SHA-256 checksum (`MQD_CODE_CHECKSUM`) over all
+//! detector/decoder source files in `crates/mqd-core/src`, `crates/mqd-core/Cargo.toml`,
+//! and the locked codec/FFT dependency versions in the workspace `Cargo.lock`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,12 +24,24 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn update_normalized(hasher: &mut Sha256, bytes: &[u8]) {
+    for &b in bytes {
+        if b != b'\r' {
+            hasher.update([b]);
+        }
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let src_dir = manifest_dir.join("src");
+    let workspace_lock = manifest_dir.join("..").join("..").join("Cargo.lock");
 
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    if workspace_lock.exists() {
+        println!("cargo:rerun-if-changed={}", workspace_lock.display());
+    }
 
     let mut files = Vec::new();
     collect_rs_files(&src_dir, &mut files);
@@ -41,8 +50,32 @@ fn main() {
     let mut hasher = Sha256::new();
     if let Ok(cargo_toml) = fs::read(manifest_dir.join("Cargo.toml")) {
         hasher.update(b"Cargo.toml\0");
-        hasher.update(&cargo_toml);
+        update_normalized(&mut hasher, &cargo_toml);
         hasher.update(b"\0");
+    }
+
+    // Hash locked versions of core DSP/codec dependencies so upgrading flac-codec/realfft
+    // also invalidates stale database records automatically.
+    if let Ok(lock_txt) = fs::read_to_string(&workspace_lock) {
+        hasher.update(b"deps\0");
+        for block in lock_txt.split("[[package]]") {
+            let mut name = "";
+            let mut ver = "";
+            for line in block.lines() {
+                let t = line.trim();
+                if let Some(n) = t.strip_prefix("name = ") {
+                    name = n.trim_matches('"');
+                } else if let Some(v) = t.strip_prefix("version = ") {
+                    ver = v.trim_matches('"');
+                }
+            }
+            if matches!(name, "flac-codec" | "realfft" | "rustfft") {
+                hasher.update(name.as_bytes());
+                hasher.update(b"=");
+                hasher.update(ver.as_bytes());
+                hasher.update(b"\0");
+            }
+        }
     }
 
     for path in &files {
@@ -55,9 +88,7 @@ fn main() {
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
         if let Ok(bytes) = fs::read(path) {
-            // Normalize CRLF -> LF so Windows and Unix builds produce identical code checksums.
-            let normalized: Vec<u8> = bytes.into_iter().filter(|&b| b != b'\r').collect();
-            hasher.update(&normalized);
+            update_normalized(&mut hasher, &bytes);
             hasher.update(b"\0");
         }
     }

@@ -72,6 +72,9 @@ impl DetectionRecord {
 pub struct FileIdentity {
     pub size: u64,
     pub mtime: i64,
+    /// OS filesystem creation timestamp (Unix seconds UTC, e.g. NTFS birthtime), if available.
+    #[serde(default)]
+    pub created_at: Option<i64>,
     /// Full-file SHA-256 lowercase hex digest (64 chars).
     pub file_sha256: String,
     /// FNV-1a 128-bit lowercase hex digest of the first 4 KiB (32 chars).

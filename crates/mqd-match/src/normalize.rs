@@ -4,18 +4,19 @@
 //! Tag normalization for artist/title matching across different pressings & remasters.
 
 /// Normalize an artist or track title string:
-/// - lowercases ASCII
-/// - strips parenthetical/bracketed edition/remaster tags (e.g. `(2011 Remaster)`, `[MQA]`, `(Deluxe)`)
-/// - removes trailing `- Remastered ...` suffixes
-/// - folds common accented Latin characters and collapses punctuation/whitespace.
+/// - full Unicode lowercasing (M13: handles Cyrillic, Greek, Turkish, etc.)
+/// - folds Latin diacritics and ligatures (`ß` -> `ss`, `æ` -> `ae`, `œ` -> `oe`, `ł` -> `l`, etc.)
+/// - strips parenthetical/bracketed edition/remaster tags using whole-word/phrase matching
+///   so real titles like `(Atmosphere)` are preserved while `(Dolby Atmos)` / `(2011 Remaster)` are stripped
+/// - removes trailing `- Remastered ...` suffixes and collapses punctuation/whitespace.
 pub fn normalize_tag_text(raw: &str) -> String {
-    let folded = fold_basic_diacritics(raw);
-    let lower = folded.to_ascii_lowercase();
+    let lower = raw.to_lowercase();
+    let folded = fold_diacritics_and_ligatures(&lower);
 
     // Remove parenthetical/bracketed remaster/edition noise
-    let no_parens = strip_edition_brackets(&lower);
+    let no_parens = strip_edition_brackets(&folded);
 
-    // Strip trailing "- remaster..." or "- mono" / "- stereo" suffixes
+    // Strip trailing "- remaster..." or "- mono mix" / "- stereo mix" suffixes
     let cut = if let Some((head, tail)) = no_parens.rsplit_once(" - ") {
         if is_edition_noise(tail) {
             head
@@ -47,13 +48,15 @@ fn strip_edition_brackets(s: &str) -> String {
         if c == '(' || c == '[' {
             let close = if c == '(' { ')' } else { ']' };
             let mut inner = String::new();
+            let mut closed = false;
             for nc in chars.by_ref() {
                 if nc == close {
+                    closed = true;
                     break;
                 }
                 inner.push(nc);
             }
-            if !is_edition_noise(&inner) {
+            if !closed || !is_edition_noise(&inner) {
                 out.push(' ');
                 out.push_str(&inner);
                 out.push(' ');
@@ -65,9 +68,15 @@ fn strip_edition_brackets(s: &str) -> String {
     out
 }
 
+/// M13: Match edition/remaster noise strictly on whole word or whole phrase boundaries
+/// so substrings inside unrelated words (e.g. "atmos" in "(Atmosphere)") are NOT stripped.
 fn is_edition_noise(s: &str) -> bool {
-    let t = s.trim();
-    const KEYWORDS: &[&str] = &[
+    let tokens: Vec<String> = tokenize_alnum(s);
+    if tokens.is_empty() {
+        return false;
+    }
+
+    const SINGLE_WORDS: &[&str] = &[
         "remaster",
         "remastered",
         "deluxe",
@@ -75,37 +84,81 @@ fn is_edition_noise(s: &str) -> bool {
         "anniversary",
         "edition",
         "mqa",
-        "hi-res",
         "hires",
         "24bit",
-        "24-bit",
         "hdcd",
         "sacd",
         "atmos",
         "spatial",
-        "stereo mix",
-        "mono mix",
-        "bonus track",
-        "album version",
     ];
-    KEYWORDS.iter().any(|kw| t.contains(kw))
+    if tokens
+        .iter()
+        .any(|tok| SINGLE_WORDS.contains(&tok.as_str()))
+    {
+        return true;
+    }
+
+    const PHRASES: &[&[&str]] = &[
+        &["hi", "res"],
+        &["24", "bit"],
+        &["stereo", "mix"],
+        &["mono", "mix"],
+        &["bonus", "track"],
+        &["album", "version"],
+    ];
+    for phrase in PHRASES {
+        if tokens.len() >= phrase.len()
+            && tokens
+                .windows(phrase.len())
+                .any(|w| w.iter().zip(*phrase).all(|(a, b)| a == b))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
-fn fold_basic_diacritics(s: &str) -> String {
+fn tokenize_alnum(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn fold_diacritics_and_ligatures(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        let mapped = match c {
-            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
-            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
-            'ñ' | 'Ñ' => 'n',
-            'ç' | 'Ç' => 'c',
-            'ý' | 'ÿ' | 'Ý' => 'y',
-            _ => c,
-        };
-        out.push(mapped);
+        match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+            'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+            'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'ŏ' | 'ő' => out.push('o'),
+            'ú' | 'ù' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => out.push('u'),
+            'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+            'ý' | 'ÿ' | 'ŷ' => out.push('y'),
+            'ł' | 'ļ' | 'ĺ' | 'ŀ' => out.push('l'),
+            'ś' | 'ŝ' | 'ş' | 'š' => out.push('s'),
+            'ź' | 'ż' | 'ž' => out.push('z'),
+            'ŕ' | 'ŗ' | 'ř' => out.push('r'),
+            'ď' | 'đ' => out.push('d'),
+            'ţ' | 'ť' | 'ŧ' => out.push('t'),
+            'ğ' | 'ĝ' | 'ġ' | 'ģ' => out.push('g'),
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            _ => out.push(c),
+        }
     }
     out
 }
@@ -171,13 +224,27 @@ mod tests {
             normalize_tag_text("Étoile (2011 Remastered Version)"),
             "etoile"
         );
+        assert_eq!(normalize_tag_text("Time - 2023 Remaster"), "time");
+        assert_eq!(normalize_tag_text("Pink Floyd [MQA Studio]"), "pink floyd");
+    }
+
+    #[test]
+    fn preserves_non_noise_parentheticals_like_atmosphere_m13() {
         assert_eq!(
-            normalize_tag_text("Time - 2023 Remaster"),
-            "time"
+            normalize_tag_text("Interlude (Atmosphere)"),
+            "interlude atmosphere"
         );
         assert_eq!(
-            normalize_tag_text("Pink Floyd [MQA Studio]"),
-            "pink floyd"
+            normalize_tag_text("Interlude (Dolby Atmos Mix)"),
+            "interlude"
         );
+        assert_eq!(normalize_tag_text("Song (24-Bit Hi-Res)"), "song");
+    }
+
+    #[test]
+    fn folds_unicode_case_and_extended_latin_ligatures_m13() {
+        assert_eq!(normalize_tag_text("Łódź Straße Cœur Æther"), "lodz strasse coeur aether");
+        assert_eq!(normalize_tag_text("Чайковский"), "чайковский");
+        assert_eq!(normalize_tag_text("Dvořák"), "dvorak");
     }
 }

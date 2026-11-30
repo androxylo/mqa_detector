@@ -42,6 +42,13 @@ impl FlacStreamReader<BufReader<File>> {
     }
 }
 
+/// Fast header-only FLAC metadata read (STREAMINFO + VorbisComment + Cuesheet) without decoding
+/// any audio frames; used by the scanner's STREAMINFO MD5 retag/move fast path (M8).
+pub fn read_flac_header_only(path: &Path) -> Result<FlacHeaderInfo, String> {
+    let reader = FlacStreamReader::open(path)?;
+    Ok(reader.header().clone())
+}
+
 impl<R: Read> FlacStreamReader<R> {
     pub fn from_reader(reader: R) -> Result<Self, String> {
         let frames = FrameIterator::new(reader).map_err(|e| format!("{e}"))?;

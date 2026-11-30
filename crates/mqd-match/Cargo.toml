@@ -18,6 +18,7 @@ system-sqlite = ["mqd-db/system-sqlite"]
 [dependencies]
 mqd-core.workspace = true
 mqd-db = { path = "../mqd-db", default-features = false }
+rayon.workspace = true
 rusty-chromaprint.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Report generation in Table, CSV, JSON, and standalone HTML formats.
+//! Report generation in Table, CSV (with formula-injection neutralization), JSON, and HTML formats.
 
 use mqd_core::RANKING_VERSION;
 use mqd_core::types::DetectorVerdict;
@@ -28,6 +28,7 @@ pub enum ReportFilter {
 #[derive(Debug, Serialize)]
 struct ReportRow {
     role: String,
+    root_path: String,
     rel_path: String,
     format: String,
     dr: Option<f64>,
@@ -66,8 +67,12 @@ pub fn render_report(
 
         let keep = match filter {
             ReportFilter::All => true,
-            ReportFilter::Flagged => !flags.is_empty() || view.score.as_ref().is_some_and(|s| s.score < 70.0),
-            ReportFilter::Mqa => flags.iter().any(|fl| fl == "mqa_signal" || fl == "mqa_tag"),
+            ReportFilter::Flagged => {
+                !flags.is_empty() || view.score.as_ref().is_some_and(|s| s.score < 70.0)
+            }
+            ReportFilter::Mqa => flags
+                .iter()
+                .any(|fl| fl == "mqa_signal" || fl == "mqa_tag"),
             ReportFilter::Replace => unreachable!(),
         };
         if !keep {
@@ -85,15 +90,22 @@ pub fn render_report(
             .map(|s| s.explanation.clone())
             .unwrap_or_default();
 
-        rows.push(ReportRow {
-            role: view.file.root_role.as_str().to_string(),
-            rel_path: view.file.rel_path,
-            format: format!(
+        let fmt_str = if view.file.status == "ok" {
+            format!(
                 "{}ch {}/{:.1}k",
                 view.file.channels,
                 view.file.bits_per_sample,
                 f64::from(view.file.sample_rate) / 1000.0
-            ),
+            )
+        } else {
+            "error".to_string()
+        };
+
+        rows.push(ReportRow {
+            role: view.file.root_role.as_str().to_string(),
+            root_path: view.file.root_path,
+            rel_path: view.file.rel_path,
+            format: fmt_str,
             dr: view.metrics.get("dr").copied(),
             lufs_i: view.metrics.get("lufs_i").copied(),
             score: view.score.as_ref().map(|s| s.score),
@@ -112,12 +124,13 @@ pub fn render_report(
         }
         ReportFormat::Csv => {
             let mut out = String::from(
-                "role,rel_path,format,dr,lufs_i,score,grade,flags,explanation,analyzed_at,file_sha256,code_checksum\n",
+                "role,root_path,rel_path,format,dr,lufs_i,score,grade,flags,explanation,analyzed_at,file_sha256,code_checksum\n",
             );
             for r in &rows {
                 out.push_str(&format!(
-                    "{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                     csv_escape(&r.role),
+                    csv_escape(&r.root_path),
                     csv_escape(&r.rel_path),
                     csv_escape(&r.format),
                     r.dr.map(|v| format!("{v:.1}")).unwrap_or_default(),
@@ -145,8 +158,14 @@ pub fn render_report(
                 "-".repeat(100)
             );
             for r in &rows {
-                let dr_s = r.dr.map(|v| format!("{v:>4.1}")).unwrap_or_else(|| "   -".into());
-                let sc_s = r.score.map(|v| format!("{v:>5.1}")).unwrap_or_else(|| "    -".into());
+                let dr_s = r
+                    .dr
+                    .map(|v| format!("{v:>4.1}"))
+                    .unwrap_or_else(|| "   -".into());
+                let sc_s = r
+                    .score
+                    .map(|v| format!("{v:>5.1}"))
+                    .unwrap_or_else(|| "    -".into());
                 let track = truncate_left(&r.rel_path, 36);
                 out.push_str(&format!(
                     "{:<5} {} {} {:<13} {:<36} {}\n",
@@ -162,19 +181,45 @@ pub fn render_report(
     }
 }
 
-fn render_recommendations(recs: &[RecommendationRow], format: ReportFormat) -> Result<String, String> {
+fn master_label(same_master: Option<bool>) -> &'static str {
+    match same_master {
+        Some(true) => "same",
+        Some(false) => "remaster",
+        None => "unknown",
+    }
+}
+
+fn level_label(r: &RecommendationRow) -> &'static str {
+    if r.album_level {
+        if r.partial_album {
+            "PARTIAL"
+        } else {
+            "ALBUM"
+        }
+    } else {
+        "TRACK"
+    }
+}
+
+fn render_recommendations(
+    recs: &[RecommendationRow],
+    format: ReportFormat,
+) -> Result<String, String> {
     match format {
         ReportFormat::Json => {
             serde_json::to_string_pretty(recs).map_err(|e| format!("JSON serialize error: {e}"))
         }
         ReportFormat::Csv => {
-            let mut out = String::from("album_level,delta,same_master,current_path,candidate_path,reason\n");
+            let mut out = String::from(
+                "album_level,partial_album,delta,same_master,current_path,candidate_path,reason\n",
+            );
             for r in recs {
                 out.push_str(&format!(
-                    "{},{:.1},{},{},{},{}\n",
+                    "{},{},{:.1},{},{},{},{}\n",
                     r.album_level,
+                    r.partial_album,
                     r.delta,
-                    r.same_master,
+                    master_label(r.same_master),
                     csv_escape(&r.current_path),
                     csv_escape(&r.candidate_path),
                     csv_escape(&r.reason),
@@ -184,7 +229,7 @@ fn render_recommendations(recs: &[RecommendationRow], format: ReportFormat) -> R
         }
         ReportFormat::Table => {
             let mut out = format!(
-                "{:<6} {:>6} {:<11} {}\n{}\n",
+                "{:<8} {:>6} {:<10} {}\n{}\n",
                 "LEVEL",
                 "DELTA",
                 "MASTER",
@@ -193,10 +238,10 @@ fn render_recommendations(recs: &[RecommendationRow], format: ReportFormat) -> R
             );
             for r in recs {
                 out.push_str(&format!(
-                    "{:<6} {:>+6.1} {:<11} {}\n       current:   {}\n       candidate: {}\n",
-                    if r.album_level { "ALBUM" } else { "TRACK" },
+                    "{:<8} {:>+6.1} {:<10} {}\n         current:   {}\n         candidate: {}\n",
+                    level_label(r),
                     r.delta,
-                    if r.same_master { "same" } else { "remaster" },
+                    master_label(r.same_master),
                     r.reason,
                     r.current_path,
                     r.candidate_path
@@ -218,9 +263,9 @@ fn render_recommendations(recs: &[RecommendationRow], format: ReportFormat) -> R
             for r in recs {
                 body.push_str(&format!(
                     "<tr><td>{}</td><td>{:+.1}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    if r.album_level { "Album" } else { "Track" },
+                    level_label(r),
                     r.delta,
-                    if r.same_master { "Same" } else { "Different" },
+                    master_label(r.same_master),
                     html_escape(&r.current_path),
                     html_escape(&r.candidate_path),
                     html_escape(&r.reason),
@@ -244,8 +289,14 @@ fn render_html_files(rows: &[ReportRow]) -> String {
          <th>Track</th><th>Explanation</th><th>Analyzed (UTC)</th><th>SHA-256</th></tr></thead><tbody>",
     );
     for r in rows {
-        let dr_s = r.dr.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
-        let sc_s = r.score.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+        let dr_s = r
+            .dr
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "-".into());
+        let sc_s = r
+            .score
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "-".into());
         let sha_short = &r.file_sha256[..r.file_sha256.len().min(12)];
         out.push_str(&format!(
             "<tr><td class='g{}'>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
@@ -274,19 +325,29 @@ fn positive_flags(view: &FullFileView) -> Vec<String> {
         .collect()
 }
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+/// Escape CSV string cell AND neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
+pub fn csv_escape(s: &str) -> String {
+    let neutralized = match s.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{s}"),
+        _ => s.to_string(),
+    };
+    if neutralized.contains(',')
+        || neutralized.contains('"')
+        || neutralized.contains('\n')
+        || neutralized.contains('\r')
+    {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
     } else {
-        s.to_string()
+        neutralized
     }
 }
 
-fn html_escape(s: &str) -> String {
+pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn truncate_left(s: &str, max_chars: usize) -> String {
@@ -297,5 +358,28 @@ fn truncate_left(s: &str, max_chars: usize) -> String {
         let keep = max_chars.saturating_sub(1);
         let tail: String = chars[chars.len() - keep..].iter().collect();
         format!("…{tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_escape_neutralizes_formula_injection() {
+        assert_eq!(csv_escape("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_escape("+1+2"), "'+1+2");
+        assert_eq!(csv_escape("-weird"), "'-weird");
+        assert_eq!(csv_escape("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(csv_escape("=a,b"), "\"'=a,b\"");
+        assert_eq!(csv_escape("normal track.flac"), "normal track.flac");
+    }
+
+    #[test]
+    fn html_escape_escapes_single_quotes() {
+        assert_eq!(
+            html_escape("<script>'alert'</script>"),
+            "&lt;script&gt;&#39;alert&#39;&lt;/script&gt;"
+        );
     }
 }

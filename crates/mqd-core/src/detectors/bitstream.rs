@@ -7,7 +7,7 @@
 //!
 //! Because raw 32-bit patterns such as `0xFE7F_0180` (`-385`, `+384` in signed 16-bit PCM)
 //! occur routinely at zero crossings in ordinary music, confirmation requires **exact periodic
-//! frame-stride repetition** (`>= 2` identical inter-sync intervals in `512..=32768` words,
+//! frame-stride repetition** (`>= 2` identical inter-sync intervals in `256..=32768` words,
 //! i.e. 3+ evenly spaced sync frames) at a valid PCM carrier rate (`<= 48 kHz`).
 
 use serde_json::json;
@@ -29,19 +29,23 @@ struct PeriodicTracker {
 }
 
 impl PeriodicTracker {
-    fn record_hit(&mut self, pos: u64) {
+    /// Returns `true` when this hit matched the previous inter-sync stride.
+    fn record_hit(&mut self, pos: u64) -> bool {
         self.total_hits += 1;
+        let mut matched = false;
         if let Some(prev) = self.last_pos {
             let stride = pos.saturating_sub(prev);
             if (MIN_FRAME_STRIDE_WORDS..=MAX_FRAME_STRIDE_WORDS).contains(&stride) {
                 if self.last_stride == Some(stride) {
                     self.periodic_matches += 1;
                     self.confirmed_stride = Some(stride);
+                    matched = true;
                 }
                 self.last_stride = Some(stride);
             }
         }
         self.last_pos = Some(pos);
+        matched
     }
 }
 
@@ -104,15 +108,21 @@ impl BitstreamDetector {
             if pos >= 2 {
                 let low32 = (self.word_reg & 0xFFFF_FFFF) as u32;
                 match low32 {
-                    0x7FFE_8001 => self.dts_16be.record_hit(pos),
-                    0xFE7F_0180 => self.dts_16le.record_hit(pos),
+                    0x7FFE_8001 => {
+                        self.dts_16be.record_hit(pos);
+                    }
+                    0xFE7F_0180 => {
+                        self.dts_16le.record_hit(pos);
+                    }
                     0xF872_4E1F => {
-                        self.iec_be.record_hit(pos);
-                        self.expect_iec_pc = Some(true);
+                        if self.iec_be.record_hit(pos) {
+                            self.expect_iec_pc = Some(true);
+                        }
                     }
                     0x72F8_1F4E => {
-                        self.iec_le.record_hit(pos);
-                        self.expect_iec_pc = Some(false);
+                        if self.iec_le.record_hit(pos) {
+                            self.expect_iec_pc = Some(false);
+                        }
                     }
                     _ => {}
                 }

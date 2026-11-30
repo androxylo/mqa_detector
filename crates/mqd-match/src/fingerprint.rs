@@ -9,6 +9,10 @@ use rusty_chromaprint::{Configuration, Fingerprinter};
 
 pub const CHROMAPRINT_ALGO: &str = "chromaprint_v2";
 
+/// Approximate Chromaprint v2 (`preset_test2`) subfingerprint frame rate in Hz
+/// (`11025 Hz / 1365-sample hop ≈ 8.0769 frames/sec`).
+pub const CHROMAPRINT_FRAME_RATE_HZ: f64 = (CHROMAPRINT_SAMPLE_RATE as f64) / 1365.0;
+
 /// Compute raw Chromaprint v2 subfingerprints from 11,025 Hz mono `i16` PCM (up to 120 s)
 /// and serialize as compact little-endian bytes for SQLite `BLOB` storage.
 pub fn compute_chromaprint_bytes(pcm_11025_mono: &[i16]) -> Option<Vec<u8>> {
@@ -39,15 +43,18 @@ pub fn decode_chromaprint_bytes(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// Shift-tolerant normalized bit similarity in `0.0..=1.0` between two Chromaprint sequences.
+/// Shift-tolerant normalized bit similarity in `0.0..=1.0` between two Chromaprint sequences,
+/// returning `(best_similarity, best_shift_frames)`.
 ///
-/// Accounts for small leading-silence differences between CD pressings / remasters (up to ±24 frames).
-pub fn chromaprint_similarity(a: &[u32], b: &[u32]) -> f64 {
+/// Positive `shift_frames` means `a` has more leading silence than `b` (`a[shift + i]` aligns with `b[i]`).
+/// Accounts for small leading-silence differences between CD pressings / remasters (up to ±24 frames, ~3 s).
+pub fn chromaprint_similarity_with_shift(a: &[u32], b: &[u32]) -> (f64, isize) {
     if a.len() < 8 || b.len() < 8 {
-        return 0.0;
+        return (0.0, 0);
     }
     let max_shift: isize = 24;
-    let mut best = 0.0f64;
+    let mut best_sim = 0.0f64;
+    let mut best_shift = 0isize;
 
     for shift in -max_shift..=max_shift {
         let (start_a, start_b) = if shift >= 0 {
@@ -68,25 +75,39 @@ pub fn chromaprint_similarity(a: &[u32], b: &[u32]) -> f64 {
         }
         let total_bits = (overlap as u64) * 32;
         let sim = 1.0 - (diff_bits as f64) / (total_bits as f64);
-        if sim > best {
-            best = sim;
+        if sim > best_sim {
+            best_sim = sim;
+            best_shift = shift;
         }
     }
-    best
+    (best_sim, best_shift)
 }
 
-/// Pearson correlation between two 1-second loudness envelopes (gain-invariant),
-/// used to distinguish same-master transfers from remasters.
-pub fn envelope_correlation(a: &[f32], b: &[f32]) -> Option<f64> {
-    let n = a.len().min(b.len());
+/// Shift-tolerant normalized bit similarity in `0.0..=1.0` between two Chromaprint sequences.
+pub fn chromaprint_similarity(a: &[u32], b: &[u32]) -> f64 {
+    chromaprint_similarity_with_shift(a, b).0
+}
+
+/// Pearson correlation between two 1-second loudness envelopes (gain-invariant) at a specific
+/// integer-second offset `shift_secs` (`a[shift_secs + i]` aligned with `b[i]` when `shift_secs >= 0`).
+pub fn envelope_correlation_at_shift(a: &[f32], b: &[f32], shift_secs: isize) -> Option<f64> {
+    let (start_a, start_b) = if shift_secs >= 0 {
+        (shift_secs as usize, 0usize)
+    } else {
+        (0usize, (-shift_secs) as usize)
+    };
+    if start_a >= a.len() || start_b >= b.len() {
+        return None;
+    }
+    let n = (a.len() - start_a).min(b.len() - start_b);
     if n < 5 {
         return None;
     }
     let mut mean_a = 0.0f64;
     let mut mean_b = 0.0f64;
     for i in 0..n {
-        mean_a += f64::from(a[i]);
-        mean_b += f64::from(b[i]);
+        mean_a += f64::from(a[start_a + i]);
+        mean_b += f64::from(b[start_b + i]);
     }
     mean_a /= n as f64;
     mean_b /= n as f64;
@@ -95,8 +116,8 @@ pub fn envelope_correlation(a: &[f32], b: &[f32]) -> Option<f64> {
     let mut da = 0.0f64;
     let mut db = 0.0f64;
     for i in 0..n {
-        let x = f64::from(a[i]) - mean_a;
-        let y = f64::from(b[i]) - mean_b;
+        let x = f64::from(a[start_a + i]) - mean_a;
+        let y = f64::from(b[start_b + i]) - mean_b;
         num += x * y;
         da += x * x;
         db += y * y;
@@ -106,6 +127,26 @@ pub fn envelope_correlation(a: &[f32], b: &[f32]) -> Option<f64> {
         return None;
     }
     Some((num / denom).clamp(-1.0, 1.0))
+}
+
+/// M12: Shift-aligned Pearson correlation between two 1-second loudness envelopes,
+/// checking `shift_secs - 1..=shift_secs + 1` to absorb sub-second rounding from the
+/// Chromaprint alignment shift.
+pub fn envelope_correlation_aligned(a: &[f32], b: &[f32], shift_secs: isize) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for s in (shift_secs - 1)..=(shift_secs + 1) {
+        if let Some(c) = envelope_correlation_at_shift(a, b, s) {
+            if best.is_none_or(|b| c > b) {
+                best = Some(c);
+            }
+        }
+    }
+    best
+}
+
+/// Pearson correlation between two unshifted 1-second loudness envelopes (gain-invariant).
+pub fn envelope_correlation(a: &[f32], b: &[f32]) -> Option<f64> {
+    envelope_correlation_at_shift(a, b, 0)
 }
 
 #[cfg(test)]
@@ -135,7 +176,24 @@ mod tests {
         let bytes_b = compute_chromaprint_bytes(&pcm_b).unwrap();
         let fp_a = decode_chromaprint_bytes(&bytes_a);
         let fp_b = decode_chromaprint_bytes(&bytes_b);
-        let sim = chromaprint_similarity(&fp_a, &fp_b);
+        let (sim, shift) = chromaprint_similarity_with_shift(&fp_a, &fp_b);
         assert!(sim >= 0.90, "expected >= 0.90 similarity, got {sim}");
+        assert!(shift.abs() <= 1, "expected ~0 shift, got {shift}");
+    }
+
+    #[test]
+    fn aligned_envelope_correlation_recovers_2s_leading_silence_offset() {
+        let base: Vec<f32> = (0..20)
+            .map(|i| -20.0 + 10.0 * ((i as f32) * 0.6).sin() + if i % 3 == 0 { 4.0 } else { -2.0 })
+            .collect();
+        let mut shifted = vec![-60.0f32, -60.0f32];
+        shifted.extend_from_slice(&base);
+
+        let unaligned = envelope_correlation(&shifted, &base).unwrap();
+        let aligned = envelope_correlation_aligned(&shifted, &base, 2).unwrap();
+        assert!(
+            aligned > 0.99 && aligned > unaligned + 0.3,
+            "aligned={aligned} should greatly exceed unaligned={unaligned}"
+        );
     }
 }

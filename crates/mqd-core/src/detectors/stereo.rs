@@ -363,12 +363,14 @@ impl StereoDetector {
             json!({ "balance_db": lr_balance_db }),
         ));
 
-        // 4. Dual mono (mono_in_stereo)
+        // 4. Dual mono (mono_in_stereo): bit-exact, absolute side < -90 dBFS, or relative side/mid < -60 dB
         let is_dual_mono = track_active
             && !left_silent
             && !right_silent
             && (self.bit_exact_equal
-                || (global_corr > 0.9999 && rms_side_db < -90.0 && rms_mid_db > -70.0));
+                || (global_corr > 0.9999
+                    && rms_mid_db > -70.0
+                    && (rms_side_db < -90.0 || side_mid_db < -60.0)));
         detections.push(DetectionRecord::new(
             "dual_mono",
             if is_dual_mono {
@@ -412,17 +414,20 @@ impl StereoDetector {
         } else {
             0.0
         };
-        // Require sustained anti-phase energy in 100 Hz - 7 kHz without whole-track polarity flip.
+        // Require sustained anti-phase energy in 100 Hz - 7 kHz without whole-track polarity flip
+        // or silent channel. Raised threshold keeps wide-reverb classical (e.g. church organ) clean.
         let matrix_signal_strong = track_active
             && !polarity_inverted
             && !left_silent
             && !right_silent
-            && band_side_mid_db > 1.0
-            && neg_band_frac >= 0.35;
+            && band_side_mid_db > 2.5
+            && neg_band_frac >= 0.45;
         let matrix_signal_mild = track_active
             && !polarity_inverted
-            && band_side_mid_db > -1.5
-            && neg_band_frac >= 0.20;
+            && !left_silent
+            && !right_silent
+            && band_side_mid_db > 0.0
+            && neg_band_frac >= 0.25;
 
         let (matrix_verdict, matrix_conf) = if matrix_signal_strong || (matrix_tag.is_some() && matrix_signal_mild) {
             (DetectorVerdict::Positive, if matrix_tag.is_some() { 0.90 } else { 0.72 })

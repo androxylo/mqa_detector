@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Library-wide statistical summary engine (`mqa-detector stats`):
+//! Library-wide statistical summary engine (shared by `mqa-detector stats` and MCP `stats`):
 //! format distributions, grade/score quantiles, dynamics/loudness/stereo metric percentiles,
 //! detector positive/inconclusive/negative hit rates with sample tracks, and top/bottom tracks.
 
@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 
 use mqd_core::types::{DetectorVerdict, QualityGrade};
 use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION, RANKING_VERSION};
-use mqd_db::Database;
-use mqd_db::models::{FullFileView, RootRole};
 use serde::Serialize;
+
+use crate::Database;
+use crate::models::{FullFileView, RootRole};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DistributionStats {
@@ -60,6 +61,7 @@ pub struct LibraryStats {
     pub total_files: usize,
     pub ok_files: usize,
     pub error_files: usize,
+    pub scored_files: usize,
     pub stale_code_files: usize,
     pub total_duration_hours: f64,
     pub avg_duration_s: f64,
@@ -100,17 +102,17 @@ pub fn compute_library_stats(
     role_filter: Option<RootRole>,
     top_n: usize,
 ) -> Result<LibraryStats, String> {
-    let all_files = db
-        .list_all_files()
-        .map_err(|e| format!("failed to list files: {e}"))?;
+    let all_files = match role_filter {
+        Some(rf) => db
+            .list_files_by_role(rf)
+            .map_err(|e| format!("failed to list files: {e}"))?,
+        None => db
+            .list_all_files()
+            .map_err(|e| format!("failed to list files: {e}"))?,
+    };
 
-    let mut views: Vec<FullFileView> = Vec::new();
+    let mut views: Vec<FullFileView> = Vec::with_capacity(all_files.len());
     for f in all_files {
-        if let Some(rf) = role_filter {
-            if f.root_role != rf {
-                continue;
-            }
-        }
         let v = db
             .load_full_view(f, RANKING_VERSION)
             .map_err(|e| format!("failed to load file view: {e}"))?;
@@ -140,8 +142,10 @@ pub fn compute_library_stats(
     let mut scored_tracks: Vec<TrackHighlight> = Vec::new();
 
     for v in &views {
-        if v.file.status == "ok" {
+        let is_ok = v.file.status == "ok";
+        if is_ok {
             ok_files += 1;
+            total_duration_s += v.file.duration_s;
         } else {
             error_files += 1;
         }
@@ -150,7 +154,6 @@ pub fn compute_library_stats(
         {
             stale_code_files += 1;
         }
-        total_duration_s += v.file.duration_s;
         total_size_bytes = total_size_bytes.saturating_add(v.file.size);
 
         match &oldest_ts {
@@ -164,21 +167,29 @@ pub fn compute_library_stats(
             _ => {}
         }
 
-        let fmt_key = format!(
-            "{}ch {}/{:.1}k",
-            v.file.channels,
-            v.file.bits_per_sample,
-            f64::from(v.file.sample_rate) / 1000.0
-        );
-        *fmt_counts.entry(fmt_key.clone()).or_insert(0) += 1;
+        let fmt_key = if is_ok {
+            let k = format!(
+                "{}ch {}/{:.1}k",
+                v.file.channels,
+                v.file.bits_per_sample,
+                f64::from(v.file.sample_rate) / 1000.0
+            );
+            // Exclude failed (`0ch 0/0.0k`) files from format distribution buckets.
+            *fmt_counts.entry(k.clone()).or_insert(0) += 1;
+            k
+        } else {
+            "error".to_string()
+        };
 
-        for &mname in SUMMARY_METRICS {
-            if let Some(&val) = v.metrics.get(mname) {
-                if val.is_finite() {
-                    metric_values
-                        .entry(mname.to_string())
-                        .or_default()
-                        .push(val);
+        if is_ok {
+            for &mname in SUMMARY_METRICS {
+                if let Some(&val) = v.metrics.get(mname) {
+                    if val.is_finite() {
+                        metric_values
+                            .entry(mname.to_string())
+                            .or_default()
+                            .push(val);
+                    }
                 }
             }
         }
@@ -224,13 +235,14 @@ pub fn compute_library_stats(
         }
     }
 
-    let denom = total_files.max(1) as f64;
+    let scored_files = scores_vec.len();
+    let fmt_denom = ok_files.max(1) as f64;
     let mut formats: Vec<FormatBucket> = fmt_counts
         .into_iter()
         .map(|(format, count)| FormatBucket {
             format,
             count,
-            pct: round1(100.0 * (count as f64) / denom),
+            pct: round1(100.0 * (count as f64) / fmt_denom),
         })
         .collect();
     formats.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.format.cmp(&b.format)));
@@ -278,7 +290,7 @@ pub fn compute_library_stats(
     });
     let worst_tracks = scored_tracks.iter().take(top_n).cloned().collect();
 
-    // Best tracks: Grade A first, highest score
+    // Best tracks: Grade A first, highest score (honoring `top_n`)
     let mut best_sorted = scored_tracks;
     best_sorted.sort_by(|a, b| {
         let ga = QualityGrade::from_str_lossy(&a.grade);
@@ -287,16 +299,17 @@ pub fn compute_library_stats(
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
-    let best_tracks = best_sorted.into_iter().take(top_n.min(5)).collect();
+    let best_tracks = best_sorted.into_iter().take(top_n).collect();
 
     Ok(LibraryStats {
         total_files,
         ok_files,
         error_files,
+        scored_files,
         stale_code_files,
         total_duration_hours: round2(total_duration_s / 3600.0),
-        avg_duration_s: if total_files > 0 {
-            round1(total_duration_s / (total_files as f64))
+        avg_duration_s: if ok_files > 0 {
+            round1(total_duration_s / (ok_files as f64))
         } else {
             0.0
         },
@@ -320,11 +333,11 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
     let mut out = String::new();
     out.push_str("=== MQA Detector Statistical Summary ===\n");
     out.push_str(&format!(
-        "Tracks:            {} total ({} ok, {} errors, {} stale code)\n",
-        s.total_files, s.ok_files, s.error_files, s.stale_code_files
+        "Tracks:            {} total ({} ok, {} errors, {} scored, {} stale code)\n",
+        s.total_files, s.ok_files, s.error_files, s.scored_files, s.stale_code_files
     ));
     out.push_str(&format!(
-        "Audio / Size:      {:.2} hours (avg {:.1} s/track) | {:.2} GiB\n",
+        "Audio / Size:      {:.2} hours (avg {:.1} s/ok track) | {:.2} GiB\n",
         s.total_duration_hours, s.avg_duration_s, s.total_size_gib
     ));
     out.push_str(&format!(
@@ -341,14 +354,18 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
         return out;
     }
 
-    // Grades
+    // Grades (computed over `scored_files` so `--no-rank` doesn't distort grade shares)
     out.push_str("\n--- Quality Grades ---\n");
-    let denom = s.total_files.max(1) as f64;
-    for g in ["A", "B", "C", "D", "F"] {
-        let c = s.grade_counts.get(g).copied().unwrap_or(0);
-        let pct = 100.0 * (c as f64) / denom;
-        let bar = "#".repeat(((pct / 2.5).round() as usize).min(40));
-        out.push_str(&format!("  Grade {g}: {:>5} ({:>5.1}%)  {bar}\n", c, pct));
+    if s.scored_files == 0 {
+        out.push_str("  (no scored tracks — run `mqa-detector rank`)\n");
+    } else {
+        let denom = s.scored_files.max(1) as f64;
+        for g in ["A", "B", "C", "D", "F"] {
+            let c = s.grade_counts.get(g).copied().unwrap_or(0);
+            let pct = 100.0 * (c as f64) / denom;
+            let bar = "#".repeat(((pct / 2.5).round() as usize).min(40));
+            out.push_str(&format!("  Grade {g}: {:>5} ({:>5.1}%)  {bar}\n", c, pct));
+        }
     }
     if let Some(sc) = &s.score_stats {
         out.push_str(&format!(
@@ -405,7 +422,10 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
     if !s.worst_tracks.is_empty() {
         out.push_str("\n--- Lowest-Ranked / Flagged Tracks ---\n");
         for t in &s.worst_tracks {
-            let dr_s = t.dr.map(|v| format!("DR{:>4.1}", v)).unwrap_or_else(|| "DR   -".into());
+            let dr_s = t
+                .dr
+                .map(|v| format!("DR{:>4.1}", v))
+                .unwrap_or_else(|| "DR   -".into());
             out.push_str(&format!(
                 "  [{} {:>5.1}] {} {:<13} {}\n             -> {}\n",
                 t.grade, t.score, dr_s, t.format, t.rel_path, t.explanation
@@ -417,7 +437,10 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
     if !s.best_tracks.is_empty() {
         out.push_str("\n--- Highest-Ranked Tracks ---\n");
         for t in &s.best_tracks {
-            let dr_s = t.dr.map(|v| format!("DR{:>4.1}", v)).unwrap_or_else(|| "DR   -".into());
+            let dr_s = t
+                .dr
+                .map(|v| format!("DR{:>4.1}", v))
+                .unwrap_or_else(|| "DR   -".into());
             out.push_str(&format!(
                 "  [{} {:>5.1}] {} {:<13} {} ({})\n",
                 t.grade, t.score, dr_s, t.format, t.rel_path, t.explanation

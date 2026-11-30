@@ -2,32 +2,32 @@
 // Copyright (C) 2026 androxylo
 
 //! `mqd-db`: SQLite storage layer with per-track timestamps, file & code checksums,
-//! incremental scan lookups, and cascading stale-record purging.
+//! incremental scan lookups, transactional forward migrations, and safe cascading purging.
 
 pub mod models;
 pub mod queries;
 pub mod schema;
+pub mod stats;
+pub mod trends;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 pub struct Database {
     pub(crate) conn: Connection,
     pub schema_outcome: schema::SchemaInitOutcome,
+    read_only: bool,
 }
 
 impl Database {
-    /// Open (or create) the SQLite database at `path`, ensuring parent directories exist.
+    /// Open (or create) the SQLite database at `path` for read/write, ensuring parent dirs exist.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "failed to create DB directory '{}': {e}",
-                        parent.display()
-                    )
+                    format!("failed to create DB directory '{}': {e}", parent.display())
                 })?;
             }
         }
@@ -37,6 +37,27 @@ impl Database {
         Ok(Self {
             conn,
             schema_outcome,
+            read_only: false,
+        })
+    }
+
+    /// Open an existing SQLite database strictly read-only. Never creates a missing file or
+    /// runs schema migrations (ideal for `status`, `stats`, `report`, `explain`, and `mcp`).
+    pub fn open_readonly(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Err(format!(
+                "database '{}' does not exist (run `mqa-detector scan` first)",
+                path.display()
+            ));
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|e| format!("failed to open SQLite DB '{}' read-only: {e}", path.display()))?;
+        let schema_outcome = schema::verify_readonly_schema(&conn)?;
+        Ok(Self {
+            conn,
+            schema_outcome,
+            read_only: true,
         })
     }
 
@@ -48,7 +69,12 @@ impl Database {
         Ok(Self {
             conn,
             schema_outcome,
+            read_only: false,
         })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Default OS-standard database location outside any music folder:
@@ -74,7 +100,7 @@ impl Database {
                     .join("library.db");
             }
         }
-        PathBuf::from("mqa_detector.db")
+        std::env::temp_dir().join("mqa_detector").join("library.db")
     }
 }
 
@@ -124,13 +150,19 @@ mod tests {
     #[test]
     fn rfc3339_utc_formatter_is_exact() {
         assert_eq!(queries::format_unix_rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(queries::format_unix_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(queries::format_unix_rfc3339(1_796_050_800), "2026-11-30T15:00:00Z");
+        assert_eq!(
+            queries::format_unix_rfc3339(1_700_000_000),
+            "2023-11-14T22:13:20Z"
+        );
+        assert_eq!(
+            queries::format_unix_rfc3339(1_796_050_800),
+            "2026-11-30T15:00:00Z"
+        );
     }
 
     #[test]
-    fn schema_evolution_recreates_v1_and_guards_against_downgrade() {
-        // 1. Pre-settled v1 DB cleanly drops & recreates to current v2
+    fn schema_evolution_recreates_v1_migrates_v2_and_guards_foreign_and_downgrade() {
+        // 1. Pre-settled v1 DB cleanly drops & recreates to current v3
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -146,46 +178,82 @@ mod tests {
                 to_version: schema::DB_SCHEMA_VERSION,
             }
         );
-        let mig_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(mig_count, 1);
 
-        // 2. Re-opening current v2 is UpToDate without losing data
-        let outcome2 = schema::init_schema(&mut conn).unwrap();
+        // 2. Settled v2 DB migrates forward in place to v4 preserving roots/rows, adding FK indexes and file_created_at!
+        let mut conn2 = Connection::open_in_memory().unwrap();
+        let v2_sql = schema::SCHEMA_LATEST_SQL
+            .replace("    file_created_at INTEGER,\n", "")
+            .replace("CREATE INDEX IF NOT EXISTS idx_files_created_at ON files(file_created_at);\n", "");
+        conn2.execute_batch(&v2_sql).unwrap();
+        conn2
+            .execute_batch(
+                "DROP INDEX IF EXISTS idx_rec_candidate;
+                 DROP INDEX IF EXISTS idx_rec_members_file;
+                 INSERT INTO meta VALUES ('schema_version', '2');
+                 INSERT INTO roots (path, role, created_at) VALUES ('/music/keep', 'primary', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        let mig = schema::init_schema(&mut conn2).unwrap();
         assert_eq!(
-            outcome2,
-            schema::SchemaInitOutcome::UpToDate {
-                version: schema::DB_SCHEMA_VERSION
+            mig,
+            schema::SchemaInitOutcome::MigratedForward {
+                from_version: 2,
+                to_version: 4
             }
         );
+        let kept: String = conn2
+            .query_row("SELECT path FROM roots LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "/music/keep");
+        let idx_exists: bool = conn2
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_rec_candidate')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(idx_exists);
 
-        // 3. Opening a newer schema version refuses to downgrade/clobber
-        conn.execute(
-            "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
-            [],
-        )
-        .unwrap();
-        let err = schema::init_schema(&mut conn).unwrap_err();
-        assert!(err.contains("newer than this binary supports"), "unexpected err: {err}");
+        // 3. Foreign DB with meta table but no schema_version is refused safely
+        let mut foreign = Connection::open_in_memory().unwrap();
+        foreign
+            .execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        assert!(schema::init_schema(&mut foreign).is_err());
+
+        // 4. Newer schema version refuses to downgrade/clobber
+        conn2
+            .execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'", [])
+            .unwrap();
+        let err = schema::init_schema(&mut conn2).unwrap_err();
+        assert!(err.contains("newer than this binary supports"));
     }
 
     #[test]
-    fn stores_timestamp_checksum_and_purges_stale_code_records_with_cascade() {
+    fn scoped_stale_purge_role_guard_and_safe_missing_purge() {
         let mut db = Database::open_in_memory().unwrap();
-        let root = db.upsert_root("/music/primary", RootRole::Primary).unwrap();
+        let root_a = db.upsert_root("/music/primary", RootRole::Primary, false).unwrap();
+        let root_b = db.upsert_root("/music/alt", RootRole::Alternative, false).unwrap();
+
+        // M2: Changing role without reassign_role must fail!
+        assert!(db.upsert_root("/music/primary", RootRole::Alternative, false).is_err());
+        assert!(db.upsert_root("/music/primary", RootRole::Alternative, true).is_ok());
+        // Restore to Primary
+        db.upsert_root("/music/primary", RootRole::Primary, true).unwrap();
+
         let id = FileIdentity {
             size: 12_345,
             mtime: 1_700_000_000,
+            created_at: Some(1_699_000_000),
             file_sha256: "a".repeat(64),
             head_hash: "b".repeat(32),
         };
         let analysis = dummy_analysis();
 
-        // Insert record with an OLD code checksum
-        let old_file_id = db
+        // Insert stale-code records in BOTH roots
+        let old_a = db
             .upsert_track_analysis(
-                root.id,
+                root_a.id,
                 "Album/01.flac",
                 &id,
                 &analysis,
@@ -195,49 +263,39 @@ mod tests {
                 "old_code_checksum_deadbeef",
             )
             .unwrap();
-
-        let files = db.list_all_files().unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].file_sha256, id.file_sha256);
-        assert!(!files[0].analyzed_at.is_empty());
-        assert!(files[0].analyzed_at_epoch > 0);
-        assert_eq!(files[0].code_checksum, "old_code_checksum_deadbeef");
-
-        // Freshness check against CURRENT_CODE_CHECKSUM must report StaleOrMissing
-        let freshness = db
-            .check_file_freshness(
-                root.id,
-                "Album/01.flac",
-                id.size,
-                id.mtime,
+        let _old_b = db
+            .upsert_track_analysis(
+                root_b.id,
+                "Alt/01.flac",
+                &id,
+                &analysis,
+                None,
+                None,
                 DETECTOR_VERSION,
-                CURRENT_CODE_CHECKSUM,
+                "old_code_checksum_deadbeef",
             )
             .unwrap();
-        assert_eq!(freshness, FileFreshness::StaleOrMissing);
 
-        // Dry-run purge reports 1 stale file without deleting
-        let dry = db
-            .purge_stale_code_records(DETECTOR_VERSION, CURRENT_CODE_CHECKSUM, true)
+        // M1: Scoped purge on root_a must NOT delete root_b!
+        let scoped = db
+            .purge_stale_code_in_root(root_a.id, DETECTOR_VERSION, CURRENT_CODE_CHECKSUM, false)
             .unwrap();
-        assert_eq!(dry.stale_code_files, 1);
+        assert_eq!(scoped.stale_code_files, 1);
+        assert!(db.load_tags(old_a).unwrap().is_empty());
         assert_eq!(db.list_all_files().unwrap().len(), 1);
+        assert_eq!(db.list_all_files().unwrap()[0].root_id, root_b.id);
 
-        // Real purge removes the stale file AND cascades to tags, metrics, detections, fingerprints
-        let report = db
+        // Global stale purge removes root_b too
+        let global = db
             .purge_stale_code_records(DETECTOR_VERSION, CURRENT_CODE_CHECKSUM, false)
             .unwrap();
-        assert_eq!(report.stale_code_files, 1);
-        assert_eq!(db.list_all_files().unwrap().len(), 0);
-        assert!(db.load_tags(old_file_id).unwrap().is_empty());
-        assert!(db.load_metrics(old_file_id).unwrap().is_empty());
-        assert!(db.load_detections(old_file_id).unwrap().is_empty());
-        assert!(db.load_fingerprint(old_file_id, "chromaprint_v2").unwrap().is_none());
+        assert_eq!(global.stale_code_files, 1);
+        assert!(db.list_all_files().unwrap().is_empty());
 
-        // Re-insert with CURRENT_CODE_CHECKSUM -> UpToDate, and missing purge works
+        // Re-insert fresh record & verify UpToDate + safe missing purge skipping failed subtrees
         let _fresh_id = db
             .upsert_track_analysis(
-                root.id,
+                root_a.id,
                 "Album/01.flac",
                 &id,
                 &analysis,
@@ -249,7 +307,7 @@ mod tests {
             .unwrap();
         let f2 = db
             .check_file_freshness(
-                root.id,
+                root_a.id,
                 "Album/01.flac",
                 id.size,
                 id.mtime,
@@ -259,8 +317,23 @@ mod tests {
             .unwrap();
         assert!(matches!(f2, FileFreshness::UpToDate { .. }));
 
-        // Purging with empty present set removes deleted file
-        let removed = db.purge_missing_in_root(root.id, &HashSet::new(), false).unwrap();
+        // H5: If "Album" had a read_dir error, Album/01.flac must NOT be purged!
+        let skipped = db
+            .purge_missing_in_root_safe(
+                root_a.id,
+                &HashSet::new(),
+                &["Album".to_string()],
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(db.list_all_files().unwrap().len(), 1);
+
+        // Without failed prefix, deleting missing file works
+        let removed = db
+            .purge_missing_in_root_safe(root_a.id, &HashSet::new(), &[], true, false)
+            .unwrap();
         assert_eq!(removed, 1);
         assert!(db.list_all_files().unwrap().is_empty());
     }

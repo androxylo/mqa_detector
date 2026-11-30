@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 androxylo
+
+//! End-to-end integration tests for the read-only stdio MCP server (`mqa-detector mcp --db <path>`).
+//!
+//! Covers all 6 MCP tools (`status`, `stats`, `search_tracks`, `explain_track`, `list_flagged`,
+//! `list_recommendations`), bounded pagination (`limit`/`cursor`), missing-DB & empty-DB cases,
+//! missing-track errors, strict read-only guarantees, and the §11 exit criterion:
+//! "which albums are MQA and have a better replacement?"
+
+use std::f64::consts::PI;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use flac_codec::encode::{FlacSampleWriter, Options};
+use mqd_core::detectors::mqa::MQA_SYNC_WORD;
+use mqd_db::Database;
+use serde_json::{Value, json};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "mqd_mcp_integ_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_flac(
+    path: &Path,
+    sample_rate: u32,
+    bits_per_sample: u32,
+    tags: &[(&str, &str)],
+    interleaved: &[i32],
+) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut opts = Options::fast().no_seektable().overwrite();
+    for &(k, v) in tags {
+        opts = opts.tag(k, v);
+    }
+    let mut writer = FlacSampleWriter::create(
+        path,
+        opts,
+        sample_rate,
+        bits_per_sample,
+        2,
+        Some(interleaved.len() as u64),
+    )
+    .unwrap();
+    writer.write(interleaved).unwrap();
+    writer.finalize().unwrap();
+}
+
+fn gen_pcm(sr: u32, dur_s: usize, bits: u32, freq_offset: f64) -> Vec<i32> {
+    let n = sr as usize * dur_s;
+    let max_amp = ((1u64 << (bits - 1)) - 1) as f64;
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let t = i as f64 / sr as f64;
+        let phase = i % (sr as usize / 2);
+        let env = if phase < (sr as usize / 80) {
+            0.85 * (-(phase as f64) / (sr as f64 * 0.002)).exp()
+        } else {
+            0.07
+        };
+        let f_mod = 310.0 + freq_offset + 95.0 * (0.55 * t).sin();
+        let l = env
+            * (0.5 * (2.0 * PI * f_mod * t).sin()
+                + 0.3 * (2.0 * PI * (f_mod * 2.11) * t).sin()
+                + 0.15 * (2.0 * PI * 14_200.0 * t).sin());
+        let r = env
+            * (0.5 * (2.0 * PI * (f_mod * 1.09) * t).cos()
+                + 0.3 * (2.0 * PI * (f_mod * 2.27) * t).sin()
+                + 0.15 * (2.0 * PI * 15_000.0 * t).cos());
+        out.push((l.clamp(-0.98, 0.98) * max_amp) as i32);
+        out.push((r.clamp(-0.98, 0.98) * max_amp) as i32);
+    }
+    out
+}
+
+fn embed_mqa(pcm: &mut [i32], bit_plane: usize, offset_frame: usize) {
+    let post_bits: u64 = (0b0100u64 << 58) | (9u64 << 31); // 4x (192k), Studio
+    for bit_i in 0..36 {
+        let f = offset_frame + bit_i;
+        let target = ((MQA_SYNC_WORD >> (35 - bit_i)) & 1) as i32;
+        let l = pcm[f * 2];
+        let mut r = pcm[f * 2 + 1];
+        if (((l ^ r) >> bit_plane) & 1) != target {
+            r ^= 1 << bit_plane;
+        }
+        pcm[f * 2 + 1] = r;
+    }
+    for bit_i in 0..64 {
+        let f = offset_frame + 36 + bit_i;
+        let target = ((post_bits >> (63 - bit_i)) & 1) as i32;
+        let l = pcm[f * 2];
+        let mut r = pcm[f * 2 + 1];
+        if (((l ^ r) >> bit_plane) & 1) != target {
+            r ^= 1 << bit_plane;
+        }
+        pcm[f * 2 + 1] = r;
+    }
+}
+
+/// Spawn `mqa-detector mcp --db <db_path>`, send all JSON-RPC messages, and return parsed responses.
+fn call_mcp_stdio(db_path: &Path, requests: &[Value]) -> Vec<Value> {
+    let bin = env!("CARGO_BIN_EXE_mqa-detector");
+    let mut child = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn mqa-detector mcp");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in requests {
+            writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "mcp process failed (status={:?}): stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC line"))
+        .collect()
+}
+
+fn parse_tool_payload(resp: &Value) -> (bool, Value) {
+    let is_err = resp["result"]["isError"].as_bool().unwrap_or(true);
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).expect("tool output must be valid JSON");
+    (is_err, parsed)
+}
+
+#[test]
+fn mcp_handles_missing_db_and_empty_db_strictly_readonly() {
+    let dir = TempDir::new("empty");
+    let missing_db = dir.path().join("does_not_exist.db");
+
+    // 1. Missing DB: initialize + tools/list succeed, status returns isError=true, and DB is NEVER created
+    let resps = call_mcp_stdio(
+        &missing_db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}),
+        ],
+    );
+    assert_eq!(resps.len(), 3);
+    assert_eq!(resps[0]["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    let (is_err, _) = parse_tool_payload(&resps[2]);
+    assert!(is_err, "status on non-existent DB should return tool error");
+    assert!(!missing_db.exists(), "MCP must NEVER create a missing DB file");
+
+    // 2. Empty DB: all 5 collection tools succeed cleanly; explain_track returns isError=true
+    let empty_db = dir.path().join("empty.db");
+    {
+        let _db = Database::open(&empty_db).unwrap();
+    }
+    let resps = call_mcp_stdio(
+        &empty_db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stats","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_tracks","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_flagged","arguments":{"only":"mqa"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_recommendations","arguments":{"album_only":true}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"explain_track","arguments":{"file":"missing.flac"}}}),
+        ],
+    );
+    assert_eq!(resps.len(), 6);
+    for i in 0..5 {
+        let (is_err, _) = parse_tool_payload(&resps[i]);
+        assert!(!is_err, "empty-DB tool #{i} must not error: {}", resps[i]);
+    }
+    let (is_err_missing, _) = parse_tool_payload(&resps[5]);
+    assert!(is_err_missing, "explain_track on missing file must return isError=true");
+}
+
+#[test]
+fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
+    let dir = TempDir::new("full");
+    let pri_mqa_album = dir.path().join("primary").join("MqaAlbum");
+    let pri_clean_album = dir.path().join("primary").join("CleanAlbum");
+    let alt_clean_album = dir.path().join("alternative").join("MqaAlbum_PCM");
+    let db_path = dir.path().join("library.db");
+    let bin = env!("CARGO_BIN_EXE_mqa-detector");
+
+    // Build 2-track MQA album + 1-track clean album in primary, and clean PCM replacements in alternative
+    let pcm1 = gen_pcm(48_000, 8, 24, 0.0);
+    let pcm2 = gen_pcm(48_000, 8, 24, 120.0);
+    let pcm_clean = gen_pcm(44_100, 5, 16, 250.0);
+
+    let mut mqa1 = pcm1.clone();
+    embed_mqa(&mut mqa1, 8, 1_000);
+    embed_mqa(&mut mqa1, 8, 50_000);
+    let mut mqa2 = pcm2.clone();
+    embed_mqa(&mut mqa2, 8, 1_000);
+    embed_mqa(&mut mqa2, 8, 50_000);
+
+    write_flac(
+        &pri_mqa_album.join("01_alpha.flac"),
+        48_000,
+        24,
+        &[("ARTIST", "Artist MQA"), ("ALBUM", "MqaAlbum"), ("TITLE", "Alpha")],
+        &mqa1,
+    );
+    write_flac(
+        &pri_mqa_album.join("02_beta.flac"),
+        48_000,
+        24,
+        &[("ARTIST", "Artist MQA"), ("ALBUM", "MqaAlbum"), ("TITLE", "Beta")],
+        &mqa2,
+    );
+    write_flac(
+        &pri_clean_album.join("01_gamma.flac"),
+        44_100,
+        16,
+        &[("ARTIST", "Artist Clean"), ("ALBUM", "CleanAlbum"), ("TITLE", "Gamma")],
+        &pcm_clean,
+    );
+    write_flac(
+        &alt_clean_album.join("01_alpha_pcm.flac"),
+        48_000,
+        24,
+        &[("ARTIST", "Artist MQA"), ("ALBUM", "MqaAlbum"), ("TITLE", "Alpha")],
+        &pcm1,
+    );
+    write_flac(
+        &alt_clean_album.join("02_beta_pcm.flac"),
+        48_000,
+        24,
+        &[("ARTIST", "Artist MQA"), ("ALBUM", "MqaAlbum"), ("TITLE", "Beta")],
+        &pcm2,
+    );
+
+    // Scan primary, scan alternative, run compare
+    for args in [
+        vec!["--db", db_path.to_str().unwrap(), "scan", dir.path().join("primary").to_str().unwrap(), "--role", "primary"],
+        vec!["--db", db_path.to_str().unwrap(), "scan", dir.path().join("alternative").to_str().unwrap(), "--role", "alternative"],
+        vec!["--db", db_path.to_str().unwrap(), "compare", "--margin", "8"],
+    ] {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert!(out.status.success(), "cmd {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
+    let db_meta_before = fs::metadata(&db_path).unwrap();
+
+    // Exercise ALL 6 MCP tools + pagination + §11 exit criterion query
+    let resps = call_mcp_stdio(
+        &db_path,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stats","arguments":{"role":"primary","top":5}}}),
+            // Paginated search_tracks: page 1 (limit=1) and page 2 (cursor="1")
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_tracks","arguments":{"detector":"mqa_signal","limit":1}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_tracks","arguments":{"detector":"mqa_signal","limit":1,"cursor":"1"}}}),
+            // explain_track on one MQA track
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"explain_track","arguments":{"file":"01_alpha.flac"}}}),
+            // list_flagged --only mqa
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_flagged","arguments":{"only":"mqa"}}}),
+            // §11 exit criterion: "which albums are MQA and have a better replacement?"
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_recommendations","arguments":{"album_only":true,"detector":"mqa"}}}),
+        ],
+    );
+    assert_eq!(resps.len(), 8);
+
+    // 1. status
+    let (err, st) = parse_tool_payload(&resps[1]);
+    assert!(!err);
+    assert_eq!(st["total_files"], 5);
+    assert_eq!(st["stale_code_files"], 0);
+    assert_eq!(st["recommendations_count"], 3); // 2 track recs + 1 album rec
+
+    // 2. stats
+    let (err, stats) = parse_tool_payload(&resps[2]);
+    assert!(!err);
+    assert_eq!(stats["total_files"], 3);
+    assert_eq!(stats["ok_files"], 3);
+
+    // 3. search_tracks pagination (limit=1, total=2, next_cursor="1" -> page 2 next_cursor=null)
+    let (err, p1) = parse_tool_payload(&resps[3]);
+    assert!(!err);
+    assert_eq!(p1["total"], 2);
+    assert_eq!(p1["returned"], 1);
+    assert_eq!(p1["next_cursor"], "1");
+
+    let (err, p2) = parse_tool_payload(&resps[4]);
+    assert!(!err);
+    assert_eq!(p2["total"], 2);
+    assert_eq!(p2["returned"], 1);
+    assert!(p2["next_cursor"].is_null());
+    assert_ne!(p1["items"][0]["rel_path"], p2["items"][0]["rel_path"]);
+
+    // 4. explain_track
+    let (err, exp) = parse_tool_payload(&resps[5]);
+    assert!(!err);
+    assert_eq!(exp["file"]["rel_path"], "MqaAlbum/01_alpha.flac");
+    assert!(exp["score"]["score"].as_f64().unwrap() < 85.0);
+    assert!(
+        exp["detections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["detector"] == "mqa_signal" && d["verdict"] == "positive")
+    );
+    assert!(!exp["recommendations"].as_array().unwrap().is_empty());
+
+    // 5. list_flagged(only="mqa")
+    let (err, flg) = parse_tool_payload(&resps[6]);
+    assert!(!err);
+    assert_eq!(flg["total"], 2);
+    assert!(flg["items"].as_array().unwrap().iter().all(|it| it["has_better_replacement"] == true));
+
+    // 6. list_recommendations(album_only=true, detector="mqa") -> answers "which albums are MQA and have a better replacement?"
+    let (err, recs) = parse_tool_payload(&resps[7]);
+    assert!(!err);
+    assert_eq!(recs["total"], 1);
+    let item = &recs["items"][0];
+    assert_eq!(item["album_level"], true);
+    assert_eq!(item["partial_album"], false);
+    assert_eq!(item["album_dir"], "MqaAlbum");
+    assert!(item["delta"].as_f64().unwrap() >= 15.0);
+    assert!(item["current_flags"].as_array().unwrap().iter().any(|f| f == "mqa_signal"));
+
+    // Verify DB was never modified by MCP queries
+    let db_meta_after = fs::metadata(&db_path).unwrap();
+    assert_eq!(db_meta_before.len(), db_meta_after.len());
+    assert_eq!(
+        db_meta_before.modified().unwrap(),
+        db_meta_after.modified().unwrap()
+    );
+}

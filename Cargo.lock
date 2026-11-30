@@ -308,6 +308,7 @@ dependencies = [
  "mqd-core",
  "mqd-db",
  "mqd-match",
+ "mqd-mcp",
  "rayon",
  "serde",
  "serde_json",
@@ -340,7 +341,18 @@ version = "0.1.0"
 dependencies = [
  "mqd-core",
  "mqd-db",
+ "rayon",
  "rusty-chromaprint",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mqd-mcp"
+version = "0.1.0"
+dependencies = [
+ "mqd-core",
+ "mqd-db",
  "serde",
  "serde_json",
 ]

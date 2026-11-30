@@ -28,7 +28,9 @@ impl RootRole {
         match s.trim().to_ascii_lowercase().as_str() {
             "primary" => Ok(Self::Primary),
             "alternative" | "alt" => Ok(Self::Alternative),
-            other => Err(format!("invalid root role '{other}' (expected 'primary' or 'alternative')")),
+            other => Err(format!(
+                "invalid root role '{other}' (expected 'primary' or 'alternative')"
+            )),
         }
     }
 }
@@ -50,6 +52,7 @@ pub struct FileRecord {
     pub rel_path: String,
     pub size: u64,
     pub mtime: i64,
+    pub file_created_at: Option<i64>,
     pub file_sha256: String,
     pub streaminfo_md5: Option<String>,
     pub audio_md5: Option<String>,
@@ -82,6 +85,7 @@ pub struct FullFileView {
 pub struct StoredScore {
     pub file_id: i64,
     pub ranking_version: u32,
+    pub weights_hash: String,
     pub score: f64,
     pub grade: QualityGrade,
     pub hard_gate: Option<String>,
@@ -91,10 +95,17 @@ pub struct StoredScore {
 }
 
 impl StoredScore {
-    pub fn from_score_result(file_id: i64, ranking_version: u32, res: &ScoreResult, computed_at: String) -> Self {
+    pub fn from_score_result(
+        file_id: i64,
+        ranking_version: u32,
+        weights_hash: String,
+        res: &ScoreResult,
+        computed_at: String,
+    ) -> Self {
         Self {
             file_id,
             ranking_version,
+            weights_hash,
             score: res.score,
             grade: res.grade,
             hard_gate: res.hard_gate.clone(),
@@ -123,9 +134,10 @@ pub struct RecommendationRow {
     pub candidate_path: String,
     pub ranking_version: u32,
     pub delta: f64,
-    pub same_master: bool,
+    pub same_master: Option<bool>,
     pub reason: String,
     pub album_level: bool,
+    pub partial_album: bool,
     pub created_at: String,
 }
 
@@ -137,8 +149,11 @@ pub struct PurgeReport {
     pub missing_files: usize,
     pub expired_files: usize,
     pub stale_scores: usize,
+    pub stale_recommendations: usize,
     pub orphaned_recordings: usize,
     pub total_files_removed: usize,
+    /// Roots skipped because their directory was inaccessible or unmounted.
+    pub skipped_roots: Vec<String>,
 }
 
 /// High-level database diagnostic status.
@@ -167,4 +182,17 @@ pub enum FileFreshness {
     NeedsChecksumVerify { file_id: i64, stored_sha256: String },
     /// Not present or stale code/detector version -> must analyze fresh.
     StaleOrMissing,
+}
+
+/// Query filter for `search_tracks` (used by MCP & CLI).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackSearchFilter {
+    pub role: Option<RootRole>,
+    pub path_contains: Option<String>,
+    pub query: Option<String>,
+    pub grade: Option<String>,
+    pub detector: Option<String>,
+    pub verdict: Option<String>,
+    pub min_score: Option<f64>,
+    pub max_score: Option<f64>,
 }

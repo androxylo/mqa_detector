@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 androxylo
+
+[package]
+name = "mqd-mcp"
+description = "Read-only Model Context Protocol (MCP) stdio server for querying mqa-detector scan results"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["mqd-db/bundled-sqlite"]
+system-sqlite = ["mqd-db/system-sqlite"]
+
+[dependencies]
+mqd-core.workspace = true
+mqd-db = { path = "../mqd-db", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

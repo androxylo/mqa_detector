@@ -2,25 +2,32 @@
 // Copyright (C) 2026 androxylo
 
 //! Two-tier quality ranking engine:
-//! 1. **Hard gates** (immediate Grade F: integrity errors, DTS/IEC 61937 bitstream in PCM,
-//!    polarity-inverted channel, silent channel, confirmed lossy transcode).
-//! 2. **Weighted 0..100 score** across five configurable dimensions:
+//! 1. **Hard gates** (immediate Grade F, score capped at 39.9: integrity errors, DTS/IEC 61937
+//!    bitstream in PCM, polarity-inverted channel, silent channel, confirmed lossy transcode).
+//! 2. **Weighted 0..100 score** across five configurable, validated dimensions:
 //!    - Source authenticity (30)
-//!    - Dynamics (30)
+//!    - Dynamics (30: DR primary + PLR/LRA/limiter adjustments)
 //!    - Mastering defects (20)
 //!    - Channel authenticity (15)
-//!    - Resolution bonus (5 — granted only when authentic)
-//!
-//! Design invariant: Resolution (max 5 pts) can never outweigh dynamics (30) or authenticity (30).
+//!    - Resolution bonus (5 — granted only when authentic and not fake 24-bit)
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+use crate::hash::bytes_to_hex;
 use crate::types::{DetectionRecord, DetectorVerdict, QualityGrade};
 
+/// Maximum score assigned to any track hitting a hard gate (H3: ensures gated Grade-F tracks
+/// never outscore clean tracks numerically).
+pub const HARD_GATE_SCORE_CAP: f64 = 39.9;
+
 /// Configurable scoring weights & penalties (loadable from JSON via `--weights`).
+/// Supports partial JSON overrides (`#[serde(default)]`) and rejects typoed keys
+/// (`#[serde(deny_unknown_fields)]`) (M5).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ScoringWeights {
     pub source_authenticity_max: f64,
     pub dynamics_max: f64,
@@ -82,6 +89,65 @@ impl Default for ScoringWeights {
             imbalance_penalty: 6.0,
         }
     }
+}
+
+impl ScoringWeights {
+    /// Validate that all weights/penalties are finite, non-negative, and total max > 0 (M5).
+    pub fn validate(&self) -> Result<(), String> {
+        let fields = [
+            ("source_authenticity_max", self.source_authenticity_max),
+            ("dynamics_max", self.dynamics_max),
+            ("mastering_defects_max", self.mastering_defects_max),
+            ("channel_authenticity_max", self.channel_authenticity_max),
+            ("resolution_max", self.resolution_max),
+            ("mqa_signal_penalty", self.mqa_signal_penalty),
+            ("mqa_tag_only_penalty", self.mqa_tag_only_penalty),
+            ("fake_hires_penalty", self.fake_hires_penalty),
+            ("fake_24bit_penalty", self.fake_24bit_penalty),
+            ("lossy_inconclusive_penalty", self.lossy_inconclusive_penalty),
+            ("hdcd_undecoded_penalty", self.hdcd_undecoded_penalty),
+            ("clipping_max_penalty", self.clipping_max_penalty),
+            ("intersample_overs_penalty", self.intersample_overs_penalty),
+            ("broadcast_penalty", self.broadcast_penalty),
+            ("pre_emphasis_penalty", self.pre_emphasis_penalty),
+            ("dc_offset_penalty", self.dc_offset_penalty),
+            ("dual_mono_penalty", self.dual_mono_penalty),
+            ("pseudo_stereo_penalty", self.pseudo_stereo_penalty),
+            ("matrix_surround_penalty", self.matrix_surround_penalty),
+            ("atmos_downmix_penalty", self.atmos_downmix_penalty),
+            ("multichannel_penalty", self.multichannel_penalty),
+            ("imbalance_penalty", self.imbalance_penalty),
+        ];
+        for (name, val) in fields {
+            if !val.is_finite() || val < 0.0 {
+                return Err(format!(
+                    "invalid weight '{name}': must be finite and >= 0.0 (got {val})"
+                ));
+            }
+        }
+        let max_sum = self.source_authenticity_max
+            + self.dynamics_max
+            + self.mastering_defects_max
+            + self.channel_authenticity_max
+            + self.resolution_max;
+        if max_sum <= 0.0 {
+            return Err("sum of dimension weights must be > 0.0".into());
+        }
+        Ok(())
+    }
+
+    /// Deterministic 16-char SHA-256 fingerprint of this weight configuration.
+    pub fn weights_hash(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        let digest = Sha256::digest(json.as_bytes());
+        bytes_to_hex(&digest)[..16].to_string()
+    }
+}
+
+/// Safe non-panicking clamp `[lo, hi]` even if `hi < lo` (returns `hi` when `hi < lo`).
+#[inline]
+fn safe_bound(val: f64, lo: f64, hi: f64) -> f64 {
+    val.max(lo).min(hi)
 }
 
 /// Per-dimension score breakdown stored in SQLite `scores.dims_json`.
@@ -146,7 +212,7 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
     let mut hard_gates: Vec<String> = Vec::new();
     let mut deductions: Vec<Deduction> = Vec::new();
 
-    // 1. Hard gates -> immediate Grade F
+    // 1. Hard gates -> immediate Grade F (ordered by severity)
     if input.verdict("integrity_error") == DetectorVerdict::Positive {
         hard_gates.push("integrity_error".to_string());
     }
@@ -228,17 +294,23 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
         };
         auth -= pen;
         deductions.push(Deduction {
-            label: if pe { "HDCD (peak extend)" } else { "HDCD undecoded" }.into(),
+            label: if pe {
+                "HDCD (peak extend)"
+            } else {
+                "HDCD undecoded"
+            }
+            .into(),
             points: pen,
         });
     }
-    let source_authenticity = auth.clamp(0.0, w.source_authenticity_max);
+    let source_authenticity = safe_bound(auth, 0.0, w.source_authenticity_max);
 
-    // 3. Dynamics (default 30) — piecewise-linear DR curve saturating at DR 14
+    // 3. Dynamics (default 30) — DR piecewise-linear curve + PLR/LRA/limiter refinements
     let dr = input.metric("dr");
+    let plr = input.metric("plr");
+    let lra = input.metric("lra");
     let limiter_01 = input.metric("limiter_pct_01db").unwrap_or(0.0);
     let dynamics = if let Some(dr_val) = dr {
-        // DR >= 14 -> 100%, DR 10 -> 78%, DR 7 -> 45%, DR 4 -> 12%, DR <= 2 -> 0%
         let frac = if dr_val >= 14.0 {
             1.0
         } else if dr_val >= 10.0 {
@@ -256,7 +328,13 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
         if limiter_01 >= 0.2 {
             pts -= 2.0;
         }
-        let clamped = pts.clamp(0.0, w.dynamics_max);
+        if plr.is_some_and(|p| p < 8.5) {
+            pts -= 1.5;
+        }
+        if lra.is_some_and(|l| l < 3.0) && dr_val < 9.0 {
+            pts -= 1.0;
+        }
+        let clamped = safe_bound(pts, 0.0, w.dynamics_max);
         let lost = w.dynamics_max - clamped;
         if lost >= 3.0 {
             deductions.push(Deduction {
@@ -273,10 +351,10 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
     let mut master = w.mastering_defects_max;
     let clipped_pct = input.metric("clipped_pct").unwrap_or(0.0);
     let clipped_runs = input.metric("clipped_runs").unwrap_or(0.0);
-    if input.verdict("clipping") == DetectorVerdict::Positive {
-        let pct_pen = clipped_pct * 35.0; // 0.1% -> 3.5 pts, 0.3%+ -> 10 pts
+    if input.verdict("clipping") == DetectorVerdict::Positive && w.clipping_max_penalty > 0.0 {
+        let pct_pen = clipped_pct * 35.0;
         let run_pen = (clipped_runs / 25.0).min(6.0);
-        let clip_pen = pct_pen.max(run_pen).clamp(2.0, w.clipping_max_penalty);
+        let clip_pen = safe_bound(pct_pen.max(run_pen), 2.0, w.clipping_max_penalty);
         master -= clip_pen;
         let label = if clipped_pct >= 0.01 {
             format!("{clipped_pct:.2}% clipped")
@@ -316,7 +394,7 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
             points: w.dc_offset_penalty,
         });
     }
-    let mastering_defects = master.clamp(0.0, w.mastering_defects_max);
+    let mastering_defects = safe_bound(master, 0.0, w.mastering_defects_max);
 
     // 5. Channel authenticity (default 15)
     let mut chan = w.channel_authenticity_max;
@@ -362,24 +440,27 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
             points: w.imbalance_penalty,
         });
     }
-    let channel_authenticity = chan.clamp(0.0, w.channel_authenticity_max);
+    let channel_authenticity = safe_bound(chan, 0.0, w.channel_authenticity_max);
 
-    // 6. Resolution bonus (default max 5 — granted ONLY when authentic)
+    // 6. Resolution bonus (default max 5 — granted ONLY when authentic and not fake 24-bit)
     let authentic_source = mqa_sig != DetectorVerdict::Positive
         && lossy != DetectorVerdict::Positive
-        && fake_hires != DetectorVerdict::Positive;
-    let eff_bits = input.metric("effective_bits").unwrap_or(f64::from(input.bits_per_sample));
+        && fake_hires != DetectorVerdict::Positive
+        && fake_24 != DetectorVerdict::Positive;
+    let eff_bits = input
+        .metric("effective_bits")
+        .unwrap_or(f64::from(input.bits_per_sample));
     let resolution = if !authentic_source {
         0.0
     } else {
         let mut r: f64 = 2.0; // authentic 16/44.1 baseline
-        if input.bits_per_sample >= 24 && fake_24 != DetectorVerdict::Positive && eff_bits > 16.0 {
+        if input.bits_per_sample >= 24 && eff_bits > 16.0 {
             r += 1.5;
         }
         if input.sample_rate >= 88_200 {
             r += 1.5;
         }
-        r.clamp(0.0, w.resolution_max)
+        safe_bound(r, 0.0, w.resolution_max)
     };
 
     let raw_total =
@@ -389,8 +470,8 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
         + w.mastering_defects_max
         + w.channel_authenticity_max
         + w.resolution_max;
-    let score = if max_possible > 0.0 {
-        (raw_total * 100.0 / max_possible).clamp(0.0, 100.0)
+    let mut score_unrounded = if max_possible > 0.0 {
+        safe_bound(raw_total * 100.0 / max_possible, 0.0, 100.0)
     } else {
         0.0
     };
@@ -398,8 +479,12 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
     let hard_gate = if hard_gates.is_empty() {
         None
     } else {
+        score_unrounded = score_unrounded.min(HARD_GATE_SCORE_CAP);
         Some(hard_gates.join(", "))
     };
+
+    // Round BEFORE assigning letter grade so a stored 85.0 is always Grade A.
+    let score = (score_unrounded * 10.0).round() / 10.0;
 
     let grade = if hard_gate.is_some() || score < 40.0 {
         QualityGrade::F
@@ -430,7 +515,7 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
     };
 
     ScoreResult {
-        score: (score * 10.0).round() / 10.0,
+        score,
         grade,
         hard_gate,
         dims: DimensionScores {
@@ -445,7 +530,20 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
     }
 }
 
-/// Compute album-level aggregate score (median track score) and grade (downgraded to F if any track hits a hard gate).
+fn gate_severity(gate: &str) -> u8 {
+    let first = gate.split(',').next().unwrap_or(gate).trim();
+    match first {
+        "integrity_error" => 5,
+        "dts_bitstream" | "iec61937_bitstream" => 4,
+        "polarity_inverted" => 3,
+        "silent_channel" => 2,
+        "confirmed_lossy" => 1,
+        _ => 0,
+    }
+}
+
+/// Compute album-level aggregate score (median track score) and grade (downgraded to F with
+/// the most severe gate hit across the album).
 pub fn aggregate_album_score(track_scores: &[ScoreResult]) -> (f64, QualityGrade, Option<String>) {
     if track_scores.is_empty() {
         return (0.0, QualityGrade::F, None);
@@ -453,14 +551,17 @@ pub fn aggregate_album_score(track_scores: &[ScoreResult]) -> (f64, QualityGrade
     let mut vals: Vec<f64> = track_scores.iter().map(|s| s.score).collect();
     vals.sort_by(|a, b| a.total_cmp(b));
     let mid = vals.len() / 2;
-    let median = if vals.len() % 2 == 1 {
+    let median_raw = if vals.len() % 2 == 1 {
         vals[mid]
     } else {
         0.5 * (vals[mid - 1] + vals[mid])
     };
+    let median = (median_raw * 10.0).round() / 10.0;
     let worst_gate = track_scores
         .iter()
-        .find_map(|s| s.hard_gate.clone());
+        .filter_map(|s| s.hard_gate.as_deref())
+        .max_by_key(|g| gate_severity(g))
+        .map(str::to_string);
     let grade = if worst_gate.is_some() || median < 40.0 {
         QualityGrade::F
     } else if median >= 85.0 {
@@ -472,7 +573,7 @@ pub fn aggregate_album_score(track_scores: &[ScoreResult]) -> (f64, QualityGrade
     } else {
         QualityGrade::D
     };
-    ((median * 10.0).round() / 10.0, grade, worst_gate)
+    (median, grade, worst_gate)
 }
 
 #[cfg(test)]
@@ -506,17 +607,12 @@ mod tests {
         let w = ScoringWeights::default();
         let s_cd = score_track(&cd, &w);
         let s_hr = score_track(&hr, &w);
-        assert!(
-            s_cd.score > s_hr.score + 10.0,
-            "16/44 DR13 ({}) must clearly outrank 24/192 DR6 ({})",
-            s_cd.score,
-            s_hr.score
-        );
+        assert!(s_cd.score > s_hr.score + 10.0);
         assert_eq!(s_cd.grade, QualityGrade::A);
     }
 
     #[test]
-    fn hard_gate_forces_grade_f() {
+    fn hard_gate_forces_grade_f_and_caps_score() {
         let mut m = BTreeMap::new();
         m.insert("dr".into(), 14.0);
         let input = ScoringInput {
@@ -533,6 +629,42 @@ mod tests {
         };
         let res = score_track(&input, &ScoringWeights::default());
         assert_eq!(res.grade, QualityGrade::F);
+        assert!(res.score <= HARD_GATE_SCORE_CAP);
         assert!(res.hard_gate.as_deref().unwrap().contains("dts_bitstream"));
+    }
+
+    #[test]
+    fn weights_validation_and_zero_clipping_penalty_never_panics() {
+        // Partial JSON overrides work via #[serde(default)]
+        let w: ScoringWeights = serde_json::from_str(r#"{"clipping_max_penalty": 0.0}"#).unwrap();
+        assert!(w.validate().is_ok());
+
+        // Unknown field is rejected
+        let bad_key: Result<ScoringWeights, _> = serde_json::from_str(r#"{"mqa_typo": 10.0}"#);
+        assert!(bad_key.is_err());
+
+        // Negative weight is rejected
+        let neg: ScoringWeights = serde_json::from_str(r#"{"mqa_signal_penalty": -5.0}"#).unwrap();
+        assert!(neg.validate().is_err());
+
+        // Scoring clipped track with clipping_max_penalty=0 must not panic!
+        let mut m = BTreeMap::new();
+        m.insert("dr".into(), 10.0);
+        m.insert("clipped_pct".into(), 0.25);
+        m.insert("clipped_runs".into(), 50.0);
+        let input = ScoringInput {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            metrics: m,
+            detections: vec![DetectionRecord::new(
+                "clipping",
+                DetectorVerdict::Positive,
+                0.95,
+                serde_json::json!({}),
+            )],
+        };
+        let res = score_track(&input, &w);
+        assert_eq!(res.dims.mastering_defects, w.mastering_defects_max);
     }
 }

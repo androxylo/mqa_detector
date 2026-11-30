@@ -35,7 +35,7 @@ pub fn fnv1a_128_hex(data: &[u8]) -> String {
     format!("{h:032x}")
 }
 
-/// Compute `size`, `mtime`, full-file `file_sha256`, and 4 KiB `head_hash` in a single sequential read.
+/// Compute `size`, `mtime`, `created_at` (OS birthtime), full-file `file_sha256`, and 4 KiB `head_hash` in a single sequential read.
 pub fn compute_file_identity(path: &Path) -> Result<FileIdentity, String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
@@ -46,6 +46,11 @@ pub fn compute_file_identity(path: &Path) -> Result<FileIdentity, String> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let created_at = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
 
     let file = File::open(path)
         .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
@@ -74,6 +79,7 @@ pub fn compute_file_identity(path: &Path) -> Result<FileIdentity, String> {
     Ok(FileIdentity {
         size,
         mtime,
+        created_at,
         file_sha256,
         head_hash,
     })
