@@ -8,10 +8,13 @@
 //! inspection cover all channels; stereo/dynamics/spectral metrics are measured on front L/R
 //! (channels 0 & 1).
 
+pub mod accuraterip;
 pub mod bitstream;
 pub mod dynamics;
+pub mod glitches;
 pub mod hdcd;
 pub mod mqa;
+pub mod provenance;
 pub mod spectral;
 pub mod stereo;
 
@@ -24,8 +27,10 @@ use serde_json::json;
 use crate::flac::FlacStreamReader;
 use crate::types::{DetectionRecord, DetectorVerdict, TrackAnalysis};
 
+use self::accuraterip::AccurateRipDetector;
 use self::bitstream::BitstreamDetector;
 use self::dynamics::DynamicsAnalyzer;
+use self::glitches::GlitchDetector;
 use self::hdcd::BitDepthAndHdcdDetector;
 use self::mqa::MqaSignalDetector;
 use self::spectral::SpectralAnalyzer;
@@ -309,6 +314,8 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
     let mut dynamics_det = DynamicsAnalyzer::new(sr, bps, ch == 1);
     let mut spectral_det = SpectralAnalyzer::new(sr, ch == 1);
     let mut hdcd_det = BitDepthAndHdcdDetector::new(sr, bps);
+    let mut glitch_det = GlitchDetector::new(sr, bps, header.channels);
+    let mut ar_det = AccurateRipDetector::new(sr, bps, header.channels);
     let mut downsampler = ChromaprintDownmixer::new(sr, header.channels, header.channel_mask);
 
     let mut left_f64 = Vec::with_capacity(4096);
@@ -357,8 +364,18 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
                 if ch == 2 {
                     mqa_det.push_stereo_i32(interleaved);
                     bitstream_det.push_raw_i32(interleaved);
+                    ar_det.push_stereo_i32(interleaved);
                 }
                 hdcd_det.push(interleaved, &left_f64, &right_f64, raw_lr_slice);
+                glitch_det.push_stereo(
+                    &left_f64,
+                    &right_f64,
+                    if ch == 1 {
+                        Some(interleaved)
+                    } else {
+                        raw_lr_slice
+                    },
+                );
 
                 stereo_det.push_stereo(&left_f64, &right_f64, raw_lr_slice);
                 dynamics_det.push_stereo(&left_f64, &right_f64);
@@ -468,6 +485,10 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
         ));
         detections.push(mqa_tag);
     }
+
+    glitch_det.finalize(&mut metrics, &mut detections);
+    detections.push(ar_det.finalize(&header));
+    detections.push(provenance::inspect_encoder_provenance(path, &header));
 
     // M3: When decoding stopped early due to a frame error, never grade non-integrity detectors
     // on partial audio at full confidence — downgrade them to Inconclusive and scale confidence.

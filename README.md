@@ -23,7 +23,7 @@ No audio-engineering domain knowledge is required to read `mqa-detector` reports
 | `iec61937_bitstream` | **International Electrotechnical Commission (IEC) 61937 Compressed Bitstream** | Compressed home-theater surround audio (such as Dolby Digital Audio Coding 3 [AC-3] or Enhanced AC-3) wrapped in a Sony/Philips Digital Interface (S/PDIF) packet stream inside a stereo file; plays as loud static noise on standard players. |
 | `polarity_inverted` | **Polarity-Inverted Channel (Out of Phase)** | One stereo channel (left or right) is flipped upside-down relative to the other, causing a hollow sound and severe bass cancellation. |
 | `silent_channel` | **Silent Stereo Channel** | One stereo channel (left or right) is completely silent or dead while the other plays normally. |
-| `lossy_origin` *(hard gate: `confirmed_lossy`)* | **Lossy Compression Origin (Transcoded from Lossy Audio)** | Audio that was previously compressed with a lossy format such as Moving Picture Experts Group Audio Layer III (MP3) or Advanced Audio Coding (AAC) and later re-saved as lossless, leaving a sharp high-frequency cutoff or per-frame Modified Discrete Cosine Transform (MDCT) high-frequency dropouts. |
+| `lossy_origin` *(hard gate: `confirmed_lossy`)* | **Lossy Compression Origin (Transcoded from Lossy Audio)** | Audio that was previously compressed with a lossy format such as Moving Picture Experts Group Audio Layer III (MP3) or Advanced Audio Coding (AAC) and later re-saved as lossless, leaving a sharp high-frequency cutoff, per-frame Modified Discrete Cosine Transform (MDCT) high-frequency dropouts, offset-aligned MP3 (576-sample) / AAC (1024-sample) quantization sparsity, or Scalefactor Band 21 (above 16 kilohertz) toggling. |
 
 ### 2. Source Authenticity Defects (Up to 30 Points)
 
@@ -51,6 +51,9 @@ No audio-engineering domain knowledge is required to read `mqa-detector` reports
 | `broadcast_processed` | **Radio / Broadcast Audio Processing** | Audio captured from or processed for Frequency Modulation (FM) radio broadcast (such as a 15-kilohertz low-pass filter, a 19-kilohertz stereo pilot tone, or collapsed high-frequency stereo separation). |
 | `pre_emphasis` | **Compact Disc (CD) Pre-Emphasis** | Early Compact Disc treble boost applied during mastering that requires a matching de-emphasis filter during playback; without it, the track sounds unnaturally bright and harsh. |
 | `dc_offset` | **Direct Current (DC) Offset** | Constant positive or negative shift in the audio waveform away from zero center, wasting loudness headroom and risking audible clicks or pops at track boundaries. |
+| `audio_glitch` | **Digital Dropouts, Stuck Compact Disc Sectors & Glitches** | Mid-track exact-zero digital silence dropouts (2–500 milliseconds), consecutive identical non-silent 588-sample Compact Disc Digital Audio (CD-DA) read sectors, or sharp single-sample impulsive clicks/spikes. |
+| `encoder_provenance` | **Encoder Vendor String & Ripping Provenance** *(informational, no penalty)* | Records the Vorbis comment encoder vendor string (reference libFLAC, FFmpeg Lavf, X Lossless Decoder [XLD], dBpoweramp, CUETools), provenance tags, and sibling `.cue` / `.log` extraction logs (Exact Audio Copy [EAC], XLD, CUETools, Whipper, dBpoweramp). |
+| `accuraterip` | **AccurateRip & CUETools Database (CTDB) Compact Disc Verification** | Computes offline AccurateRip version 1 and version 2 Cyclic Redundancy Check (CRC) checksums for Compact Disc Digital Audio (44.1 kHz, 16-bit, 2-channel) tracks and derives disc IDs from embedded cue sheets; flags audio that contradicts its own recorded AccurateRip checksum tag. |
 
 ### 5. Channel & Stereo Image Defects (Up to 15 Points)
 
@@ -89,13 +92,17 @@ Tracks are scored from **0 to 100** across five dimensions (**Source Authenticit
 | `effective_bandwidth_hz` | **Effective Audio Bandwidth (hertz [Hz])** | Highest frequency containing real musical energy (`22,050` hertz is full Compact Disc bandwidth). |
 | `effective_bits` | **Effective Bit Depth (bits)** | Actual active bit resolution carried by the audio samples (detects 16-bit audio padded inside a 24-bit file). |
 | `mdct_hf_dead85_pct` | **Modified Discrete Cosine Transform (MDCT) High-Frequency Dropout Percentage** | Percentage of short audio frames missing high-frequency energy above 18 kilohertz, a signature of lossy Advanced Audio Coding (AAC) or MP3 transcodes. |
+| `frame_grid_sparsity` | **Lossy Frame-Grid Quantization Sparsity** | Fraction of near-zero 12–20.5 kilohertz Modified Discrete Cosine Transform (MDCT) bins aligned to MP3 (576-sample) or AAC (1024-sample) frame grids. |
+| `sfb21_toggle_pct` | **Scalefactor Band 21 (Above 16 Kilohertz) Frame Toggling Percentage** | Percentage of consecutive codec-aligned frames where high-frequency energy above 16 kilohertz jumps sharply on and off. |
+| `glitch_zero_dropouts` | **Mid-Track Exact-Zero Digital Dropout Count** | Number of sudden mid-track runs of exact silence lasting 2–500 milliseconds surrounded by active audio. |
+| `glitch_stuck_sectors` | **Stuck Compact Disc Read Sector Repeat Count** | Number of repeated identical non-silent 588-sample Compact Disc Digital Audio (CD-DA) read sectors. |
 
 ## Workspace Layout
 
-- `crates/mqd-core` — Streaming multichannel (1–8 channel) Request for Comments 9639 (RFC 9639) Free Lossless Audio Codec (FLAC) decoder, full-file Secure Hash Algorithm 256-bit (SHA-256) and decoded-audio Message-Digest 5 (MD5) checksums, compile-time source checksum (`MQD_CODE_CHECKSUM` via `build.rs` covering source, `Cargo.toml`, and Digital Signal Processing [DSP] dependency lock versions), all 24 audio quality detectors, and the two-tier scoring engine.
+- `crates/mqd-core` — Streaming multichannel (1–8 channel) Request for Comments 9639 (RFC 9639) Free Lossless Audio Codec (FLAC) decoder, full-file Secure Hash Algorithm 256-bit (SHA-256) and decoded-audio Message-Digest 5 (MD5) checksums, compile-time source checksum (`MQD_CODE_CHECKSUM` via `build.rs` covering source, `Cargo.toml`, and Digital Signal Processing [DSP] dependency lock versions), all 27 audio quality detectors, and the two-tier scoring engine.
 - `crates/mqd-db` — SQLite database layer (schema v4, including operating-system `file_created_at`) with transactional forward migrations, foreign-database and downgrade guards (`PRAGMA application_id`), batched `BEGIN IMMEDIATE` writes, `STREAMINFO` MD5 move/retag fast path, scoped/safe stale-record purging (`ON DELETE CASCADE`), paged search, library statistics, date-cohort trend analysis, and the shared plain-English defect/metric glossary (`glossary.rs`).
 - `crates/mqd-match` — Pure-Rust Chromaprint acoustic fingerprinting (`rusty-chromaprint`), Unicode/whole-word tag normalization, shift-aligned same-master vs. remaster loudness-envelope comparison, and track/album replacement recommendations with strict Dynamic Range and source-authenticity protection.
-- `crates/mqd-mcp` — Strictly read-only standard input/output (stdio) Model Context Protocol (MCP) server (`protocolVersion: "2024-11-05"`) exposing server-level plain-English instructions and 6 tools (`status`, `stats`, `search_tracks`, `explain_track`, `list_flagged`, `list_recommendations`) with bounded `limit`/`cursor` pagination.
+- `crates/mqd-mcp` — Strictly read-only standard input/output (stdio) Model Context Protocol (MCP) server (protocol `2025-11-25`, compatible down to `2024-11-05`) exposing server-level plain-English instructions and 6 tools (`status`, `stats`, `search_tracks`, `explain_track`, `list_flagged`, `list_recommendations`) with bounded `limit`/`cursor` pagination.
 - `crates/mqd-cli` — `mqa-detector` command-line binary (`scan`, `stats`, `trends`, `purge`, `rank`, `compare`, `report`, `explain`, `status`, `mcp`).
 
 ## Timestamps, Checksums & Stale-Record Purging
@@ -177,16 +184,16 @@ mqa-detector mcp [--db /path/to/library.db]
 
 ## Model Context Protocol (MCP) Server (`mqa-detector mcp`)
 
-Speaks newline-delimited JSON-RPC 2.0 over standard input/output (`protocolVersion: "2024-11-05"`), strictly read-only toward both audio files and SQLite.
+Speaks newline-delimited JSON-RPC 2.0 over standard input/output (negotiates `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`), strictly read-only toward both audio files and SQLite.
 
-During `initialize`, the server returns plain-English `instructions` expanding all 24 detected audio defects and quality metrics so AI clients and end users do not need audio-engineering domain knowledge. Every tool and parameter description in `tools/list` also spells out defect abbreviations in full words.
+During `initialize`, the server returns plain-English `instructions` expanding all 27 detected audio defects and quality metrics so AI clients and end users do not need audio-engineering domain knowledge. Every tool and parameter description in `tools/list` also spells out defect abbreviations in full words.
 
 | Tool | Description |
 |---|---|
 | `status` | SQLite database location, schema version, active code checksum, fresh/stale counts, timestamps, and registered library roots |
 | `stats` | Format distribution, A–F grades, hard-gate counts, score and audio metric quantiles (Dynamic Range, Loudness, True Peak, clipping, stereo), detector hit rates, and top/bottom tracks |
 | `search_tracks` | Filter by `path`, `artist_or_title`, `role`, `grade`, `detector`/`verdict`, `min_score`/`max_score` (`limit`/`cursor`) |
-| `explain_track` | Every audio quality metric, all 24 defect detections with evidence, score deductions, timestamps, checksums, tags, and replacement recommendations for one track |
+| `explain_track` | Every audio quality metric, all 27 defect detections with evidence, score deductions, timestamps, checksums, tags, and replacement recommendations for one track |
 | `list_flagged` | Mirrors `report --only flagged\|mqa\|replace` (`mqa` = Master Quality Authenticated) with bounded pagination (`limit`/`cursor`) |
 | `list_recommendations` | Track-level and album-level better-quality replacements (`album_only`, `include_partial_albums`, `detector`, `min_delta`, `limit`/`cursor`) |
 

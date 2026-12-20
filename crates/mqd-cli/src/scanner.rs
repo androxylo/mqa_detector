@@ -408,7 +408,7 @@ fn analyze_one_isolated(
 }
 
 /// M18: Verify every FLAC frame (CRC-8/CRC-16, total sample count, and recomputed RFC 9639 PCM MD5)
-/// before trusting the STREAMINFO MD5 retag fast path. This skips all 24 DSP detectors and
+/// before trusting the STREAMINFO MD5 retag fast path. This skips the DSP detectors and
 /// Chromaprint fingerprinting while ensuring post-header audio corruption or truncation can never
 /// be masked as a benign metadata retag.
 fn verify_flac_audio_matches_md5(path: &Path, expected_md5: &str) -> bool {

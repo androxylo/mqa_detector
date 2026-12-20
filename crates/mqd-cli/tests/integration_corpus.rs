@@ -1443,3 +1443,179 @@ fn cli_step6_safety_rules_audio_hashes_unchanged_cli_validation_and_dry_run_dedu
         "purge --dry-run must deduplicate total_files_removed instead of double-counting: {prg}"
     );
 }
+
+#[test]
+fn cli_high_priority_new_detectors_dropout_sector_accuraterip_provenance() {
+    let dir = TempDir::new("new_dets");
+    let lib_dir = dir.path().join("lib");
+    let db_path = dir.path().join("library.db");
+    let bin = env!("CARGO_BIN_EXE_mqa-detector");
+
+    // 1. Track with mid-track 5 ms digital zero dropout + sibling EAC ripping log & .cue
+    let dropout_dir = lib_dir.join("DropoutAlbum");
+    let mut drop_pcm = gen_dynamic_stereo_pcm(44_100, 3, 16, 0.0);
+    // Boost steady mid energy so both 50 ms pre- and post-context exceed -30 dBFS around the gap
+    for i in 0..(44_100 * 3) {
+        let t = i as f64 / 44_100.0;
+        let l = (0.30 * (2.0 * PI * 440.0 * t).sin() + 0.15 * (2.0 * PI * 1_100.0 * t).sin()) * 32767.0;
+        let r = (0.30 * (2.0 * PI * 550.0 * t).cos() + 0.15 * (2.0 * PI * 1_320.0 * t).sin()) * 32767.0;
+        drop_pcm[i * 2] = l as i32;
+        drop_pcm[i * 2 + 1] = r as i32;
+    }
+    let gap = 44_100;
+    for f in gap..gap + 220 {
+        drop_pcm[f * 2] = 0;
+        drop_pcm[f * 2 + 1] = 0;
+    }
+    let drop_path = dropout_dir.join("01_dropout.flac");
+    write_flac(
+        &drop_path,
+        44_100,
+        16,
+        2,
+        &[("ARTIST", "Tester"), ("TITLE", "Dropout Track")],
+        &drop_pcm,
+    );
+    fs::write(
+        dropout_dir.join("Album.log"),
+        "Exact Audio Copy V1.6 from 23. October 2020\nEAC extraction logfile\n",
+    )
+    .unwrap();
+    fs::write(dropout_dir.join("Album.cue"), "FILE \"01_dropout.flac\" WAVE\n").unwrap();
+
+    // 2. Track with repeated identical 588-sample CD sector + mismatched AccurateRip CRC tag
+    let sector_dir = lib_dir.join("SectorAlbum");
+    let mut sec_pcm = vec![0i32; 588 * 160 * 2]; // exact multiple of 588 CD frames (~2.13 s)
+    for i in 0..(588 * 160) {
+        let t = i as f64 / 44_100.0;
+        let l = (0.25 * (2.0 * PI * 440.0 * t).sin() * 32767.0) as i32;
+        let r = (0.25 * (2.0 * PI * 660.0 * t).cos() * 32767.0) as i32;
+        sec_pcm[i * 2] = l;
+        sec_pcm[i * 2 + 1] = r;
+    }
+    let s1 = 20 * 588 * 2;
+    let s2 = 21 * 588 * 2;
+    let block: Vec<i32> = sec_pcm[s1..s1 + 588 * 2].to_vec();
+    sec_pcm[s2..s2 + 588 * 2].copy_from_slice(&block);
+    let sec_path = sector_dir.join("02_stuck_sector.flac");
+    write_flac(
+        &sec_path,
+        44_100,
+        16,
+        2,
+        &[
+            ("ARTIST", "Tester"),
+            ("TITLE", "Sector Repeat"),
+            ("TRACKNUMBER", "2/8"),
+            ("ACCURATERIPRESULT", "AccurateRip: Accurate (confidence 5) [DEADBEEF]"),
+        ],
+        &sec_pcm,
+    );
+
+    // 3. Clean CD track with matching AccurateRip CRC tag
+    let clean_dir = lib_dir.join("CleanArAlbum");
+    let mut clean_pcm = vec![0i32; 588 * 160 * 2];
+    for i in 0..(588 * 160) {
+        let t = i as f64 / 44_100.0;
+        clean_pcm[i * 2] = (0.25 * (2.0 * PI * 330.0 * t).sin() * 32767.0) as i32;
+        clean_pcm[i * 2 + 1] = (0.25 * (2.0 * PI * 495.0 * t).cos() * 32767.0) as i32;
+    }
+    let mut ar_tmp = mqd_core::detectors::accuraterip::AccurateRipDetector::new(44_100, 16, 2);
+    ar_tmp.push_stereo_i32(&clean_pcm);
+    let tmp_hdr = mqd_core::types::FlacHeaderInfo {
+        channels: 2,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        tags: vec![("TRACKNUMBER".into(), "2/8".into())],
+        ..Default::default()
+    };
+    let good_v2 = ar_tmp.finalize(&tmp_hdr).detail["crc_v2"].as_str().unwrap().to_string();
+    let clean_path = clean_dir.join("02_clean_ar.flac");
+    write_flac(
+        &clean_path,
+        44_100,
+        16,
+        2,
+        &[
+            ("ARTIST", "Tester"),
+            ("TITLE", "Clean AR"),
+            ("TRACKNUMBER", "2/8"),
+            (
+                "ACCURATERIPRESULT",
+                &format!("AccurateRip: Accurate (confidence 9) [{good_v2}]"),
+            ),
+        ],
+        &clean_pcm,
+    );
+
+    // Scan library, inspect via explain --json and stats
+    let scan_out = Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "scan",
+            lib_dir.to_str().unwrap(),
+            "--role",
+            "primary",
+        ])
+        .output()
+        .unwrap();
+    assert!(scan_out.status.success(), "stderr: {}", String::from_utf8_lossy(&scan_out.stderr));
+
+    let explain_json = |query: &str| -> serde_json::Value {
+        let out = Command::new(bin)
+            .args(["--db", db_path.to_str().unwrap(), "explain", query, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "explain {query} failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let find_det = |doc: &serde_json::Value, name: &str| -> serde_json::Value {
+        doc["detections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["detector"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing detector '{name}' in {doc}"))
+    };
+
+    let d_drop = explain_json("01_dropout.flac");
+    assert_eq!(find_det(&d_drop, "audio_glitch")["verdict"], "positive");
+    assert!(d_drop["metrics"]["glitch_zero_dropouts"].as_f64().unwrap() >= 1.0);
+    let prov = find_det(&d_drop, "encoder_provenance");
+    assert_eq!(prov["verdict"], "negative");
+    assert_eq!(prov["detail"]["has_log_file"], true);
+    assert_eq!(prov["detail"]["has_cue_file"], true);
+    assert_eq!(prov["detail"]["rip_log_tools"], serde_json::json!(["EAC"]));
+    assert!(
+        d_drop["score"]["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("audio glitches/dropouts"),
+        "expected audio glitch deduction in score explanation: {}",
+        d_drop["score"]
+    );
+
+    let d_sec = explain_json("02_stuck_sector.flac");
+    assert_eq!(find_det(&d_sec, "audio_glitch")["verdict"], "positive");
+    assert_eq!(d_sec["metrics"]["glitch_stuck_sectors"], 1.0);
+    let ar_bad = find_det(&d_sec, "accuraterip");
+    assert_eq!(ar_bad["verdict"], "positive");
+    assert_eq!(ar_bad["detail"]["tag_crc_matches"], false);
+    assert_eq!(ar_bad["detail"]["sector_aligned"], true);
+
+    let d_clean = explain_json("02_clean_ar.flac");
+    assert_eq!(find_det(&d_clean, "audio_glitch")["verdict"], "negative");
+    let ar_ok = find_det(&d_clean, "accuraterip");
+    assert_eq!(ar_ok["verdict"], "negative");
+    assert_eq!(ar_ok["detail"]["tag_crc_matches"], true);
+
+    let stats_out = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(stats_out.status.success());
+    let stats_json: serde_json::Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert_eq!(stats_json["total_files"], 3);
+}

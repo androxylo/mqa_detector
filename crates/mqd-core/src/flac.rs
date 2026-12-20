@@ -18,7 +18,7 @@ use flac_codec::metadata::{Cuesheet, VorbisComment};
 use flac_codec::stream::{ChannelAssignment, FrameIterator, SubframeWidth};
 
 use crate::hash::{FlacSampleMd5Hasher, bytes_to_hex};
-use crate::types::FlacHeaderInfo;
+use crate::types::{CuesheetToc, FlacHeaderInfo};
 
 /// Streaming multichannel FLAC frame reader returning interleaved raw `i32` frames.
 pub struct FlacStreamReader<R: Read> {
@@ -130,8 +130,13 @@ impl<R: Read> FlacStreamReader<R> {
             }
         });
 
+        let mut vendor_string = None;
         let mut tags = Vec::new();
         if let Some(vc) = frames.metadata().get::<VorbisComment>() {
+            let trimmed_vendor = vc.vendor_string.trim();
+            if !trimmed_vendor.is_empty() {
+                vendor_string = Some(trimmed_vendor.to_string());
+            }
             for field in &vc.fields {
                 if let Some((k, v)) = field.split_once('=') {
                     tags.push((k.trim().to_ascii_uppercase(), v.to_string()));
@@ -139,11 +144,11 @@ impl<R: Read> FlacStreamReader<R> {
             }
         }
 
-        let cuesheet_pre_emphasis = frames
+        let (cuesheet_pre_emphasis, cuesheet_toc) = frames
             .metadata()
             .get::<Cuesheet>()
-            .map(parse_cuesheet_track1_pre_emphasis)
-            .unwrap_or(false);
+            .map(|cs| (parse_cuesheet_track1_pre_emphasis(cs), parse_cuesheet_toc(cs)))
+            .unwrap_or((false, None));
 
         let header = FlacHeaderInfo {
             channels,
@@ -152,8 +157,10 @@ impl<R: Read> FlacStreamReader<R> {
             bits_per_sample: bits_per_sample as u16,
             total_samples: frames.total_samples(),
             streaminfo_md5,
+            vendor_string,
             tags,
             cuesheet_pre_emphasis,
+            cuesheet_toc,
         };
 
         let ch_bufs = (0..usize::from(channels)).map(|_| Vec::new()).collect();
@@ -326,6 +333,28 @@ fn parse_cuesheet_track1_pre_emphasis(cuesheet: &Cuesheet) -> bool {
         return track.pre_emphasis;
     }
     false
+}
+
+fn parse_cuesheet_toc(cuesheet: &Cuesheet) -> Option<CuesheetToc> {
+    let is_cdda = matches!(cuesheet, Cuesheet::CDDA { .. });
+    let mut track_offsets_samples = Vec::new();
+    let mut lead_out_samples = 0u64;
+    for track in cuesheet.tracks() {
+        if track.number.is_none() {
+            lead_out_samples = track.offset;
+        } else if !track.non_audio {
+            track_offsets_samples.push(track.offset);
+        }
+    }
+    if track_offsets_samples.is_empty() && lead_out_samples == 0 {
+        None
+    } else {
+        Some(CuesheetToc {
+            is_cdda,
+            track_offsets_samples,
+            lead_out_samples,
+        })
+    }
 }
 
 #[cfg(test)]

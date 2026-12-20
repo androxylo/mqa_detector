@@ -307,6 +307,7 @@ mod tests {
                 streaminfo_md5: Some("0123456789abcdef0123456789abcdef".into()),
                 tags: vec![("TITLE".into(), "Track 1".into())],
                 cuesheet_pre_emphasis: false,
+                ..Default::default()
             },
             decoded_frames: 44_100 * 60,
             duration_s: 60.0,
@@ -557,6 +558,7 @@ mod tests {
                     streaminfo_md5: Some(md5.to_string()),
                     tags: vec![],
                     cuesheet_pre_emphasis: false,
+                    ..Default::default()
                 },
                 decoded_frames: 44_100,
                 duration_s: 1.0,
@@ -901,6 +903,7 @@ mod tests {
                         ("TITLE".into(), title.into()),
                     ],
                     cuesheet_pre_emphasis: false,
+                    ..Default::default()
                 },
                 decoded_frames: 44_100 * 60,
                 duration_s: 60.0,

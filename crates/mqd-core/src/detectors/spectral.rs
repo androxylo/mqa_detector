@@ -48,10 +48,23 @@ pub struct SpectralAnalyzer {
     aac_dead_75: u64,
     aac_dead_85: u64,
     aac_hf_ratios_db: Vec<f32>,
+
+    // Bounded contiguous active excerpt (~3.0 s at 44.1/48 kHz) for offset-aligned MP3 (576)
+    // and AAC (1024) MDCT quantization-sparsity & sfb21 toggling analysis.
+    grid_started: bool,
+    grid_start_frame: Option<u64>,
+    frames_seen: u64,
+    grid_mid: Vec<f64>,
+    grid_side: Vec<f64>,
+    grid_mid_energy: f64,
+    grid_side_energy: f64,
 }
 
 const AAC_FRAME_LEN: usize = 1_024;
 const MAX_AAC_CHECK_FRAMES: u64 = 5_200; // ~120 seconds at 44.1 kHz
+const FRAME_GRID_CAPTURE_LEN: usize = 131_072; // ~2.97 s at 44.1 kHz, ~2.73 s at 48 kHz
+const FRAME_GRID_MAX_FRAMES: usize = 24;
+const FRAME_GRID_MIN_ACTIVE_RMS_SQ: f64 = 3.162e-5; // ~ -45 dBFS
 
 impl SpectralAnalyzer {
     pub fn new(sample_rate: u32, is_mono: bool) -> Self {
@@ -110,6 +123,21 @@ impl SpectralAnalyzer {
             aac_dead_75: 0,
             aac_dead_85: 0,
             aac_hf_ratios_db: Vec::new(),
+            grid_started: false,
+            grid_start_frame: None,
+            frames_seen: 0,
+            grid_mid: Vec::with_capacity(if enable_aac {
+                FRAME_GRID_CAPTURE_LEN
+            } else {
+                0
+            }),
+            grid_side: Vec::with_capacity(if enable_aac && !is_mono {
+                FRAME_GRID_CAPTURE_LEN
+            } else {
+                0
+            }),
+            grid_mid_energy: 0.0,
+            grid_side_energy: 0.0,
         }
     }
 
@@ -257,6 +285,52 @@ impl SpectralAnalyzer {
                 self.aac_pending.clear();
             }
         }
+
+        // Capture a contiguous active excerpt (~3.0 s) at 44.1/48 kHz for MP3 (576) / AAC (1024)
+        // offset-aligned MDCT frame-grid analysis.
+        if self.r2c_1024.is_some() && self.grid_mid.len() < FRAME_GRID_CAPTURE_LEN && n > 0 {
+            let mut start = 0usize;
+            if !self.grid_started {
+                let mut sq = 0.0;
+                for i in 0..n {
+                    let m = if self.is_mono {
+                        left[i]
+                    } else {
+                        0.5 * (left[i] + right[i])
+                    };
+                    let sd = if self.is_mono {
+                        0.0
+                    } else {
+                        0.5 * (left[i] - right[i])
+                    };
+                    sq += m * m + sd * sd;
+                }
+                if sq / (n as f64) >= FRAME_GRID_MIN_ACTIVE_RMS_SQ {
+                    self.grid_started = true;
+                    self.grid_start_frame = Some(self.frames_seen);
+                } else {
+                    start = n;
+                }
+            }
+            if self.grid_started && start < n {
+                let take = (FRAME_GRID_CAPTURE_LEN - self.grid_mid.len()).min(n - start);
+                for i in start..start + take {
+                    let m = if self.is_mono {
+                        left[i]
+                    } else {
+                        0.5 * (left[i] + right[i])
+                    };
+                    self.grid_mid_energy += m * m;
+                    self.grid_mid.push(m);
+                    if !self.is_mono {
+                        let sd = 0.5 * (left[i] - right[i]);
+                        self.grid_side_energy += sd * sd;
+                        self.grid_side.push(sd);
+                    }
+                }
+            }
+        }
+        self.frames_seen = self.frames_seen.saturating_add(n as u64);
     }
 
     /// Finalize all spectral detectors; returns `spectral_mqa_hint` for the MQA detector.
@@ -526,6 +600,56 @@ impl SpectralAnalyzer {
             && (hf_dead_85_pct >= 1.0 || hf_dead_75_pct >= 2.0);
         let aac_lavf24_suspected = aac_frame_aligned && is_lavf_24bit;
 
+        // Offset-aligned full-band MDCT frame-grid scan (MP3 576 / AAC 1024).
+        let grid_signal = if !self.is_mono
+            && self.grid_side_energy > 4.0 * self.grid_mid_energy
+            && self.grid_side.len() == self.grid_mid.len()
+        {
+            &self.grid_side
+        } else {
+            &self.grid_mid
+        };
+        let frame_grid = if matches!(self.sample_rate, 44_100 | 48_000) {
+            analyze_best_frame_grid(grid_signal, self.sample_rate)
+        } else {
+            None
+        };
+        let grid_base = self.grid_start_frame.unwrap_or(0);
+        let (
+            frame_grid_codec,
+            frame_grid_offset,
+            frame_grid_sparsity,
+            frame_grid_contrast,
+            frame_grid_z,
+            sfb21_toggle_pct,
+            sfb21_toggle_contrast,
+        ) = if let Some(ref fg) = frame_grid {
+            let file_aligned_off = ((grid_base + (fg.best_offset as u64)) % (fg.half_n as u64)) as usize;
+            metrics.insert("frame_grid_sparsity".into(), fg.best_sparsity);
+            metrics.insert("sfb21_toggle_pct".into(), fg.best_toggle_pct);
+            (
+                Some(fg.codec),
+                Some(file_aligned_off),
+                fg.best_sparsity,
+                fg.alignment_contrast,
+                fg.alignment_z,
+                fg.best_toggle_pct,
+                fg.toggle_contrast,
+            )
+        } else {
+            (None, None, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+        let frame_grid_confirmed = frame_grid_sparsity >= 0.45
+            && frame_grid_contrast >= 0.18
+            && frame_grid_z >= 5.0;
+        let frame_grid_suspected = !frame_grid_confirmed
+            && ((frame_grid_sparsity >= 0.25
+                && frame_grid_contrast >= 0.10
+                && frame_grid_z >= 3.5)
+                || (sfb21_toggle_pct >= 20.0
+                    && sfb21_toggle_contrast >= 8.0
+                    && frame_grid_sparsity >= 0.15));
+
         let (lossy_verdict, lossy_conf, cutoff_est, max_steepness_db) = if self.sample_rate < 40_000
         {
             // Low sample rate (<= 32 kHz): cannot evaluate 16–20 kHz lossy cutoffs against Nyquist
@@ -540,16 +664,18 @@ impl SpectralAnalyzer {
                 0.0,
             )
         } else {
-            // Scan candidate brick-wall MP3/AAC cutoffs (15.5, 16.0, 17.0, 18.0, 19.0, 19.5 kHz)
-            // using narrow adjacent bands (800 Hz below vs 1000 Hz above) to distinguish true
+            // Scan candidate brick-wall MP3/AAC cutoffs (15.5..=20.0 kHz)
+            // using narrow adjacent bands (800 Hz below vs 1200 Hz above) to distinguish true
             // codec brickwalls from naturally dark analog recordings.
             let candidates: &[(f64, u32)] = &[
                 (15_500.0, 15_500),
                 (16_000.0, 16_000),
                 (17_000.0, 17_000),
+                (17_500.0, 17_500),
                 (18_000.0, 18_000),
                 (19_000.0, 19_000),
                 (19_500.0, 19_500),
+                (20_000.0, 20_000),
             ];
             let mut best_cliff: Option<(u32, f64, f64)> = None; // (cutoff_hz, steepness_db, floor_below_mid)
             for &(fc, label_hz) in candidates {
@@ -578,15 +704,29 @@ impl SpectralAnalyzer {
                 if (fc_hz <= 17_000 && steep >= 30.0 && floor_rel >= 54.0)
                     || mdct_bimodal_lossy
                     || aac_lavf24_confirmed
+                    || frame_grid_confirmed
                 {
-                    (DetectorVerdict::Positive, 0.92, Some(fc_hz), steep)
+                    (
+                        DetectorVerdict::Positive,
+                        if frame_grid_confirmed && fc_hz > 17_000 {
+                            0.91
+                        } else {
+                            0.92
+                        },
+                        Some(fc_hz),
+                        steep,
+                    )
                 } else {
                     (DetectorVerdict::Inconclusive, 0.65, Some(fc_hz), steep)
                 }
             } else if mdct_bimodal_lossy {
                 (DetectorVerdict::Positive, 0.90, None, 0.0)
+            } else if frame_grid_confirmed {
+                (DetectorVerdict::Positive, 0.91, None, 0.0)
             } else if aac_lavf24_confirmed {
                 (DetectorVerdict::Positive, 0.88, None, 0.0)
+            } else if frame_grid_suspected {
+                (DetectorVerdict::Inconclusive, 0.68, None, 0.0)
             } else if aac_lavf24_suspected {
                 (DetectorVerdict::Inconclusive, 0.65, None, 0.0)
             } else if lossy_tag_hint.is_some() {
@@ -610,6 +750,13 @@ impl SpectralAnalyzer {
                 "mdct_hf_mid_p90_db": (hf_mid_p90_db * 10.0).round() / 10.0,
                 "aac_frame_aligned": aac_frame_aligned,
                 "lavf_24bit": is_lavf_24bit,
+                "frame_grid_codec": frame_grid_codec,
+                "frame_grid_offset": frame_grid_offset,
+                "frame_grid_sparsity": (frame_grid_sparsity * 10_000.0).round() / 10_000.0,
+                "frame_grid_contrast": (frame_grid_contrast * 10_000.0).round() / 10_000.0,
+                "frame_grid_z": (frame_grid_z * 100.0).round() / 100.0,
+                "sfb21_toggle_pct": (sfb21_toggle_pct * 10.0).round() / 10.0,
+                "sfb21_toggle_contrast": (sfb21_toggle_contrast * 10.0).round() / 10.0,
             }),
         ));
 
@@ -777,7 +924,7 @@ fn detect_lossy_tags(header: &FlacHeaderInfo) -> Option<String> {
     None
 }
 
-fn matches_lossy_encoder_string(vu: &str) -> bool {
+pub(crate) fn matches_lossy_encoder_string(vu: &str) -> bool {
     // Prefix/versioned codec signatures safe against English/musical substrings
     const SUBSTR_PATTERNS: &[&str] = &[
         "LAME3.",
@@ -824,6 +971,356 @@ fn detect_dsd_tags(header: &FlacHeaderInfo) -> bool {
             || (matches!(k.as_str(), "ENCODER" | "COMMENT" | "SOURCE")
                 && (vu.contains("DSD") || vu.contains("SACD")))
     })
+}
+
+/// Exact fast Type-IV MDCT over `2N` samples using two `RealFft(2N)` transforms and a sine window
+/// (`w[n] = sin(pi * (n + 0.5) / (2N))`), producing `N` MDCT coefficients.
+struct MdctPlan {
+    half_n: usize,
+    fft_len: usize,
+    r2c: Arc<dyn RealToComplex<f64>>,
+    pre_cos: Vec<f64>,
+    pre_sin: Vec<f64>,
+    post_cos: Vec<f64>,
+    post_sin: Vec<f64>,
+    buf_a: Vec<f64>,
+    buf_b: Vec<f64>,
+    spec_a: Vec<Complex<f64>>,
+    spec_b: Vec<Complex<f64>>,
+    scratch: Vec<Complex<f64>>,
+}
+
+impl MdctPlan {
+    fn new(planner: &mut RealFftPlanner<f64>, half_n: usize) -> Self {
+        let fft_len = half_n * 2;
+        let r2c = planner.plan_fft_forward(fft_len);
+        let n_f = half_n as f64;
+        let two_n = fft_len as f64;
+
+        let mut pre_cos = Vec::with_capacity(fft_len);
+        let mut pre_sin = Vec::with_capacity(fft_len);
+        for n in 0..fft_len {
+            let w = (PI * ((n as f64) + 0.5) / two_n).sin();
+            let ang = PI * (n as f64) / two_n;
+            pre_cos.push(w * ang.cos());
+            pre_sin.push(-w * ang.sin());
+        }
+
+        let n0 = (n_f + 1.0) * 0.5;
+        let mut post_cos = Vec::with_capacity(half_n);
+        let mut post_sin = Vec::with_capacity(half_n);
+        for k in 0..half_n {
+            let ang = -PI * n0 * ((k as f64) + 0.5) / n_f;
+            post_cos.push(ang.cos());
+            post_sin.push(ang.sin());
+        }
+
+        Self {
+            half_n,
+            fft_len,
+            spec_a: r2c.make_output_vec(),
+            spec_b: r2c.make_output_vec(),
+            scratch: r2c.make_scratch_vec(),
+            r2c,
+            pre_cos,
+            pre_sin,
+            post_cos,
+            post_sin,
+            buf_a: vec![0.0; fft_len],
+            buf_b: vec![0.0; fft_len],
+        }
+    }
+
+    fn forward(&mut self, block_2n: &[f64], out_n: &mut [f64]) {
+        debug_assert_eq!(block_2n.len(), self.fft_len);
+        debug_assert_eq!(out_n.len(), self.half_n);
+        for n in 0..self.fft_len {
+            let x = block_2n[n];
+            self.buf_a[n] = x * self.pre_cos[n];
+            self.buf_b[n] = x * self.pre_sin[n];
+        }
+        let _ = self
+            .r2c
+            .process_with_scratch(&mut self.buf_a, &mut self.spec_a, &mut self.scratch);
+        let _ = self
+            .r2c
+            .process_with_scratch(&mut self.buf_b, &mut self.spec_b, &mut self.scratch);
+        for k in 0..self.half_n {
+            let zr = self.spec_a[k].re - self.spec_b[k].im;
+            let zi = self.spec_a[k].im + self.spec_b[k].re;
+            out_n[k] = zr * self.post_cos[k] - zi * self.post_sin[k];
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FrameGridResult {
+    codec: &'static str,
+    half_n: usize,
+    best_offset: usize,
+    best_sparsity: f64,
+    alignment_contrast: f64,
+    alignment_z: f64,
+    best_toggle_pct: f64,
+    toggle_contrast: f64,
+}
+
+fn median_slice(vals: &mut [f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        0.5 * (vals[mid - 1] + vals[mid])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_grid_offset(
+    signal: &[f64],
+    plan: &mut MdctPlan,
+    coeffs: &mut [f64],
+    start_base: usize,
+    offset: usize,
+    max_frames: usize,
+    min_frames: usize,
+    mid_lo: usize,
+    mid_hi: usize,
+    hf_lo: usize,
+    hf_hi: usize,
+    sfb21_lo: usize,
+    sfb21_hi: usize,
+) -> Option<(f64, f64)> {
+    let n = plan.half_n;
+    let two_n = plan.fft_len;
+    if start_base + offset + two_n > signal.len() || hf_hi < hf_lo || mid_hi < mid_lo {
+        return None;
+    }
+    let mid_count = (mid_hi - mid_lo + 1) as f64;
+    let hf_count = (hf_hi - hf_lo + 1) as f64;
+    let sfb21_count = (sfb21_hi.saturating_sub(sfb21_lo) + 1) as f64;
+
+    let mut pos = start_base + offset;
+    let mut evaluated = 0usize;
+    let mut total_hf_bins = 0usize;
+    let mut sparse_hf_bins = 0usize;
+    let mut prev_sfb21_rel_db: Option<f64> = None;
+    let mut toggle_pairs = 0usize;
+    let mut toggle_hits = 0usize;
+
+    while pos + two_n <= signal.len() && evaluated < max_frames {
+        plan.forward(&signal[pos..pos + two_n], coeffs);
+        let mut mid_sq = 0.0;
+        for &c in &coeffs[mid_lo..=mid_hi] {
+            mid_sq += c * c;
+        }
+        let mid_rms = (mid_sq / mid_count).sqrt();
+        // Normalize against sqrt(N) so frame energy threshold is invariant between N=576 and N=1024
+        let norm_rms = mid_rms / (n as f64).sqrt();
+        if norm_rms >= 1e-4 {
+            let zero_thresh = 1e-3 * mid_rms; // -60 dB below this frame's 1–8 kHz MDCT RMS
+            for &c in &coeffs[hf_lo..=hf_hi] {
+                if c.abs() < zero_thresh {
+                    sparse_hf_bins += 1;
+                }
+            }
+            total_hf_bins += hf_count as usize;
+
+            if sfb21_hi >= sfb21_lo {
+                let mut sfb_sq = 0.0;
+                for &c in &coeffs[sfb21_lo..=sfb21_hi] {
+                    sfb_sq += c * c;
+                }
+                let rel_db = 10.0 * ((sfb_sq / sfb21_count + 1e-30) / (mid_rms * mid_rms + 1e-30)).log10();
+                if let Some(prev) = prev_sfb21_rel_db {
+                    toggle_pairs += 1;
+                    if (rel_db - prev).abs() >= 18.0 && rel_db.min(prev) <= -65.0 {
+                        toggle_hits += 1;
+                    }
+                }
+                prev_sfb21_rel_db = Some(rel_db);
+            }
+            evaluated += 1;
+        }
+        pos += n;
+    }
+
+    if evaluated < min_frames || total_hf_bins == 0 {
+        return None;
+    }
+    let sparsity = (sparse_hf_bins as f64) / (total_hf_bins as f64);
+    let toggle_pct = if toggle_pairs > 0 {
+        100.0 * (toggle_hits as f64) / (toggle_pairs as f64)
+    } else {
+        0.0
+    };
+    Some((sparsity, toggle_pct))
+}
+
+fn scan_frame_grid_for_codec(
+    planner: &mut RealFftPlanner<f64>,
+    signal: &[f64],
+    sample_rate: u32,
+    half_n: usize,
+    codec: &'static str,
+) -> Option<FrameGridResult> {
+    if signal.len() < 28 * half_n {
+        return None;
+    }
+    let nyq = (sample_rate as f64) * 0.5;
+    let freq_per_bin = nyq / (half_n as f64);
+    let max_bin = half_n - 1;
+
+    let mid_lo = ((1_000.0 / freq_per_bin).floor() as usize).clamp(1, max_bin);
+    let mid_hi = ((8_000.0 / freq_per_bin).ceil() as usize).clamp(mid_lo, max_bin);
+    let hf_upper = 20_500.0_f64.min(0.47 * (sample_rate as f64));
+    let hf_lo = ((12_000.0 / freq_per_bin).floor() as usize).clamp(1, max_bin);
+    let hf_hi = ((hf_upper / freq_per_bin).ceil() as usize).clamp(hf_lo, max_bin);
+    let sfb21_lo = ((16_000.0 / freq_per_bin).floor() as usize).clamp(1, max_bin);
+    let sfb21_hi = ((hf_upper / freq_per_bin).ceil() as usize).clamp(sfb21_lo, max_bin);
+
+    let mut plan = MdctPlan::new(planner, half_n);
+    let mut coeffs = vec![0.0; half_n];
+    // Start at `half_n` so every tested frame has full two-sided TDAC overlap-add coverage.
+    let start_base = half_n;
+
+    // Stage 1: Exact scan of EVERY offset `0..half_n` over 2 active frames (TDAC creates a
+    // 1-sample-wide Kronecker delta peak strictly at the true codec boundary).
+    let mut stage1: Vec<(usize, f64)> = Vec::with_capacity(half_n);
+    for off in 0..half_n {
+        if let Some((sp, _)) = evaluate_grid_offset(
+            signal,
+            &mut plan,
+            &mut coeffs,
+            start_base,
+            off,
+            2,
+            2,
+            mid_lo,
+            mid_hi,
+            hf_lo,
+            hf_hi,
+            sfb21_lo,
+            sfb21_hi,
+        ) {
+            stage1.push((off, sp));
+        }
+    }
+    if stage1.len() < 16 {
+        return None;
+    }
+
+    let mut sp_vals: Vec<f64> = stage1.iter().map(|c| c.1).collect();
+    let med_sp = median_slice(&mut sp_vals);
+    let mut abs_devs: Vec<f64> = stage1.iter().map(|c| (c.1 - med_sp).abs()).collect();
+    let mad = median_slice(&mut abs_devs);
+    let scale = (1.4826 * mad).max(0.005);
+
+    stage1.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // Stage 2: Verify the top 3 Stage-1 offsets across 24 active frames.
+    let mut best: Option<(usize, f64, f64)> = None;
+    for &(cand_off, _) in stage1.iter().take(3) {
+        if let Some((sp, tog)) = evaluate_grid_offset(
+            signal,
+            &mut plan,
+            &mut coeffs,
+            start_base,
+            cand_off,
+            FRAME_GRID_MAX_FRAMES,
+            8,
+            mid_lo,
+            mid_hi,
+            hf_lo,
+            hf_hi,
+            sfb21_lo,
+            sfb21_hi,
+        ) {
+            if best.is_none_or(|(_, bsp, _)| sp > bsp) {
+                best = Some((cand_off, sp, tog));
+            }
+        }
+    }
+    let (best_offset, best_sparsity, best_toggle_pct) = best?;
+
+    // Baseline sfb21 toggling median across 16 evenly spaced offsets (12 frames each).
+    let base_step = (half_n / 16).max(1);
+    let mut tog_vals: Vec<f64> = Vec::with_capacity(16);
+    for idx in 0..16 {
+        let off = idx * base_step;
+        if let Some((_, tog)) = evaluate_grid_offset(
+            signal,
+            &mut plan,
+            &mut coeffs,
+            start_base,
+            off,
+            12,
+            8,
+            mid_lo,
+            mid_hi,
+            hf_lo,
+            hf_hi,
+            sfb21_lo,
+            sfb21_hi,
+        ) {
+            tog_vals.push(tog);
+        }
+    }
+    let med_tog = median_slice(&mut tog_vals);
+
+    let alignment_contrast = (best_sparsity - med_sp).max(0.0);
+    let alignment_z = alignment_contrast / scale;
+    let toggle_contrast = (best_toggle_pct - med_tog).max(0.0);
+
+    Some(FrameGridResult {
+        codec,
+        half_n,
+        best_offset,
+        best_sparsity,
+        alignment_contrast,
+        alignment_z,
+        best_toggle_pct,
+        toggle_contrast,
+    })
+}
+
+fn analyze_best_frame_grid(signal: &[f64], sample_rate: u32) -> Option<FrameGridResult> {
+    let mut planner = RealFftPlanner::<f64>::new();
+    let mp3 = scan_frame_grid_for_codec(&mut planner, signal, sample_rate, 576, "mp3_576");
+    let aac = scan_frame_grid_for_codec(&mut planner, signal, sample_rate, 1024, "aac_1024");
+    match (mp3, aac) {
+        (Some(m), Some(a)) => {
+            if m.alignment_contrast >= a.alignment_contrast {
+                Some(m)
+            } else {
+                Some(a)
+            }
+        }
+        (Some(m), None) => Some(m),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+fn imdct_direct(coeffs_n: &[f64], out_2n: &mut [f64]) {
+    let half_n = coeffs_n.len();
+    let two_n = half_n * 2;
+    debug_assert_eq!(out_2n.len(), two_n);
+    let n_f = half_n as f64;
+    let n0 = (n_f + 1.0) * 0.5;
+    let norm = 2.0 / n_f;
+    for (n, dst) in out_2n.iter_mut().enumerate() {
+        let w = (PI * ((n as f64) + 0.5) / (two_n as f64)).sin();
+        let mut acc = 0.0;
+        for (k, &xk) in coeffs_n.iter().enumerate() {
+            acc += xk * (PI * ((n as f64) + n0) * ((k as f64) + 0.5) / n_f).cos();
+        }
+        *dst = norm * w * acc;
+    }
 }
 
 #[cfg(test)]
@@ -1008,5 +1505,122 @@ mod tests {
             "lossy tag hint must never lower spectral threshold to Positive hard gate"
         );
         assert!(lossy.detail["tag_hint"].is_string());
+    }
+
+    fn gen_broadband_noise(len: usize, mut seed: u64) -> Vec<f64> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 33) as f64) / ((1u64 << 31) as f64); // 0..1
+            out.push((u - 0.5) * 0.5);
+        }
+        out
+    }
+
+    fn make_mdct_quantized_signal(
+        src: &[f64],
+        sample_rate: u32,
+        half_n: usize,
+        offset: usize,
+    ) -> Vec<f64> {
+        let two_n = half_n * 2;
+        let mut planner = RealFftPlanner::<f64>::new();
+        let mut mdct = MdctPlan::new(&mut planner, half_n);
+        let mut coeffs = vec![0.0; half_n];
+        let mut synth = vec![0.0; two_n];
+        let mut out = vec![0.0; src.len()];
+
+        let nyq = (sample_rate as f64) * 0.5;
+        let freq_per_bin = nyq / (half_n as f64);
+        let hf_lo = (12_000.0 / freq_per_bin).floor() as usize;
+        let hf_hi = ((20_500.0 / freq_per_bin).ceil() as usize).min(half_n - 1);
+
+        let mut pos = offset;
+        while pos + two_n <= src.len() {
+            mdct.forward(&src[pos..pos + two_n], &mut coeffs);
+            // Keep only the loudest 15% of bins in 12-20.5 kHz (full-band sparse quantization, no cutoff cliff).
+            let mut mags: Vec<(usize, f64)> = (hf_lo..=hf_hi)
+                .map(|k| (k, coeffs[k].abs()))
+                .collect();
+            mags.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let zero_cnt = (mags.len() * 85) / 100;
+            for &(k, _) in &mags[..zero_cnt] {
+                coeffs[k] = 0.0;
+            }
+            imdct_direct(&coeffs, &mut synth);
+            for n in 0..two_n {
+                out[pos + n] += synth[n];
+            }
+            pos += half_n;
+        }
+        out
+    }
+
+    #[test]
+    fn mdct_plan_achieves_princen_bradley_perfect_reconstruction() {
+        let half_n = 576usize;
+        let two_n = half_n * 2;
+        let x = gen_broadband_noise(half_n * 8, 42);
+        let mut planner = RealFftPlanner::<f64>::new();
+        let mut mdct = MdctPlan::new(&mut planner, half_n);
+        let mut coeffs = vec![0.0; half_n];
+        let mut synth = vec![0.0; two_n];
+        let mut recon = vec![0.0; x.len()];
+
+        let mut pos = 0usize;
+        while pos + two_n <= x.len() {
+            mdct.forward(&x[pos..pos + two_n], &mut coeffs);
+            imdct_direct(&coeffs, &mut synth);
+            for n in 0..two_n {
+                recon[pos + n] += synth[n];
+            }
+            pos += half_n;
+        }
+
+        // Interior samples (where adjacent blocks overlap) reconstruct to machine precision.
+        let max_err = recon[half_n..x.len() - half_n]
+            .iter()
+            .zip(&x[half_n..x.len() - half_n])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-10, "MDCT/IMDCT max reconstruction error={max_err:e}");
+    }
+
+    #[test]
+    fn detects_offset_aligned_mp3_and_aac_frame_grids_without_false_positives() {
+        let fs = 44_100u32;
+        let noise = gen_broadband_noise(fs as usize * 3, 2026);
+
+        // 1. Clean unquantized broadband noise must stay Negative with near-zero contrast.
+        let clean_fg = analyze_best_frame_grid(&noise, fs).expect("grid result");
+        assert!(
+            clean_fg.alignment_contrast < 0.10,
+            "clean noise must not align to any MDCT frame grid: {clean_fg:?}"
+        );
+
+        // 2. MP3 576-sample MDCT-quantized full-band signal at non-zero offset 173.
+        let mp3_sig = make_mdct_quantized_signal(&noise, fs, 576, 173);
+        let mut sa_mp3 = SpectralAnalyzer::new(fs, true);
+        sa_mp3.push_stereo(&mp3_sig, &mp3_sig);
+        let mut m = BTreeMap::new();
+        let mut d = Vec::new();
+        sa_mp3.finalize(&FlacHeaderInfo::default(), mp3_sig.len() as u64, 3.0, Some(8.0), false, &mut m, &mut d);
+        let lossy_mp3 = d.iter().find(|x| x.detector == "lossy_origin").unwrap();
+        assert_eq!(lossy_mp3.verdict, DetectorVerdict::Positive, "mp3 lossy={}", lossy_mp3.detail);
+        assert_eq!(lossy_mp3.detail["frame_grid_codec"], "mp3_576");
+        assert_eq!(lossy_mp3.detail["frame_grid_offset"], 173);
+        assert!(m["frame_grid_sparsity"] >= 0.45);
+
+        // 3. AAC 1024-sample MDCT-quantized full-band signal at non-zero offset 319.
+        let aac_sig = make_mdct_quantized_signal(&noise, fs, 1024, 319);
+        let mut sa_aac = SpectralAnalyzer::new(fs, true);
+        sa_aac.push_stereo(&aac_sig, &aac_sig);
+        let mut m2 = BTreeMap::new();
+        let mut d2 = Vec::new();
+        sa_aac.finalize(&FlacHeaderInfo::default(), aac_sig.len() as u64, 3.0, Some(8.0), false, &mut m2, &mut d2);
+        let lossy_aac = d2.iter().find(|x| x.detector == "lossy_origin").unwrap();
+        assert_eq!(lossy_aac.verdict, DetectorVerdict::Positive, "aac lossy={}", lossy_aac.detail);
+        assert_eq!(lossy_aac.detail["frame_grid_codec"], "aac_1024");
+        assert_eq!(lossy_aac.detail["frame_grid_offset"], 319);
     }
 }

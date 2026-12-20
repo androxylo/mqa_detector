@@ -484,7 +484,7 @@ or 'mqa_tag' [Master Quality Authenticated metadata tag]). {MCP_DETECTOR_PARAM_H
             "name": "explain_track",
             "title": "Explain Track Quality",
             "annotations": readonly_annotations,
-            "description": "Return every stored audio quality metric, all 24 audio defect detector verdicts with supporting evidence, overall quality score (0..100) and A-F grade, 5-dimension breakdown (Source Authenticity, Dynamics, Mastering Defects, Channel Authenticity, Resolution), point deductions, analysis timestamps, checksums (full-file Secure Hash Algorithm 256-bit [SHA-256], embedded Free Lossless Audio Codec [FLAC] header Message-Digest 5 [MD5], recomputed decoded-audio Message-Digest 5 [MD5], and detector code checksum), metadata tags, and any replacement recommendations for one track.",
+            "description": "Return every stored audio quality metric, all 27 audio defect detector verdicts with supporting evidence, overall quality score (0..100) and A-F grade, 5-dimension breakdown (Source Authenticity, Dynamics, Mastering Defects, Channel Authenticity, Resolution), point deductions, analysis timestamps, checksums (full-file Secure Hash Algorithm 256-bit [SHA-256], embedded Free Lossless Audio Codec [FLAC] header Message-Digest 5 [MD5], recomputed decoded-audio Message-Digest 5 [MD5], and detector code checksum), metadata tags, and any replacement recommendations for one track.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

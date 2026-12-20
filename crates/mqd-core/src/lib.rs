@@ -11,10 +11,10 @@ pub mod scoring;
 pub mod types;
 
 /// Manual semantic version of the detector suite (bumped on major schema/detector milestones).
-pub const DETECTOR_VERSION: u32 = 1;
+pub const DETECTOR_VERSION: u32 = 2;
 
 /// Semantic version of the scoring/ranking algorithm (bumped when default scoring logic changes).
-pub const RANKING_VERSION: u32 = 1;
+pub const RANKING_VERSION: u32 = 2;
 
 /// Compile-time SHA-256 checksum over all source files in `crates/mqd-core/src` and `Cargo.toml`.
 ///

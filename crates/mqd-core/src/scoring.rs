@@ -49,6 +49,7 @@ pub struct ScoringWeights {
     pub broadcast_penalty: f64,
     pub pre_emphasis_penalty: f64,
     pub dc_offset_penalty: f64,
+    pub audio_glitch_penalty: f64,
 
     // Channel authenticity deductions
     pub dual_mono_penalty: f64,
@@ -80,6 +81,7 @@ impl Default for ScoringWeights {
             broadcast_penalty: 10.0,
             pre_emphasis_penalty: 5.0,
             dc_offset_penalty: 2.0,
+            audio_glitch_penalty: 10.0,
 
             dual_mono_penalty: 6.0,
             pseudo_stereo_penalty: 7.0,
@@ -111,6 +113,7 @@ impl ScoringWeights {
             ("broadcast_penalty", self.broadcast_penalty),
             ("pre_emphasis_penalty", self.pre_emphasis_penalty),
             ("dc_offset_penalty", self.dc_offset_penalty),
+            ("audio_glitch_penalty", self.audio_glitch_penalty),
             ("dual_mono_penalty", self.dual_mono_penalty),
             ("pseudo_stereo_penalty", self.pseudo_stereo_penalty),
             ("matrix_surround_penalty", self.matrix_surround_penalty),
@@ -397,6 +400,13 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
         deductions.push(Deduction {
             label: "DC offset".into(),
             points: w.dc_offset_penalty,
+        });
+    }
+    if input.verdict("audio_glitch") == DetectorVerdict::Positive {
+        master -= w.audio_glitch_penalty;
+        deductions.push(Deduction {
+            label: "audio glitches/dropouts".into(),
+            points: w.audio_glitch_penalty,
         });
     }
     let mastering_defects = safe_bound(master, 0.0, w.mastering_defects_max);

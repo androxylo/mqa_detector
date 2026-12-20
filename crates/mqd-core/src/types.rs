@@ -81,6 +81,16 @@ pub struct FileIdentity {
     pub head_hash: String,
 }
 
+/// Compact table of contents extracted from an embedded FLAC `CUESHEET` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CuesheetToc {
+    pub is_cdda: bool,
+    /// Start offsets of audio tracks in samples (relative to start of FLAC stream).
+    pub track_offsets_samples: Vec<u64>,
+    /// Lead-out offset in samples (relative to start of FLAC stream).
+    pub lead_out_samples: u64,
+}
+
 /// Metadata parsed from a FLAC file's header blocks (`STREAMINFO`, `VORBIS_COMMENT`, `CUESHEET`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlacHeaderInfo {
@@ -91,10 +101,16 @@ pub struct FlacHeaderInfo {
     pub total_samples: Option<u64>,
     /// 32-char lowercase hex `STREAMINFO.md5`, or `None` when all-zero/unset.
     pub streaminfo_md5: Option<String>,
+    /// Vorbis comment vendor string (e.g. `"reference libFLAC 1.4.3"`, `"Lavf60.16.100"`).
+    #[serde(default)]
+    pub vendor_string: Option<String>,
     /// Raw Vorbis comment `(KEY_UPPER, value)` pairs.
     pub tags: Vec<(String, String)>,
     /// True if an embedded `CUESHEET` sets the CD-DA pre-emphasis bit on track 1.
     pub cuesheet_pre_emphasis: bool,
+    /// Embedded `CUESHEET` disc TOC offsets and lead-out (for AccurateRip Disc ID calculation).
+    #[serde(default)]
+    pub cuesheet_toc: Option<CuesheetToc>,
 }
 
 impl FlacHeaderInfo {

@@ -31,7 +31,7 @@ pub struct MetricDoc {
     pub plain_english: &'static str,
 }
 
-/// Complete catalog of all 24 audio defect detectors with every abbreviation expanded in full words.
+/// Complete catalog of all 27 audio defect detectors with every abbreviation expanded in full words.
 pub const DEFECT_GLOSSARY: &[DefectDoc] = &[
     // --- Hard-Gate / Severe Defects (automatic Grade F, score capped at 39.9/100) ---
     DefectDoc {
@@ -144,6 +144,24 @@ pub const DEFECT_GLOSSARY: &[DefectDoc] = &[
         category: "Mastering Defects",
         full_name: "Direct Current (DC) Offset",
         plain_english: "Constant positive or negative shift in the audio waveform away from zero center, wasting loudness headroom and risking audible clicks or pops at track boundaries.",
+    },
+    DefectDoc {
+        id: "audio_glitch",
+        category: "Mastering Defects",
+        full_name: "Digital Dropouts, Stuck Compact Disc Sectors, and Impulsive Glitches",
+        plain_english: "Mid-track silence dropouts lasting at least 2 milliseconds, repeated identical 588-sample Compact Disc Digital Audio (CD-DA) read sectors, or sharp single-sample clicks/spikes indicative of ripping or transfer errors.",
+    },
+    DefectDoc {
+        id: "encoder_provenance",
+        category: "Source Authenticity (Informational, no penalty)",
+        full_name: "Encoder Vendor String and Ripping Provenance",
+        plain_english: "Records which software encoded the Free Lossless Audio Codec (FLAC) file (such as reference libFLAC, FFmpeg Lavf, X Lossless Decoder [XLD], dBpoweramp, or CUETools) and whether a sibling ripping cue sheet (.cue) or extraction log (.log from Exact Audio Copy [EAC], XLD, CUETools, Whipper, or dBpoweramp) sits next to the track.",
+    },
+    DefectDoc {
+        id: "accuraterip",
+        category: "Source Authenticity (Informational unless recorded checksum contradicts audio)",
+        full_name: "AccurateRip and CUETools Database (CTDB) Compact Disc Verification",
+        plain_english: "Computes offline AccurateRip version 1 and version 2 Cyclic Redundancy Check (CRC) checksums for Compact Disc Digital Audio (CD-DA) tracks (44.1 kilohertz, 16-bit, 2-channel), derives the AccurateRip disc identifier from any embedded cue sheet table of contents, and flags audio that contradicts its own recorded AccurateRip checksum tag.",
     },
     // --- Channel & Stereo Image Defects ---
     DefectDoc {
@@ -261,6 +279,26 @@ pub const METRIC_GLOSSARY: &[MetricDoc] = &[
         full_name: "Modified Discrete Cosine Transform (MDCT) High-Frequency Dropout Percentage",
         plain_english: "Percentage of short audio frames with dead high-frequency bands above 18 kilohertz, a fingerprint of lossy Advanced Audio Coding (AAC) or MP3 transcodes.",
     },
+    MetricDoc {
+        id: "frame_grid_sparsity",
+        full_name: "Lossy Codec Frame-Grid Quantization Sparsity",
+        plain_english: "Fraction of near-zero high-frequency (12 to 20.5 kilohertz) Modified Discrete Cosine Transform (MDCT) bins aligned strictly to Moving Picture Experts Group Audio Layer III (MP3, 576 samples) or Advanced Audio Coding (AAC, 1024 samples) frame boundaries.",
+    },
+    MetricDoc {
+        id: "sfb21_toggle_pct",
+        full_name: "Scalefactor Band 21 (Above 16 Kilohertz) Frame Toggling Percentage",
+        plain_english: "Percentage of consecutive codec-aligned frames where energy above 16 kilohertz (Scalefactor Band 21) jumps sharply on and off, a common fingerprint of lossy compression.",
+    },
+    MetricDoc {
+        id: "glitch_zero_dropouts",
+        full_name: "Mid-Track Exact-Zero Digital Dropout Count",
+        plain_english: "Number of sudden mid-track runs of exact digital silence lasting 2 to 500 milliseconds surrounded by active audio.",
+    },
+    MetricDoc {
+        id: "glitch_stuck_sectors",
+        full_name: "Stuck Compact Disc Read Sector Repeat Count",
+        plain_english: "Number of consecutive identical non-silent 588-sample Compact Disc Digital Audio (CD-DA) sectors caused by a stuck optical drive read error.",
+    },
 ];
 
 /// Look up a defect detector's plain-English documentation by its identifier.
@@ -326,6 +364,16 @@ DETECTED AUDIO DEFECTS (PLAIN-ENGLISH GUIDE — NO AUDIO DOMAIN KNOWLEDGE REQUIR
                          sounds unnaturally bright and harsh unless a de-emphasis filter is applied.
     dc_offset            Direct Current (DC) Offset: constant waveform shift away from zero center,
                          wasting headroom and risking clicks or pops between tracks.
+    audio_glitch         Digital Dropouts, Stuck Compact Disc Sectors & Glitches: sudden mid-track
+                         zero-silence dropouts (>=2 ms), repeated identical 588-sample Compact Disc
+                         Digital Audio (CD-DA) read sectors, or sharp single-sample spikes.
+    encoder_provenance   Encoder Vendor & Ripping Provenance (informational, no penalty): encoder
+                         vendor string (reference libFLAC, FFmpeg Lavf, X Lossless Decoder [XLD],
+                         dBpoweramp, CUETools) and sibling .cue / .log ripper logs (Exact Audio
+                         Copy [EAC], XLD, CUETools, Whipper, dBpoweramp).
+    accuraterip          AccurateRip / CUETools Database (CTDB) Verification: offline version 1 &
+                         version 2 Cyclic Redundancy Check (CRC) checksums for Compact Disc Digital
+                         Audio (CD-DA) tracks; flags mismatches against recorded AccurateRip tags.
 
   Channel & Stereo Image Defects:
     multichannel         Multichannel Surround Audio: more than 2 channels (e.g., 5.1/7.1 surround)
@@ -393,6 +441,16 @@ DETECTED AUDIO DEFECTS (PLAIN-ENGLISH GUIDE — NO AUDIO DOMAIN KNOWLEDGE REQUIR
                          sounds unnaturally bright and harsh unless a de-emphasis filter is applied.
     dc_offset            Direct Current (DC) Offset: constant waveform shift away from zero center,
                          wasting headroom and risking clicks or pops between tracks.
+    audio_glitch         Digital Dropouts, Stuck Compact Disc Sectors & Glitches: sudden mid-track
+                         zero-silence dropouts (>=2 ms), repeated identical 588-sample Compact Disc
+                         Digital Audio (CD-DA) read sectors, or sharp single-sample spikes.
+    encoder_provenance   Encoder Vendor & Ripping Provenance (informational, no penalty): encoder
+                         vendor string (reference libFLAC, FFmpeg Lavf, X Lossless Decoder [XLD],
+                         dBpoweramp, CUETools) and sibling .cue / .log ripper logs (Exact Audio
+                         Copy [EAC], XLD, CUETools, Whipper, dBpoweramp).
+    accuraterip          AccurateRip / CUETools Database (CTDB) Verification: offline version 1 &
+                         version 2 Cyclic Redundancy Check (CRC) checksums for Compact Disc Digital
+                         Audio (CD-DA) tracks; flags mismatches against recorded AccurateRip tags.
 
   Channel & Stereo Image Defects:
     multichannel         Multichannel Surround Audio: more than 2 channels (e.g., 5.1/7.1 surround)
@@ -425,7 +483,13 @@ AUDIO QUALITY METRICS & ABBREVIATIONS:
     effective_bandwidth_hz  Effective Audio Bandwidth (hertz): highest frequency with real musical energy.
     effective_bits          Effective Bit Depth (bits): real active precision (detects zero-padded 24-bit files).
     mdct_hf_dead85_pct      Modified Discrete Cosine Transform (MDCT) High-Frequency Dropout Percentage:
-                            share of frames missing high frequencies above 18 kilohertz (lossy transcode sign).";
+                            share of frames missing high frequencies above 18 kilohertz (lossy transcode sign).
+    frame_grid_sparsity     Lossy Frame-Grid Quantization Sparsity: fraction of near-zero 12-20.5 kHz
+                            MDCT bins aligned to MP3 (576-sample) or AAC (1024-sample) frame grids.
+    sfb21_toggle_pct        Scalefactor Band 21 (>16 kHz) Frame Toggling Percentage: share of adjacent
+                            frames toggling energy above 16 kilohertz sharply on and off.
+    glitch_zero_dropouts    Mid-Track Digital Dropout Count: sudden exact-zero gaps (2-500 ms) in audio.
+    glitch_stuck_sectors    Stuck Compact Disc Read Sector Count: repeated identical 588-sample sectors.";
 
 /// Complete detector filter reference for MCP `tools/list` parameter schemas.
 pub const MCP_DETECTOR_PARAM_HELP: &str = "\
@@ -450,7 +514,10 @@ Dynamics & Mastering: \
 'intersample_overs' (Inter-Sample Overs: reconstructed analog True Peak exceeding 0 decibels True Peak [dBTP] in Digital-to-Analog Converters [DACs]), \
 'broadcast_processed' (Frequency Modulation [FM] radio broadcast processing: 15-kilohertz low-pass filter or 19-kilohertz stereo pilot tone), \
 'pre_emphasis' (Compact Disc [CD] Pre-Emphasis treble boost requiring de-emphasis on playback), \
-'dc_offset' (Direct Current [DC] Offset: constant waveform shift from zero center). \
+'dc_offset' (Direct Current [DC] Offset: constant waveform shift from zero center), \
+'audio_glitch' (Digital Dropouts, Stuck 588-sample Compact Disc Digital Audio [CD-DA] Sectors, or single-sample impulsive glitches), \
+'encoder_provenance' (Encoder vendor string and sibling ripping log/cue provenance; informational, no penalty), \
+'accuraterip' (AccurateRip version 1/2 Cyclic Redundancy Check [CRC] and CUETools Database [CTDB] Compact Disc verification; flags recorded checksum mismatches). \
 Channel & Stereo Image: \
 'multichannel' (Multichannel surround audio with more than 2 channels), \
 'dual_mono' (Dual Mono: identical audio in left and right stereo channels), \
@@ -496,6 +563,9 @@ mod tests {
             "broadcast_processed",
             "pre_emphasis",
             "dc_offset",
+            "audio_glitch",
+            "encoder_provenance",
+            "accuraterip",
             "multichannel",
             "dual_mono",
             "pseudo_stereo",
@@ -539,6 +609,11 @@ mod tests {
             "Modified Discrete Cosine Transform",
             "Compact Disc",
             "Digital-to-Analog Converter",
+            "Cyclic Redundancy Check",
+            "Exact Audio Copy",
+            "X Lossless Decoder",
+            "CUETools Database",
+            "Scalefactor Band 21",
         ];
         let normalize_ws = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let cli_norm = normalize_ws(CLI_DEFECT_AND_METRIC_GLOSSARY);
