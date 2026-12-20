@@ -17,9 +17,22 @@ try {
     $libPath = Join-Path $impDir "sqlite3.lib"
 
     if (-not (Test-Path $libPath)) {
-        $libExe = Get-ChildItem "C:\Program Files*\Microsoft Visual Studio" -Recurse -Filter "lib.exe" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'Hostx64\\x64\\lib\.exe$' } |
-            Select-Object -First 1
+        $libExe = $null
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $vswhere) {
+            $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+            if ($vsInstall) {
+                $libExe = Get-ChildItem (Join-Path $vsInstall "VC\Tools\MSVC") -Filter "lib.exe" -Recurse -ErrorAction SilentlyContinue |
+                    Where-Object { $_.FullName -match 'Hostx64\\x64\\lib\.exe$' } |
+                    Sort-Object FullName -Descending |
+                    Select-Object -First 1
+            }
+        }
+        if (-not $libExe) {
+            $libExe = Get-ChildItem "C:\Program Files*\Microsoft Visual Studio" -Recurse -Filter "lib.exe" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'Hostx64\\x64\\lib\.exe$' } |
+                Select-Object -First 1
+        }
         if (-not $libExe) {
             throw "Could not find MSVC Hostx64\x64\lib.exe to build winsqlite3 import library."
         }

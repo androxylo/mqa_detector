@@ -186,6 +186,8 @@ mqa-detector mcp [--db /path/to/library.db]
 
 Speaks newline-delimited JSON-RPC 2.0 over standard input/output (negotiates `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`), strictly read-only toward both audio files and SQLite.
 
+> **Privacy / Security note:** MCP tool responses return the absolute library root paths and relative file paths stored in the local SQLite database. `mqa-detector mcp` is designed for trusted local AI clients over standard input/output (stdio) and should not be exposed to untrusted remote callers.
+
 During `initialize`, the server returns plain-English `instructions` expanding all 27 detected audio defects and quality metrics so AI clients and end users do not need audio-engineering domain knowledge. Every tool and parameter description in `tools/list` also spells out defect abbreviations in full words.
 
 | Tool | Description |

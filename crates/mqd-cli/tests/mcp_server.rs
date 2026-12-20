@@ -325,12 +325,16 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
     assert_eq!(stats["total_files"], 3);
     assert_eq!(stats["ok_files"], 3);
 
-    // 3. search_tracks pagination (limit=1, total=2, next_cursor="1" -> page 2 next_cursor=null)
+    // 3. search_tracks pagination (limit=1, total=2, next_cursor="1:<hash>" -> page 2 next_cursor=null)
     let (err, p1) = parse_tool_payload(&resps[3]);
     assert!(!err);
     assert_eq!(p1["total"], 2);
     assert_eq!(p1["returned"], 1);
-    assert_eq!(p1["next_cursor"], "1");
+    assert!(
+        p1["next_cursor"].as_str().is_some_and(|c| c.starts_with("1:")),
+        "expected filter-bound cursor starting with '1:', got {:?}",
+        p1["next_cursor"]
+    );
 
     let (err, p2) = parse_tool_payload(&resps[4]);
     assert!(!err);

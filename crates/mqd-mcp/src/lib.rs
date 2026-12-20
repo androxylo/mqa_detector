@@ -8,7 +8,7 @@
 //! (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`).
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -585,6 +585,7 @@ enum ValidatedToolCall {
         filter: TrackSearchFilter,
         limit: usize,
         offset: usize,
+        filter_hash: String,
     },
     ExplainTrack {
         query: String,
@@ -594,6 +595,7 @@ enum ValidatedToolCall {
         role: Option<RootRole>,
         limit: usize,
         offset: usize,
+        filter_hash: String,
     },
     ListRecommendations {
         album_only: bool,
@@ -602,6 +604,7 @@ enum ValidatedToolCall {
         min_delta: Option<f64>,
         limit: usize,
         offset: usize,
+        filter_hash: String,
     },
 }
 
@@ -686,7 +689,7 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
                     "cursor",
                 ],
             )?;
-            let (limit, offset) = parse_pagination(args)?;
+            let (limit, offset, filter_hash) = parse_pagination(name, args)?;
             let role = parse_optional_role(args)?;
             let path_contains = parse_opt_string(args, "path")?;
             let query = parse_opt_string(args, "artist_or_title")?;
@@ -751,6 +754,7 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
                 },
                 limit,
                 offset,
+                filter_hash,
             })
         }
         "explain_track" => {
@@ -775,7 +779,7 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
                 ));
             }
             let role = parse_optional_role(args)?;
-            let (limit, offset) = parse_pagination(args)?;
+            let (limit, offset, filter_hash) = parse_pagination(name, args)?;
             if only == "replace" {
                 Ok(ValidatedToolCall::ListRecommendations {
                     album_only: false,
@@ -784,6 +788,7 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
                     min_delta: None,
                     limit,
                     offset,
+                    filter_hash,
                 })
             } else {
                 Ok(ValidatedToolCall::ListFlagged {
@@ -791,6 +796,7 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
                     role,
                     limit,
                     offset,
+                    filter_hash,
                 })
             }
         }
@@ -806,7 +812,7 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
                     "cursor",
                 ],
             )?;
-            let (limit, offset) = parse_pagination(args)?;
+            let (limit, offset, filter_hash) = parse_pagination(name, args)?;
             let album_only = parse_opt_bool(args, "album_only", false)?;
             let include_partial = parse_opt_bool(args, "include_partial_albums", true)?;
             let detector = parse_opt_string(args, "detector")?
@@ -820,6 +826,7 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
                 min_delta,
                 limit,
                 offset,
+                filter_hash,
             })
         }
         other => Err(format!("unknown MCP tool '{other}'")),
@@ -837,14 +844,16 @@ fn dispatch_validated_tool(db_path: &Path, call: ValidatedToolCall) -> Result<Va
             filter,
             limit,
             offset,
-        } => tool_search_tracks(&db, &filter, limit, offset),
+            filter_hash,
+        } => tool_search_tracks(&db, &filter, limit, offset, &filter_hash),
         ValidatedToolCall::ExplainTrack { query } => tool_explain_track(&db, &query),
         ValidatedToolCall::ListFlagged {
             only,
             role,
             limit,
             offset,
-        } => tool_list_flagged(&db, &only, role, limit, offset),
+            filter_hash,
+        } => tool_list_flagged(&db, &only, role, limit, offset, &filter_hash),
         ValidatedToolCall::ListRecommendations {
             album_only,
             include_partial,
@@ -852,6 +861,7 @@ fn dispatch_validated_tool(db_path: &Path, call: ValidatedToolCall) -> Result<Va
             min_delta,
             limit,
             offset,
+            filter_hash,
         } => tool_list_recommendations(
             &db,
             album_only,
@@ -860,11 +870,79 @@ fn dispatch_validated_tool(db_path: &Path, call: ValidatedToolCall) -> Result<Va
             min_delta,
             limit,
             offset,
+            &filter_hash,
         ),
     }
 }
 
-fn parse_pagination(args: &Value) -> Result<(usize, usize), String> {
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+fn hash_canonical_json(hash: &mut u64, val: &Value) {
+    match val {
+        Value::Null => fnv1a_update(hash, b"N"),
+        Value::Bool(b) => fnv1a_update(hash, if *b { b"T" } else { b"F" }),
+        Value::Number(n) => {
+            fnv1a_update(hash, b"D");
+            fnv1a_update(hash, n.to_string().as_bytes());
+            fnv1a_update(hash, b";");
+        }
+        Value::String(s) => {
+            fnv1a_update(hash, b"S");
+            fnv1a_update(hash, s.len().to_le_bytes().as_slice());
+            fnv1a_update(hash, s.as_bytes());
+        }
+        Value::Array(arr) => {
+            fnv1a_update(hash, b"[");
+            for item in arr {
+                hash_canonical_json(hash, item);
+                fnv1a_update(hash, b",");
+            }
+            fnv1a_update(hash, b"]");
+        }
+        Value::Object(map) => {
+            fnv1a_update(hash, b"{");
+            let sorted: BTreeMap<&str, &Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (k, v) in sorted {
+                fnv1a_update(hash, k.len().to_le_bytes().as_slice());
+                fnv1a_update(hash, k.as_bytes());
+                fnv1a_update(hash, b"=");
+                hash_canonical_json(hash, v);
+                fnv1a_update(hash, b";");
+            }
+            fnv1a_update(hash, b"}");
+        }
+    }
+}
+
+fn cursor_filter_hash(tool_name: &str, args: &Value) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut hash, tool_name.as_bytes());
+    fnv1a_update(&mut hash, b"\0");
+    if let Some(obj) = args.as_object() {
+        let sorted: BTreeMap<&str, &Value> = obj
+            .iter()
+            .filter(|(k, v)| !v.is_null() && k.as_str() != "cursor" && k.as_str() != "limit")
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        for (k, v) in sorted {
+            fnv1a_update(&mut hash, k.len().to_le_bytes().as_slice());
+            fnv1a_update(&mut hash, k.as_bytes());
+            fnv1a_update(&mut hash, b"=");
+            hash_canonical_json(&mut hash, v);
+            fnv1a_update(&mut hash, b";");
+        }
+    }
+    format!("{hash:016x}")
+}
+
+fn parse_pagination(tool_name: &str, args: &Value) -> Result<(usize, usize, String), String> {
+    let filter_hash = cursor_filter_hash(tool_name, args);
     let limit = match args.get("limit") {
         None | Some(Value::Null) => DEFAULT_PAGE_LIMIT,
         Some(v) => {
@@ -883,22 +961,38 @@ fn parse_pagination(args: &Value) -> Result<(usize, usize), String> {
             let s = v
                 .as_str()
                 .ok_or_else(|| "parameter 'cursor' must be a string".to_string())?;
-            if s.trim().is_empty() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
                 0usize
+            } else if let Some((off_s, hash_s)) = trimmed.split_once(':') {
+                let off = off_s
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid pagination cursor '{s}'"))?;
+                if hash_s != filter_hash {
+                    return Err(
+                        "pagination cursor does not match the current filter arguments".to_string(),
+                    );
+                }
+                off
             } else {
-                s.trim()
+                trimmed
                     .parse::<usize>()
                     .map_err(|_| format!("invalid pagination cursor '{s}'"))?
             }
         }
     };
-    Ok((limit, offset))
+    Ok((limit, offset, filter_hash))
 }
 
-fn next_cursor_for(offset: usize, returned: usize, total: usize) -> Option<String> {
+fn next_cursor_for(
+    offset: usize,
+    returned: usize,
+    total: usize,
+    filter_hash: &str,
+) -> Option<String> {
     let next = offset.saturating_add(returned);
     if next < total {
-        Some(next.to_string())
+        Some(format!("{next}:{filter_hash}"))
     } else {
         None
     }
@@ -1066,6 +1160,7 @@ fn tool_search_tracks(
     filter: &TrackSearchFilter,
     limit: usize,
     offset: usize,
+    filter_hash: &str,
 ) -> Result<Value, String> {
     let (page, total) = db
         .search_tracks_paged(filter, RANKING_VERSION, limit, offset)
@@ -1079,7 +1174,7 @@ fn tool_search_tracks(
         "total": total,
         "returned": returned,
         "limit": limit,
-        "next_cursor": next_cursor_for(offset, returned, total),
+        "next_cursor": next_cursor_for(offset, returned, total, filter_hash),
     }))
 }
 
@@ -1114,6 +1209,7 @@ fn tool_list_flagged(
     role_filter: Option<RootRole>,
     limit: usize,
     offset: usize,
+    filter_hash: &str,
 ) -> Result<Value, String> {
     let (page, total) = db
         .list_flagged_paged(only, role_filter, RANKING_VERSION, limit, offset)
@@ -1128,7 +1224,7 @@ fn tool_list_flagged(
         "total": total,
         "returned": returned,
         "limit": limit,
-        "next_cursor": next_cursor_for(offset, returned, total),
+        "next_cursor": next_cursor_for(offset, returned, total, filter_hash),
     }))
 }
 
@@ -1157,6 +1253,7 @@ fn tool_list_recommendations(
     min_delta: Option<f64>,
     limit: usize,
     offset: usize,
+    filter_hash: &str,
 ) -> Result<Value, String> {
     let recs = db
         .list_recommendations(RANKING_VERSION)
@@ -1238,7 +1335,7 @@ fn tool_list_recommendations(
         "total": total,
         "returned": returned,
         "limit": limit,
-        "next_cursor": next_cursor_for(offset, returned, total),
+        "next_cursor": next_cursor_for(offset, returned, total, filter_hash),
     }))
 }
 
@@ -1486,5 +1583,68 @@ mod tests {
             assert_eq!(t["annotations"]["idempotentHint"], true);
             assert_eq!(t["annotations"]["openWorldHint"], false);
         }
+    }
+
+    #[test]
+    fn cursor_filter_binding_rejects_mismatched_filter() {
+        let path = temp_db_path("cursor_bind");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut db = Database::open(&path).unwrap();
+            let root = db.upsert_root("/music/pri", RootRole::Primary, false).unwrap();
+            for (i, rel) in ["a.flac", "b.flac"].iter().enumerate() {
+                let id = mqd_core::types::FileIdentity {
+                    size: 1000 + i as u64,
+                    mtime: 100,
+                    created_at: None,
+                    file_sha256: format!("{i:064x}"),
+                    head_hash: format!("{i:032x}"),
+                };
+                db.upsert_failed_file(
+                    root.id,
+                    rel,
+                    &id,
+                    "err",
+                    None,
+                    mqd_core::DETECTOR_VERSION,
+                    mqd_core::CURRENT_CODE_CHECKSUM,
+                )
+                .unwrap();
+            }
+        }
+
+        // Page 1 with role=primary, limit=1 returns a filter-bound cursor
+        let r1 = handle_jsonrpc_message(
+            &path,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_tracks","arguments":{"role":"primary","limit":1}}}),
+        )
+        .unwrap();
+        assert_eq!(r1["result"]["isError"], false);
+        let p1: Value =
+            serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let cursor = p1["next_cursor"].as_str().unwrap().to_string();
+        assert!(cursor.starts_with("1:"), "unexpected cursor: {cursor}");
+
+        // Same filter (even with a different limit) accepts the cursor
+        let r2 = handle_jsonrpc_message(
+            &path,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_tracks","arguments":{"role":"primary","limit":2,"cursor":cursor}}}),
+        )
+        .unwrap();
+        assert_eq!(r2["result"]["isError"], false);
+        let p2: Value =
+            serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p2["returned"], 1);
+        assert!(p2["next_cursor"].is_null());
+
+        // Mismatched filter returns JSON-RPC -32602
+        let r_bad = handle_jsonrpc_message(
+            &path,
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_tracks","arguments":{"role":"alternative","limit":1,"cursor":cursor}}}),
+        )
+        .unwrap();
+        assert_eq!(r_bad["error"]["code"], -32602);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
