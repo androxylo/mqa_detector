@@ -6,6 +6,7 @@ name = "mqd-db"
 description = "SQLite database layer with track checksums, analysis timestamps, and stale-record purging"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true

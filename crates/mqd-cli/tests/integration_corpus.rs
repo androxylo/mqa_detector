@@ -126,15 +126,16 @@ fn crush_dynamic_range(pcm: &[i32], bits: u32) -> Vec<i32> {
         .collect()
 }
 
-/// Build an empirically verified M15 MQA post-sync 64-bit word.
+/// Build an MQA_identifier-compatible M6 MQA post-sync 64-bit word.
 /// `rate_exp`: 0=1x, 1=2x, 2=4x (e.g. 48k -> 192k), 3=8x (e.g. 44.1k -> 352.8k).
-fn encode_mqa_post_bits(rate_exp: u8, studio: bool) -> u64 {
-    let rev4 = ((rate_exp & 1) << 3)
+/// `is_48k_family`: `false` for 44.1 kHz family (b5=0), `true` for 48 kHz family (b5=1).
+fn encode_mqa_post_bits(rate_exp: u8, is_48k_family: bool, studio: bool) -> u64 {
+    let raw4 = ((rate_exp & 1) << 3)
         | ((rate_exp & 2) << 1)
         | ((rate_exp & 4) >> 1)
-        | ((rate_exp & 8) >> 3);
+        | u8::from(is_48k_family);
     let prov: u64 = if studio { 9 } else { 2 };
-    ((rev4 as u64) << 58) | (prov << 31)
+    ((raw4 as u64) << 58) | (prov << 31)
 }
 
 fn embed_mqa_sync(pcm: &mut [i32], bit_plane: usize, post_bits: u64, offset_frame: usize) {
@@ -201,7 +202,7 @@ fn detector_clean_stereo_mono_and_near_miss_negatives() {
     // 2. Single stray MQA sync word -> H8 requires >= 2 hits, so verdict must be Inconclusive (NOT Positive)
     let single_hit_path = dir.path().join("02_single_mqa_hit.flac");
     let mut single_pcm = gen_dynamic_stereo_pcm(48_000, 3, 24, 20.0);
-    let post_bits = encode_mqa_post_bits(2, true);
+    let post_bits = encode_mqa_post_bits(2, true, true);
     embed_mqa_sync(&mut single_pcm, 8, post_bits, 1_000);
     write_flac(&single_hit_path, 48_000, 24, 2, &[], &single_pcm);
     let a_single = analyze_flac_file(&single_hit_path).unwrap();
@@ -231,7 +232,7 @@ fn detector_mqa_bitstreams_multichannel_stereo_and_hdcd() {
     // 1. Untagged 24-bit/48 kHz MQA Studio (2 hits on plane 8, 4x -> 192 kHz original rate, Studio=true)
     let mqa_path = dir.path().join("01_mqa_24_48.flac");
     let mut mqa_pcm = gen_dynamic_stereo_pcm(48_000, 4, 24, 0.0);
-    let post_bits = encode_mqa_post_bits(2, true);
+    let post_bits = encode_mqa_post_bits(2, true, true);
     embed_mqa_sync(&mut mqa_pcm, 8, post_bits, 500);
     embed_mqa_sync(&mut mqa_pcm, 8, post_bits, 48_500);
     write_flac(&mqa_path, 48_000, 24, 2, &[], &mqa_pcm);
@@ -247,26 +248,35 @@ fn detector_mqa_bitstreams_multichannel_stereo_and_hdcd() {
         true
     );
 
-    // 2. DTS-CD 16-bit bitstream in PCM (4 evenly spaced frames every 2048 words)
+    // 2. DTS-CD 16-bit bitstream in PCM (valid DTS headers repeating every 2048 words across stream)
     let dts_path = dir.path().join("02_dts_cd.flac");
     let mut dts_pcm = vec![0i32; 44_100 * 2 * 2];
-    for k in 0..4 {
-        let pos = 200 + k * 2048;
+    // FTYPE=1, SHORT=31, CPF=0, NBLKS=31, FSIZE=4095 (4096 bytes = 2048 words)
+    let dts_hdr32: u32 = (1u32 << 31) | (31u32 << 26) | (31u32 << 18) | (4095u32 << 4);
+    let dts_w0 = (dts_hdr32 >> 16) as u16 as i16 as i32;
+    let dts_w1 = (dts_hdr32 & 0xFFFF) as u16 as i16 as i32;
+    let mut pos = 200usize;
+    while pos + 4 <= dts_pcm.len() {
         dts_pcm[pos] = 0x7FFE_u16 as i16 as i32;
         dts_pcm[pos + 1] = 0x8001_u16 as i16 as i32;
+        dts_pcm[pos + 2] = dts_w0;
+        dts_pcm[pos + 3] = dts_w1;
+        pos += 2048;
     }
     write_flac(&dts_path, 44_100, 16, 2, &[], &dts_pcm);
     let a_dts = analyze_flac_file(&dts_path).unwrap();
     assert_eq!(verdict(&a_dts, "dts_bitstream"), DetectorVerdict::Positive);
 
-    // 3. IEC 61937 AC-3 framed bitstream (4 evenly spaced bursts every 3072 words)
+    // 3. IEC 61937 AC-3 framed bitstream (valid Pc/Pd bursts repeating every 3072 words across stream)
     let iec_path = dir.path().join("03_iec61937_ac3.flac");
     let mut iec_pcm = vec![0i32; 48_000 * 2 * 2];
-    for k in 0..4 {
-        let pos = 128 + k * 3072;
+    let mut pos = 128usize;
+    while pos + 4 <= iec_pcm.len() {
         iec_pcm[pos] = 0xF872_u16 as i16 as i32;
         iec_pcm[pos + 1] = 0x4E1F_u16 as i16 as i32;
-        iec_pcm[pos + 2] = 0x0001_u16 as i16 as i32;
+        iec_pcm[pos + 2] = 0x0001_u16 as i16 as i32; // Pc = AC-3
+        iec_pcm[pos + 3] = 0x0800_u16 as i16 as i32; // Pd = 2048 bits
+        pos += 3072;
     }
     write_flac(&iec_path, 48_000, 16, 2, &[], &iec_pcm);
     let a_iec = analyze_flac_file(&iec_path).unwrap();
@@ -596,7 +606,7 @@ fn cli_compare_chromaprint_only_album_and_h3_dr_protection() {
     let pcm2 = gen_dynamic_stereo_pcm(48_000, 10, 24, 140.0);
     let pcm3 = gen_dynamic_stereo_pcm(48_000, 10, 24, 290.0);
 
-    let post_bits = encode_mqa_post_bits(2, true);
+    let post_bits = encode_mqa_post_bits(2, true, true);
     let mut mqa1 = pcm1.clone();
     embed_mqa_sync(&mut mqa1, 8, post_bits, 1_000);
     embed_mqa_sync(&mut mqa1, 8, post_bits, 50_000);
@@ -820,4 +830,616 @@ fn cli_weights_sample_report_guards_and_explain_ambiguity() {
         .output()
         .unwrap();
     assert!(out_force.status.success(), "M6 must allow overwrite with --force");
+}
+
+#[test]
+fn cli_step1_rekey_overwrite_empty_mountpoint_exclude_dir_and_sample_stale() {
+    let dir = TempDir::new("cli_step1");
+    let music_dir = dir.path().join("music");
+    let sub_dir = music_dir.join("SubAlbum");
+    let db_path = dir.path().join("library.db");
+    let bin = env!("CARGO_BIN_EXE_mqa-detector");
+
+    let pcm_a = gen_dynamic_stereo_pcm(44_100, 3, 16, 0.0);
+    let pcm_b = gen_dynamic_stereo_pcm(44_100, 3, 16, 150.0);
+    let pcm_c = gen_dynamic_stereo_pcm(44_100, 3, 16, 300.0);
+    let track_x = music_dir.join("a_x.flac");
+    let track_y = music_dir.join("b_y.flac");
+    let track_sub = sub_dir.join("c_sub.flac");
+
+    write_flac(&track_x, 44_100, 16, 2, &[("TITLE", "Track X")], &pcm_a);
+    write_flac(&track_y, 44_100, 16, 2, &[("TITLE", "Track Y")], &pcm_b);
+    write_flac(&track_sub, 44_100, 16, 2, &[("TITLE", "Track Sub")], &pcm_c);
+
+    // 1. Initial scan
+    let out1 = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "scan", music_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "initial scan failed: {}", String::from_utf8_lossy(&out1.stderr));
+
+    // 2. H1: Delete a_x.flac and overwrite b_y.flac with retagged audio of a_x.flac
+    fs::remove_file(&track_x).unwrap();
+    write_flac(&track_y, 44_100, 16, 2, &[("TITLE", "Track X Overwrote Y")], &pcm_a);
+    let out2 = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "scan", music_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "H1 re-key overwrite must not abort scan: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let s2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(s2.contains("Moved/retagged:      1"), "expected re-key fast path:\n{s2}");
+    assert!(s2.contains("Errors:              0"), "expected 0 errors:\n{s2}");
+
+    // 3. M12: Rescan with `--exclude-dir SubAlbum` must NOT purge SubAlbum/c_sub.flac
+    let out3 = Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "scan",
+            music_dir.to_str().unwrap(),
+            "--exclude-dir",
+            "SubAlbum",
+        ])
+        .output()
+        .unwrap();
+    assert!(out3.status.success(), "exclude-dir scan failed: {}", String::from_utf8_lossy(&out3.stderr));
+    let s3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(s3.contains("Missing purged:      0"), "M12 must protect excluded dir rows:\n{s3}");
+    {
+        let db = Database::open_readonly(&db_path).unwrap();
+        assert_eq!(db.list_all_files().unwrap().len(), 2, "SubAlbum row must still exist");
+    }
+
+    // 4. M20: `--sample` must NOT wipe pre-existing stale-code records in the root before sampling
+    let track_stale_1 = music_dir.join("z_stale_1.flac");
+    let track_stale_2 = music_dir.join("z_stale_2.flac");
+    write_flac(&track_stale_1, 44_100, 16, 2, &[("TITLE", "Stale 1")], &pcm_b);
+    write_flac(&track_stale_2, 44_100, 16, 2, &[("TITLE", "Stale 2")], &pcm_c);
+    {
+        let mut db = Database::open(&db_path).unwrap();
+        let roots = db.list_roots().unwrap();
+        for (rel, sha) in [
+            ("z_stale_1.flac", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"),
+            ("z_stale_2.flac", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+        ] {
+            let dummy_id = mqd_core::types::FileIdentity {
+                size: 10,
+                mtime: 10,
+                created_at: None,
+                file_sha256: sha.into(),
+                head_hash: sha[..16].into(),
+            };
+            db.upsert_failed_file(
+                roots[0].id,
+                rel,
+                &dummy_id,
+                "old",
+                None,
+                DETECTOR_VERSION,
+                "0000_old_checksum",
+            )
+            .unwrap();
+        }
+        assert_eq!(db.status().unwrap().stale_code_files, 2);
+    }
+    let out4 = Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "scan",
+            music_dir.to_str().unwrap(),
+            "--sample",
+            "1",
+            "--seed",
+            "42",
+            "--exclude-dir",
+            "SubAlbum",
+        ])
+        .output()
+        .unwrap();
+    assert!(out4.status.success(), "sample scan failed: {}", String::from_utf8_lossy(&out4.stderr));
+    {
+        let db = Database::open_readonly(&db_path).unwrap();
+        assert!(
+            db.status().unwrap().stale_code_files >= 1,
+            "M20: --sample 1 must NOT wipe unsampled stale-code records (got {})",
+            db.status().unwrap().stale_code_files
+        );
+    }
+
+    // 5. H2: Empty directory (simulated unmounted mountpoint) must be refused by `purge --missing` without `--force`
+    fs::remove_file(&track_y).unwrap();
+    fs::remove_file(&track_stale_1).unwrap();
+    fs::remove_file(&track_stale_2).unwrap();
+    fs::remove_dir_all(&sub_dir).unwrap();
+    let out_empty_purge = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "purge", "--missing"])
+        .output()
+        .unwrap();
+    assert!(
+        !out_empty_purge.status.success(),
+        "H2: purge --missing must refuse empty mountpoint without --force"
+    );
+    {
+        let db = Database::open_readonly(&db_path).unwrap();
+        assert!(!db.list_all_files().unwrap().is_empty(), "DB rows must remain intact");
+    }
+
+    // With `--force`, `purge --missing --force` succeeds
+    let out_force_purge = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "purge", "--missing", "--force", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_force_purge.status.success(),
+        "H2: purge --missing --force should succeed: {}",
+        String::from_utf8_lossy(&out_force_purge.stderr)
+    );
+}
+
+#[test]
+fn cli_step2_corrupt_retag_guard_report_db_protection_and_purge_safety() {
+    let dir = TempDir::new("cli_step2");
+    let music_dir = dir.path().join("music");
+    let db_path = dir.path().join("library.db");
+    let bin = env!("CARGO_BIN_EXE_mqa-detector");
+
+    let pcm = gen_dynamic_stereo_pcm(44_100, 3, 16, 40.0);
+    let track_path = music_dir.join("01_track.flac");
+    write_flac(&track_path, 44_100, 16, 2, &[("TITLE", "Original")], &pcm);
+    let good_bytes = fs::read(&track_path).unwrap();
+
+    // 1. M29: `purge`, `rank`, and `compare` MUST NOT create a DB at a typo/nonexistent path
+    let typo_db = dir.path().join("typo_missing.db");
+    for subcmd in ["purge", "rank", "compare"] {
+        let out = Command::new(bin)
+            .args(["--db", typo_db.to_str().unwrap(), subcmd])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "M29: `{subcmd}` must fail on nonexistent DB"
+        );
+        assert!(
+            !typo_db.exists(),
+            "M29: `{subcmd}` must NOT create a DB at a nonexistent path"
+        );
+    }
+
+    // 2. Initial clean scan
+    let out_scan1 = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "scan", music_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out_scan1.status.success(),
+        "initial scan failed: {}",
+        String::from_utf8_lossy(&out_scan1.stderr)
+    );
+    let initial_file_id = {
+        let db = Database::open_readonly(&db_path).unwrap();
+        let files = db.list_all_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].status, "ok");
+        files[0].id
+    };
+
+    // 3. M18: Corrupt bytes inside the FLAC audio frames while keeping the STREAMINFO header intact!
+    // Change file size slightly (+2 trailing garbage bytes + flipped audio payload bytes) so stat
+    // detects a change, header STREAMINFO MD5 still matches DB, and the retag fast path MUST NOT
+    // mask the corruption!
+    let mut corrupt_bytes = good_bytes.clone();
+    let mid = corrupt_bytes.len() * 3 / 4;
+    for b in &mut corrupt_bytes[mid..mid + 16] {
+        *b ^= 0xFF;
+    }
+    corrupt_bytes.extend_from_slice(&[0xDE, 0xAD]);
+    fs::write(&track_path, &corrupt_bytes).unwrap();
+
+    let out_scan2 = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "scan", music_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out_scan2.status.success(),
+        "corrupt scan failed: {}",
+        String::from_utf8_lossy(&out_scan2.stderr)
+    );
+    let s2 = String::from_utf8_lossy(&out_scan2.stdout);
+    assert!(
+        s2.contains("Moved/retagged:      0"),
+        "M18: corrupted FLAC must NOT use STREAMINFO MD5 retag fast path:\n{s2}"
+    );
+    assert!(
+        s2.contains("Errors:              1"),
+        "M18: corrupted FLAC must be flagged with decode/integrity error:\n{s2}"
+    );
+    {
+        let db = Database::open_readonly(&db_path).unwrap();
+        let files = db.list_all_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, initial_file_id, "M15: rescan must preserve file_id");
+        assert_eq!(files[0].status, "error", "M18: corrupt file must have status='error'");
+    }
+
+    // 4. M16: Restore valid audio (even with same size/mtime window!) — because stored row has
+    // `status = 'error'`, next scan MUST retry it and recover `status = 'ok'`!
+    fs::write(&track_path, &good_bytes).unwrap();
+    // Even if we force stored DB size/mtime to match the restored file on disk, M16 must still retry!
+    {
+        let db = Database::open_existing(&db_path).unwrap();
+        let (sz, mt) = mqd_core::hash::stat_size_mtime(&track_path).unwrap();
+        db.update_file_stat(initial_file_id, sz, mt).unwrap();
+    }
+    let out_scan3 = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "scan", music_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out_scan3.status.success(),
+        "recovery scan failed: {}",
+        String::from_utf8_lossy(&out_scan3.stderr)
+    );
+    let s3 = String::from_utf8_lossy(&out_scan3.stdout);
+    assert!(
+        s3.contains("Analyzed (ok):       1"),
+        "M16: status='error' row must be retried and recover on next scan:\n{s3}"
+    );
+    {
+        let db = Database::open_readonly(&db_path).unwrap();
+        let files = db.list_all_files().unwrap();
+        assert_eq!(files[0].id, initial_file_id, "M15: recovery scan must keep file_id");
+        assert_eq!(files[0].status, "ok");
+    }
+
+    // 5. M28: `report --out <db> --force` and `<db>-wal` must be refused, and DB must remain intact
+    let out_clobber_db = Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "report",
+            "--format",
+            "json",
+            "--out",
+            db_path.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_clobber_db.status.success(),
+        "M28: report --out <db> --force must be refused"
+    );
+    let wal_target = dir.path().join("library.db-wal");
+    let out_clobber_wal = Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "report",
+            "--format",
+            "json",
+            "--out",
+            wal_target.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_clobber_wal.status.success(),
+        "M28: report --out <db>-wal --force must be refused"
+    );
+    // DB must still open cleanly and hold our track!
+    {
+        let db = Database::open_readonly(&db_path).unwrap();
+        assert_eq!(db.list_all_files().unwrap().len(), 1);
+    }
+
+    // M28: If the OS/user permits creating a file symlink, verify a `.json` symlink to a `.flac` is refused!
+    let symlink_out = dir.path().join("sneaky_report.json");
+    let symlink_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&track_path, &symlink_out).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&track_path, &symlink_out).is_ok()
+        }
+    };
+    if symlink_created {
+        let out_sym = Command::new(bin)
+            .args([
+                "--db",
+                db_path.to_str().unwrap(),
+                "report",
+                "--format",
+                "json",
+                "--out",
+                symlink_out.to_str().unwrap(),
+                "--force",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_sym.status.success(),
+            "M28: symlinked --out pointing to a .flac must be refused even with --force"
+        );
+        assert_eq!(
+            fs::read(&track_path).unwrap(),
+            good_bytes,
+            "M28: symlink target .flac must remain completely untouched"
+        );
+    }
+
+    // Atomic `--out` write leaves no stray temp files
+    let report_out = dir.path().join("atomic_report.json");
+    let out_rep = Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "report",
+            "--format",
+            "json",
+            "--out",
+            report_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_rep.status.success(),
+        "atomic report failed: {}",
+        String::from_utf8_lossy(&out_rep.stderr)
+    );
+    let parsed_rep: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report_out).unwrap()).unwrap();
+    assert_eq!(parsed_rep.as_array().unwrap().len(), 1);
+    let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".mqd_tmp_"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "M28: atomic write must not leave temp files: {leftover_tmps:?}"
+    );
+
+    // 6. M29: `purge --all` and `purge --older-than 0` require `--force` unless `--dry-run`
+    for args in [
+        vec!["purge", "--all"],
+        vec!["purge", "--older-than", "0"],
+        vec!["purge", "--older-than", "0s"],
+    ] {
+        let mut cmd = Command::new(bin);
+        cmd.args(["--db", db_path.to_str().unwrap()]).args(&args);
+        let out = cmd.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "M29: `{args:?}` must require --force"
+        );
+    }
+    // `--dry-run` is allowed without `--force` and deletes nothing
+    let out_dry = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "purge", "--all", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        out_dry.status.success(),
+        "M29: `purge --all --dry-run` must succeed without --force: {}",
+        String::from_utf8_lossy(&out_dry.stderr)
+    );
+    {
+        let db = Database::open_readonly(&db_path).unwrap();
+        assert_eq!(db.list_all_files().unwrap().len(), 1);
+    }
+    // `--all --force` succeeds and clears the DB
+    let out_all_force = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "purge", "--all", "--force"])
+        .output()
+        .unwrap();
+    assert!(
+        out_all_force.status.success(),
+        "M29: `purge --all --force` must succeed: {}",
+        String::from_utf8_lossy(&out_all_force.stderr)
+    );
+    {
+        let db = Database::open_readonly(&db_path).unwrap();
+        assert!(db.list_all_files().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cli_step6_safety_rules_audio_hashes_unchanged_cli_validation_and_dry_run_dedup() {
+    use mqd_core::hash::compute_file_identity;
+
+    let dir = TempDir::new("step6_safety");
+    let pri_dir = dir.path().join("primary").join("AlbumOne");
+    let alt_dir = dir.path().join("alternative").join("AlbumOneAlt");
+    let db_path = dir.path().join("library.db");
+    let bin = env!("CARGO_BIN_EXE_mqa-detector");
+
+    let clean_pcm = gen_dynamic_stereo_pcm(48_000, 3, 24, 0.0);
+    let mut mqa_pcm = clean_pcm.clone();
+    let post_bits = encode_mqa_post_bits(2, true, true);
+    embed_mqa_sync(&mut mqa_pcm, 8, post_bits, 400);
+    embed_mqa_sync(&mut mqa_pcm, 8, post_bits, 20_000);
+
+    let pri_track = pri_dir.join("01_track.flac");
+    let alt_track = alt_dir.join("01_track.flac");
+    write_flac(
+        &pri_track,
+        48_000,
+        24,
+        2,
+        &[("ARTIST", "Artist S6"), ("TITLE", "Safety Track")],
+        &mqa_pcm,
+    );
+    write_flac(
+        &alt_track,
+        48_000,
+        24,
+        2,
+        &[("ARTIST", "Artist S6"), ("TITLE", "Safety Track")],
+        &clean_pcm,
+    );
+
+    let audio_paths = [&pri_track, &alt_track];
+    let snapshot = |p: &Path| {
+        let id = compute_file_identity(p).unwrap();
+        (id.file_sha256, id.size, id.mtime)
+    };
+    let before: Vec<_> = audio_paths.iter().map(|p| snapshot(p)).collect();
+
+    // Run full read/write + read-only command pipeline
+    let pri_root_s = dir.path().join("primary").to_string_lossy().to_string();
+    let alt_root_s = dir.path().join("alternative").to_string_lossy().to_string();
+    let cmd_list: Vec<Vec<&str>> = vec![
+        vec!["scan", &pri_root_s, "--role", "primary"],
+        vec!["scan", &alt_root_s, "--role", "alternative"],
+        vec!["rank"],
+        vec!["compare", "--margin", "5"],
+        vec!["report", "--format", "table"],
+        vec!["report", "--format", "csv"],
+        vec!["report", "--format", "json"],
+        vec!["report", "--format", "html"],
+        vec!["stats", "--json"],
+        vec!["trends", "--by", "modified", "--json"],
+        vec!["status", "--json"],
+        vec!["explain", "01_track.flac"],
+    ];
+
+    let mut html_output = String::new();
+    for args in &cmd_list {
+        let mut cmd = Command::new(bin);
+        cmd.args(["--db", db_path.to_str().unwrap()]).args(args);
+        let out = cmd.output().unwrap();
+        // `explain 01_track.flac` is intentionally ambiguous (exists in primary & alt); specify primary path below.
+        if args[0] == "explain" {
+            continue;
+        }
+        assert!(
+            out.status.success(),
+            "command {:?} failed: stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args == &vec!["report", "--format", "html"] {
+            html_output = String::from_utf8_lossy(&out.stdout).to_string();
+        }
+    }
+    let explain_out = Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "explain",
+            pri_track.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        explain_out.status.success(),
+        "explain failed: {}",
+        String::from_utf8_lossy(&explain_out.stderr)
+    );
+    assert!(
+        html_output.contains("<th>Flags</th>"),
+        "HTML report must include Flags column: {html_output}"
+    );
+    assert!(
+        html_output.contains("mqa_signal"),
+        "HTML report Flags column must list detected flags: {html_output}"
+    );
+
+    // Every audio file must be byte-for-byte identical (SHA-256 + size + mtime)
+    let after: Vec<_> = audio_paths.iter().map(|p| snapshot(p)).collect();
+    assert_eq!(before, after, "SAFETY RULE: audio files must never be modified by any command");
+
+    // Verify immutable read-only DB open creates zero -wal/-shm sidecars
+    let wal_path = dir.path().join("library.db-wal");
+    let shm_path = dir.path().join("library.db-shm");
+    assert!(
+        !wal_path.exists() && !shm_path.exists(),
+        "expected no WAL sidecars after clean close (wal_exists={}, shm_exists={})",
+        wal_path.exists(),
+        shm_path.exists()
+    );
+    {
+        let ro_db = Database::open_readonly_immutable(&db_path).unwrap();
+        assert_eq!(ro_db.list_all_files().unwrap().len(), 2);
+    }
+    assert!(
+        !wal_path.exists() && !shm_path.exists(),
+        "immutable read-only open must not create -wal/-shm sidecars"
+    );
+
+    // Verify CLI argument validation
+    for bad_args in [
+        vec!["scan", pri_root_s.as_str(), "--jobs", "0"],
+        vec!["compare", "--margin", "NaN"],
+        vec!["compare", "--margin", "-2"],
+        vec!["purge", "--older-than", "30"],
+    ] {
+        let mut cmd = Command::new(bin);
+        cmd.args(["--db", db_path.to_str().unwrap()]).args(&bad_args);
+        let out = cmd.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI must reject invalid arguments {:?}",
+            bad_args
+        );
+    }
+
+    // Verify `purge --dry-run` deduplicates overlapping stale-code + expired files
+    {
+        let mut db = Database::open(&db_path).unwrap();
+        let root = db.list_roots().unwrap().into_iter().next().unwrap();
+        let dummy_id = mqd_core::types::FileIdentity {
+            size: 10,
+            mtime: 10,
+            created_at: Some(10),
+            file_sha256: "a".repeat(64),
+            head_hash: "b".repeat(32),
+        };
+        db.upsert_failed_file(
+            root.id,
+            "stale_and_expired.flac",
+            &dummy_id,
+            "old",
+            None,
+            DETECTOR_VERSION,
+            "stale_old_checksum",
+        )
+        .unwrap();
+    }
+    // Ensure analyzed_at_epoch (1-second resolution) is strictly older than `--older-than 0`.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let out_dedup = Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "purge",
+            "--stale-code",
+            "--older-than",
+            "0",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_dedup.status.success(),
+        "purge dry-run failed: {}",
+        String::from_utf8_lossy(&out_dedup.stderr)
+    );
+    let prg: serde_json::Value = serde_json::from_slice(&out_dedup.stdout).unwrap();
+    assert_eq!(prg["stale_code_files"], 1);
+    assert!(prg["expired_files"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        prg["total_files_removed"].as_u64().unwrap(),
+        prg["expired_files"].as_u64().unwrap(),
+        "purge --dry-run must deduplicate total_files_removed instead of double-counting: {prg}"
+    );
 }

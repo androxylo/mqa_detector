@@ -7,15 +7,18 @@
 mod report;
 mod scanner;
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mqd_core::scoring::{ScoringWeights, score_track};
 use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION, RANKING_VERSION};
 use mqd_db::Database;
+use mqd_db::glossary::{CLI_DEFECT_AND_METRIC_GLOSSARY, CLI_DEFECT_GLOSSARY};
 use mqd_db::models::{PurgeReport, RootRole};
 use mqd_db::queries::format_unix_rfc3339;
 use mqd_db::stats::{compute_library_stats, render_stats_text};
@@ -29,10 +32,12 @@ use crate::scanner::{SampleMode, ScanOptions, scan_folder};
 #[command(
     name = "mqa-detector",
     version,
-    about = "Read-only FLAC scanner for MQA, surround/bitstream, dynamic range, and quality ranking"
+    about = "Read-only Free Lossless Audio Codec (FLAC) scanner for Master Quality Authenticated (MQA) encoding, surround bitstreams, dynamic range, audio defects, and quality ranking",
+    after_help = "Run 'mqa-detector --help' for plain-English explanations of all detected audio defects and quality metrics.",
+    after_long_help = CLI_DEFECT_AND_METRIC_GLOSSARY
 )]
 struct Cli {
-    /// Path to SQLite database (defaults to OS app-data directory outside music folders)
+    /// Path to SQLite database file (defaults to the operating-system app-data directory outside music folders)
     #[arg(long, global = true)]
     db: Option<PathBuf>,
 
@@ -42,14 +47,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan a FLAC folder read-only, purging stale code records and missing files automatically
+    /// Scan a Free Lossless Audio Codec (FLAC) folder read-only, purging stale code records and missing files automatically
+    #[command(after_long_help = CLI_DEFECT_GLOSSARY)]
     Scan {
-        /// Folder containing FLAC files
+        /// Folder containing Free Lossless Audio Codec (FLAC) audio files
         folder: PathBuf,
         /// Library role for comparison (`primary` or `alternative`)
         #[arg(long, default_value = "primary")]
         role: String,
-        /// Allow changing the role of an already-registered root (M2 guard)
+        /// Allow changing the role of an already-registered library root
         #[arg(long)]
         reassign_role: bool,
         /// Number of parallel worker threads
@@ -61,117 +67,132 @@ enum Commands {
         /// Sampling strategy (`uniform` across all files, or `dirs` round-robin across random directories)
         #[arg(long, value_enum, default_value_t = CliSampleMode::Uniform)]
         sample_mode: CliSampleMode,
-        /// When sampling, select only tracks not yet present and fresh in the DB (for multi-wave sampling)
+        /// When sampling, select only tracks not yet present and fresh in the database (for multi-wave sampling)
         #[arg(long)]
         sample_new: bool,
-        /// Optional PRNG seed for reproducible `--sample` selection
+        /// Optional random number generator seed for reproducible `--sample` selection
         #[arg(long)]
         seed: Option<u64>,
         /// Directory name(s) to exclude during discovery (repeatable, case-insensitive)
         #[arg(long = "exclude-dir")]
         exclude_dirs: Vec<String>,
-        /// Re-verify full-file SHA-256 checksum even when size+mtime match
+        /// Optional newline-delimited list of specific Free Lossless Audio Codec (FLAC) file paths (absolute or relative to folder) to scan
+        #[arg(long)]
+        file_list: Option<PathBuf>,
+        /// Re-verify full-file Secure Hash Algorithm 256-bit (SHA-256) checksum even when size and modification time match
         #[arg(long)]
         verify_checksum: bool,
-        /// Skip automatic scoring right after scanning
+        /// Skip automatic quality scoring right after scanning
         #[arg(long)]
         no_rank: bool,
-        /// Override >20% missing-file auto-purge safety guard (H5)
+        /// Override the >20% missing-file automatic purge safety guard
         #[arg(long)]
         force: bool,
     },
-    /// Compute and display library-wide statistical summary (formats, grades, metrics, detector hit rates)
+    /// Compute and display a library-wide statistical summary (audio formats, quality grades, loudness/dynamic-range metrics, and defect detector hit rates)
+    #[command(after_long_help = CLI_DEFECT_AND_METRIC_GLOSSARY)]
     Stats {
-        /// Optional role filter (`primary` or `alternative`)
+        /// Optional library role filter (`primary` or `alternative`)
         #[arg(long)]
         role: Option<String>,
         /// Number of lowest-ranked and highest-ranked tracks to highlight (default 10)
         #[arg(long, default_value_t = 10)]
         top: usize,
-        /// Output JSON summary
+        /// Output JavaScript Object Notation (JSON) summary
         #[arg(long)]
         json: bool,
     },
-    /// Purge stale records (code-checksum mismatches, deleted files, expired timestamps, or all)
+    /// Purge stale database records (outdated detector code checksums, deleted files, expired timestamps, or all records)
     Purge {
         /// Purge records analyzed with an older detector version or code checksum (default when no flags given)
         #[arg(long)]
         stale_code: bool,
-        /// Purge records whose files no longer exist on disk (skips unmounted/inaccessible roots)
+        /// Purge records whose files no longer exist on disk (skips unmounted or inaccessible roots)
         #[arg(long)]
         missing: bool,
-        /// Purge records analyzed earlier than this age (e.g. `30d`, `12h`, `3600s`)
+        /// Purge records analyzed earlier than this age (for example `30d`, `12h`, `3600s`; `0` requires `--force` unless `--dry-run`)
         #[arg(long)]
         older_than: Option<String>,
-        /// Purge all analyzed file records from the database
+        /// Purge all analyzed file records from the database (requires `--force` unless `--dry-run`)
         #[arg(long)]
         all: bool,
         /// Report what would be purged without deleting anything
         #[arg(long)]
         dry_run: bool,
-        /// Output JSON summary
+        /// Override safety guards (such as >20% or empty-root missing-file protection, `--all`, or `--older-than 0`)
+        #[arg(long)]
+        force: bool,
+        /// Output JavaScript Object Notation (JSON) summary
         #[arg(long)]
         json: bool,
     },
-    /// Recompute quality scores and grades from stored metrics without re-decoding audio
+    /// Recompute quality scores and A-F grades from stored metrics without re-decoding audio
+    #[command(after_long_help = CLI_DEFECT_GLOSSARY)]
     Rank {
-        /// Optional JSON file overriding scoring weights (validated and persisted as active weights)
+        /// Optional JavaScript Object Notation (JSON) file overriding scoring weights (validated and persisted as active weights)
         #[arg(long)]
         weights: Option<PathBuf>,
     },
-    /// Match primary vs alternative roots and flag better-quality track/album replacements
+    /// Match primary vs alternative library roots and flag better-quality track and album replacements
+    #[command(after_long_help = CLI_DEFECT_GLOSSARY)]
     Compare {
         /// Optional primary root path filter (defaults to all `primary` roots)
         primary: Option<String>,
         /// Optional alternative root path filter (defaults to all `alternative` roots)
         alternative: Option<String>,
-        /// Minimum score improvement margin (default 8.0)
+        /// Minimum quality score improvement margin required to recommend replacement (default 8.0)
         #[arg(long, default_value_t = 8.0)]
         margin: f64,
     },
-    /// Generate a library or replacement report
+    /// Generate a library quality or better-copy replacement report
+    #[command(after_long_help = CLI_DEFECT_AND_METRIC_GLOSSARY)]
     Report {
+        /// Output format: text table (`table`), comma-separated values (`csv`), JavaScript Object Notation (`json`), or web page (`html`)
         #[arg(long, value_enum, default_value_t = CliFormat::Table)]
         format: CliFormat,
+        /// Track filter: `all`, `flagged` (any detected defect or score below 70), `mqa` (Master Quality Authenticated signal or tag), or `replace` (replacement recommendations)
         #[arg(long, value_enum, default_value_t = CliFilter::All)]
         only: CliFilter,
-        /// Optional output file path outside music roots (defaults to stdout)
+        /// Optional output file path outside music roots (defaults to standard output)
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Allow overwriting an existing `--out` report file (M6)
+        /// Allow overwriting an existing `--out` report file
         #[arg(long)]
         force: bool,
     },
-    /// Explain every metric, detection, timestamp, checksum, and deduction for one track
+    /// Explain every audio metric, detected defect, timestamp, checksum, and score deduction for one track
+    #[command(after_long_help = CLI_DEFECT_AND_METRIC_GLOSSARY)]
     Explain {
-        /// Full path, relative path, unique substring, or >=8-character SHA-256 prefix
+        /// Full path, relative path, unique substring, or >=8-character Secure Hash Algorithm 256-bit (SHA-256) prefix
         file: String,
-        /// Output full JSON document
+        /// Output full JavaScript Object Notation (JSON) document
         #[arg(long)]
         json: bool,
     },
-    /// Show database status, active code checksum, timestamps, and stale record counts
+    /// Show database status, active detector code checksum, analysis timestamps, and stale record counts
     Status {
-        /// Output JSON summary
+        /// Output JavaScript Object Notation (JSON) summary
         #[arg(long)]
         json: bool,
     },
-    /// Analyze quality trends vs file creation or modification date (cohorts, Spearman/Pearson, bootstrap 95% CI)
+    /// Analyze audio quality trends versus file creation or modification date (time cohorts, rank/linear correlations, and 95% bootstrap confidence intervals)
+    #[command(after_long_help = CLI_DEFECT_AND_METRIC_GLOSSARY)]
     Trends {
-        /// Timestamp axis (`created` = OS file creation date, `modified` = file mtime)
+        /// Timestamp axis (`created` = operating-system file creation date, `modified` = file last-modified time)
         #[arg(long, value_enum, default_value_t = CliDateAxis::Created)]
         by: CliDateAxis,
-        /// Cohort grouping (`month`, `quarter`, or `year`)
+        /// Time cohort grouping (`month`, `quarter`, or `year`)
         #[arg(long, value_enum, default_value_t = CliTimeBucket::Month)]
         bucket: CliTimeBucket,
-        /// Optional role filter (`primary` or `alternative`)
+        /// Optional library role filter (`primary` or `alternative`)
         #[arg(long)]
         role: Option<String>,
-        /// Output JSON summary
+        /// Output JavaScript Object Notation (JSON) summary
         #[arg(long)]
         json: bool,
     },
-    /// Run a strictly read-only MCP (Model Context Protocol) server over stdio
+    /// Run a strictly read-only Model Context Protocol (MCP) server over standard input/output (stdio) for AI assistants
+    #[command(after_long_help = CLI_DEFECT_AND_METRIC_GLOSSARY)]
     Mcp,
 }
 
@@ -221,7 +242,8 @@ fn normalize_path_for_prefix_check(p: &Path) -> PathBuf {
     }
     if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
         let parent_resolved = if parent.as_os_str().is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            fs::canonicalize(&cwd).unwrap_or(cwd)
         } else {
             fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
         };
@@ -246,49 +268,264 @@ fn is_path_inside(candidate: &Path, dir: &Path) -> bool {
     }
 }
 
-fn validate_report_out_path(db: &Database, out_path: &Path) -> Result<(), String> {
-    if let Some(ext) = out_path.extension().and_then(|e| e.to_str()) {
-        let lower = ext.to_ascii_lowercase();
-        if FORBIDDEN_REPORT_EXTENSIONS.contains(&lower.as_str()) {
-            return Err(format!(
-                "refusing to write report to audio-extension path '{}' (read-only audio safeguard)",
-                out_path.display()
-            ));
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn normalized_cmp_string(p: &Path) -> String {
+    let norm = normalize_path_for_prefix_check(p);
+    let s = norm.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        normalized_cmp_string(a) == normalized_cmp_string(b)
+    } else {
+        normalize_path_for_prefix_check(a) == normalize_path_for_prefix_check(b)
+    }
+}
+
+/// Collect `path`, its canonicalized target (following symlinks if present), and any direct
+/// `read_link` target (catching dangling symlinks to forbidden audio files or roots).
+fn collect_candidate_targets(path: &Path) -> Vec<PathBuf> {
+    let mut targets = vec![path.to_path_buf(), normalize_path_for_prefix_check(path)];
+    if let Ok(link_target) = fs::read_link(path) {
+        let resolved = if link_target.is_absolute() {
+            link_target
+        } else if let Some(parent) = path.parent() {
+            parent.join(link_target)
+        } else {
+            link_target
+        };
+        targets.push(resolved.clone());
+        targets.push(normalize_path_for_prefix_check(&resolved));
+    }
+    targets
+}
+
+fn ensure_db_outside_roots(db: &Database, db_path: &Path) -> Result<(), String> {
+    let roots = db
+        .list_roots()
+        .map_err(|e| format!("failed to query roots: {e}"))?;
+    let targets = collect_candidate_targets(db_path);
+    for root in &roots {
+        let root_path = Path::new(&root.path);
+        for target in &targets {
+            if is_path_inside(target, root_path) {
+                return Err(format!(
+                    "refusing to write to database '{}' located inside registered music root '{}' (music folders must stay strictly read-only)",
+                    db_path.display(),
+                    root.path
+                ));
+            }
         }
     }
+    Ok(())
+}
+
+fn validate_report_out_path(
+    db: &Database,
+    db_path: &Path,
+    out_path: &Path,
+) -> Result<(), String> {
+    let targets = collect_candidate_targets(out_path);
+
+    // M28: Check both the literal `--out` path and any symlink target against forbidden audio extensions.
+    for target in &targets {
+        if let Some(ext) = target.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if FORBIDDEN_REPORT_EXTENSIONS.contains(&lower.as_str()) {
+                return Err(format!(
+                    "refusing to write report to audio-extension path '{}' (target '{}'; read-only audio safeguard)",
+                    out_path.display(),
+                    target.display()
+                ));
+            }
+        }
+    }
+
+    // M28: Never overwrite the live SQLite database or its WAL/SHM/journal sidecar files.
+    let protected_db_paths = [
+        db_path.to_path_buf(),
+        append_path_suffix(db_path, "-wal"),
+        append_path_suffix(db_path, "-shm"),
+        append_path_suffix(db_path, "-journal"),
+    ];
+    for target in &targets {
+        for protected in &protected_db_paths {
+            if paths_equal(target, protected) {
+                return Err(format!(
+                    "refusing to write report '{}' over active SQLite database or journal file '{}'",
+                    out_path.display(),
+                    protected.display()
+                ));
+            }
+        }
+    }
+
     let roots = db
         .list_roots()
         .map_err(|e| format!("failed to query roots: {e}"))?;
     for root in &roots {
-        if is_path_inside(out_path, Path::new(&root.path)) {
-            return Err(format!(
-                "refusing to write report '{}' inside registered music root '{}' (read-only music folder safeguard)",
-                out_path.display(),
-                root.path
-            ));
+        let root_path = Path::new(&root.path);
+        for target in &targets {
+            if is_path_inside(target, root_path) {
+                return Err(format!(
+                    "refusing to write report '{}' inside registered music root '{}' (read-only music folder safeguard)",
+                    out_path.display(),
+                    root.path
+                ));
+            }
         }
     }
     Ok(())
+}
+
+static REPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// M28: Write `--out` report atomically via a same-directory temporary file + link/rename so a
+/// failed write never leaves a partial or truncated file behind.
+fn write_report_atomically(out_path: &Path, contents: &[u8], force: bool) -> Result<(), String> {
+    if !force && out_path.symlink_metadata().is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing file '{}' (pass --force to overwrite)",
+            out_path.display()
+        ));
+    }
+
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let base_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("report");
+
+    let pid = std::process::id();
+    let (mut tmp_file, tmp_path) = loop {
+        let seq = REPORT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.mqd_tmp_{pid}_{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temporary report file in '{}': {e}",
+                    parent.display()
+                ));
+            }
+        }
+    };
+
+    let write_res = tmp_file
+        .write_all(contents)
+        .and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write report '{}': {e}",
+            out_path.display()
+        ));
+    }
+
+    if force {
+        if let Err(e) = fs::rename(&tmp_path, out_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to replace report '{}': {e}",
+                out_path.display()
+            ));
+        }
+    } else {
+        match fs::hard_link(&tmp_path, out_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "refusing to overwrite existing file '{}' (pass --force to overwrite)",
+                    out_path.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                if out_path.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "refusing to overwrite existing file '{}' (pass --force to overwrite)",
+                        out_path.display()
+                    ));
+                }
+                if let Err(re) = fs::rename(&tmp_path, out_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "failed to finalize report '{}': {re}",
+                        out_path.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed to finalize report '{}': {e}",
+                    out_path.display()
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn write_stdout(s: &str) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(s.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("failed to write to stdout: {e}")),
+    }
+}
+
+fn write_stdout_ln(s: &str) -> Result<(), String> {
+    let mut buf = String::with_capacity(s.len() + 1);
+    buf.push_str(s);
+    buf.push('\n');
+    write_stdout(&buf)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let db_path = cli.db.unwrap_or_else(Database::default_db_path);
 
-    let result = run(cli.command, &db_path);
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    match run(cli.command, &db_path) {
+        Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e}");
+            let _ = writeln!(std::io::stderr(), "error: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
+fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
     match cmd {
         // Strictly read-only commands: NEVER create or mutate the SQLite database.
-        Commands::Mcp => mqd_mcp::run_stdio_server(db_path),
+        Commands::Mcp => {
+            mqd_mcp::run_stdio_server(db_path)?;
+            Ok(ExitCode::SUCCESS)
+        }
 
         Commands::Trends {
             by,
@@ -312,14 +549,13 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
             };
             let tr = compute_date_trends(&db, role_filter, axis, tb)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&tr).map_err(|e| format!("{e}"))?
-                );
+                write_stdout_ln(
+                    &serde_json::to_string_pretty(&tr).map_err(|e| format!("{e}"))?,
+                )?;
             } else {
-                print!("{}", render_trends_text(&tr));
+                write_stdout(&render_trends_text(&tr))?;
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Status { json } => {
@@ -328,40 +564,41 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
                 .status()
                 .map_err(|e| format!("status query failed: {e}"))?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&st).map_err(|e| format!("{e}"))?
-                );
+                write_stdout_ln(
+                    &serde_json::to_string_pretty(&st).map_err(|e| format!("{e}"))?,
+                )?;
             } else {
-                println!("Database:          {}", db_path.display());
-                println!("Schema Version:    {}", st.schema_version);
-                println!("Detector Version:  {}", st.current_detector_version);
-                println!("Code Checksum:     {}", st.current_code_checksum);
-                println!("Ranking Version:   {}", st.current_ranking_version);
-                println!("Total Files:       {}", st.total_files);
-                println!("Fresh Files:       {}", st.fresh_files);
-                println!("Stale Code Files:  {}", st.stale_code_files);
-                println!("Scored Files:      {}", st.scored_files);
-                println!("Recommendations:   {}", st.recommendations_count);
+                let mut out = String::new();
+                out.push_str(&format!("Database:          {}\n", db_path.display()));
+                out.push_str(&format!("Schema Version:    {}\n", st.schema_version));
+                out.push_str(&format!("Detector Version:  {}\n", st.current_detector_version));
+                out.push_str(&format!("Code Checksum:     {}\n", st.current_code_checksum));
+                out.push_str(&format!("Ranking Version:   {}\n", st.current_ranking_version));
+                out.push_str(&format!("Total Files:       {}\n", st.total_files));
+                out.push_str(&format!("Fresh Files:       {}\n", st.fresh_files));
+                out.push_str(&format!("Stale Code Files:  {}\n", st.stale_code_files));
+                out.push_str(&format!("Scored Files:      {}\n", st.scored_files));
+                out.push_str(&format!("Recommendations:   {}\n", st.recommendations_count));
                 if let Some(oldest) = &st.oldest_analyzed_at {
-                    println!("Oldest Analysis:   {oldest}");
+                    out.push_str(&format!("Oldest Analysis:   {oldest}\n"));
                 }
                 if let Some(newest) = &st.newest_analyzed_at {
-                    println!("Newest Analysis:   {newest}");
+                    out.push_str(&format!("Newest Analysis:   {newest}\n"));
                 }
                 if !st.roots.is_empty() {
-                    println!("Roots:");
+                    out.push_str("Roots:\n");
                     for r in &st.roots {
-                        println!(
-                            "  [{}] {} (added {})",
+                        out.push_str(&format!(
+                            "  [{}] {} (added {})\n",
                             r.role.as_str(),
                             r.path,
                             r.created_at
-                        );
+                        ));
                     }
                 }
+                write_stdout(&out)?;
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Stats { role, top, json } => {
@@ -372,14 +609,13 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
             };
             let st = compute_library_stats(&db, role_filter, top)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&st).map_err(|e| format!("{e}"))?
-                );
+                write_stdout_ln(
+                    &serde_json::to_string_pretty(&st).map_err(|e| format!("{e}"))?,
+                )?;
             } else {
-                print!("{}", render_stats_text(&st));
+                write_stdout(&render_stats_text(&st))?;
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Report {
@@ -402,43 +638,17 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
                 CliFilter::Replace => ReportFilter::Replace,
             };
             if let Some(out_path) = &out {
-                validate_report_out_path(&db, out_path)?;
+                validate_report_out_path(&db, db_path, out_path)?;
             }
             let rendered = render_report(&db, fmt, flt)?;
             if let Some(out_path) = out {
-                // M6: Refuse to silently overwrite an existing file unless `--force` is passed.
-                let mut f = if force {
-                    OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&out_path)
-                        .map_err(|e| {
-                            format!("failed to write report '{}': {e}", out_path.display())
-                        })?
-                } else {
-                    OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&out_path)
-                        .map_err(|e| {
-                            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                format!(
-                                    "refusing to overwrite existing file '{}' (pass --force to overwrite)",
-                                    out_path.display()
-                                )
-                            } else {
-                                format!("failed to write report '{}': {e}", out_path.display())
-                            }
-                        })?
-                };
-                f.write_all(rendered.as_bytes())
-                    .map_err(|e| format!("failed to write report '{}': {e}", out_path.display()))?;
-                println!("Wrote report to {}", out_path.display());
+                // M6 + M28: Atomic temp-file write + refuse to overwrite existing file without `--force`.
+                write_report_atomically(&out_path, rendered.as_bytes(), force)?;
+                write_stdout_ln(&format!("Wrote report to {}", out_path.display()))?;
             } else {
-                print!("{rendered}");
+                write_stdout(&rendered)?;
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Explain { file, json } => {
@@ -451,83 +661,84 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
                 .map_err(|e| format!("failed to load file details: {e}"))?;
 
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&view).map_err(|e| format!("{e}"))?
-                );
+                write_stdout_ln(
+                    &serde_json::to_string_pretty(&view).map_err(|e| format!("{e}"))?,
+                )?;
             } else {
+                let mut out = String::new();
                 let full_path = Path::new(&view.file.root_path).join(
                     view.file
                         .rel_path
                         .replace('/', std::path::MAIN_SEPARATOR_STR),
                 );
-                println!("File:              {}", full_path.display());
-                println!("Role:              {}", view.file.root_role.as_str());
-                println!("Status:            {}", view.file.status);
+                out.push_str(&format!("File:              {}\n", full_path.display()));
+                out.push_str(&format!("Role:              {}\n", view.file.root_role.as_str()));
+                out.push_str(&format!("Status:            {}\n", view.file.status));
                 if let Some(err) = &view.file.error_message {
-                    println!("Error:             {err}");
+                    out.push_str(&format!("Error:             {err}\n"));
                 }
-                println!(
-                    "Audio:             {} ch, {} Hz, {}-bit, {:.2} s",
+                out.push_str(&format!(
+                    "Audio:             {} ch, {} Hz, {}-bit, {:.2} s\n",
                     view.file.channels,
                     view.file.sample_rate,
                     view.file.bits_per_sample,
                     view.file.duration_s
-                );
-                println!(
-                    "File Created (UTC): {}",
+                ));
+                out.push_str(&format!(
+                    "File Created (UTC): {}\n",
                     view.file
                         .file_created_at
                         .map(format_unix_rfc3339)
                         .unwrap_or_else(|| "(unavailable)".to_string())
-                );
-                println!(
-                    "Analyzed At (UTC): {} (epoch {})",
+                ));
+                out.push_str(&format!(
+                    "Analyzed At (UTC): {} (epoch {})\n",
                     view.file.analyzed_at, view.file.analyzed_at_epoch
-                );
-                println!("File SHA-256:      {}", view.file.file_sha256);
-                println!(
-                    "STREAMINFO MD5:    {}",
+                ));
+                out.push_str(&format!("File SHA-256:      {}\n", view.file.file_sha256));
+                out.push_str(&format!(
+                    "STREAMINFO MD5:    {}\n",
                     view.file.streaminfo_md5.as_deref().unwrap_or("(unset)")
-                );
-                println!(
-                    "Audio PCM MD5:     {}",
+                ));
+                out.push_str(&format!(
+                    "Audio PCM MD5:     {}\n",
                     view.file.audio_md5.as_deref().unwrap_or("(unavailable)")
-                );
-                println!(
-                    "Code Checksum:     {} (detector v{})",
+                ));
+                out.push_str(&format!(
+                    "Code Checksum:     {} (detector v{})\n",
                     view.file.code_checksum, view.file.detector_version
-                );
+                ));
                 if let Some(s) = &view.score {
-                    println!(
-                        "\nScore:             {:.1}/100 (Grade {}) — {}",
+                    out.push_str(&format!(
+                        "\nScore:             {:.1}/100 (Grade {}) — {}\n",
                         s.score, s.grade, s.explanation
-                    );
-                    println!(
-                        "Dimensions:        auth={:.1}  dyn={:.1}  master={:.1}  chan={:.1}  res={:.1}",
+                    ));
+                    out.push_str(&format!(
+                        "Dimensions:        auth={:.1}  dyn={:.1}  master={:.1}  chan={:.1}  res={:.1}\n",
                         s.dims.source_authenticity,
                         s.dims.dynamics,
                         s.dims.mastering_defects,
                         s.dims.channel_authenticity,
                         s.dims.resolution
-                    );
+                    ));
                 }
-                println!("\nDetections:");
+                out.push_str("\nDetections:\n");
                 for d in &view.detections {
-                    println!(
-                        "  {:<22} {:<13} conf={:.2}  {}",
+                    out.push_str(&format!(
+                        "  {:<22} {:<13} conf={:.2}  {}\n",
                         d.detector,
                         d.verdict.as_str(),
                         d.confidence,
                         d.detail
-                    );
+                    ));
                 }
-                println!("\nMetrics:");
+                out.push_str("\nMetrics:\n");
                 for (k, v) in &view.metrics {
-                    println!("  {:<26} {:.4}", k, v);
+                    out.push_str(&format!("  {:<26} {:.4}\n", k, v));
                 }
+                write_stdout(&out)?;
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
 
         // Write commands: open SQLite read/write.
@@ -541,30 +752,38 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
             sample_new,
             seed,
             exclude_dirs,
+            file_list,
             verify_checksum,
             no_rank,
             force,
         } => {
+            if jobs == Some(0) {
+                return Err("--jobs must be at least 1".into());
+            }
             // Read-only music folder guard: refuse placing the SQLite DB inside the scanned music folder!
-            if is_path_inside(db_path, &folder) {
-                return Err(format!(
-                    "refusing to store database '{}' inside scanned music folder '{}' (music folders must stay strictly read-only)",
-                    db_path.display(),
-                    folder.display()
-                ));
+            for target in collect_candidate_targets(db_path) {
+                if is_path_inside(&target, &folder) {
+                    return Err(format!(
+                        "refusing to store database '{}' inside scanned music folder '{}' (music folders must stay strictly read-only)",
+                        db_path.display(),
+                        folder.display()
+                    ));
+                }
             }
             let mut db = Database::open(db_path)?;
+            ensure_db_outside_roots(&db, db_path)?;
             let role_enum = RootRole::parse(&role)?;
             let sm = match sample_mode {
                 CliSampleMode::Uniform => SampleMode::Uniform,
                 CliSampleMode::Dirs => SampleMode::Dirs,
             };
             let args_desc = format!(
-                "scan {} --role {} --sample={:?} --sample-mode={:?} --sample-new={sample_new} --verify-checksum={verify_checksum}",
+                "scan {} --role {} --sample={:?} --sample-mode={:?} --sample-new={sample_new} --file-list={:?} --verify-checksum={verify_checksum}",
                 folder.display(),
                 role_enum.as_str(),
                 sample,
-                sm
+                sm,
+                file_list
             );
             let opts = ScanOptions {
                 role: role_enum,
@@ -578,47 +797,54 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
                 sample_new,
                 seed,
                 exclude_dirs,
+                file_list,
             };
             let s = scan_folder(&mut db, &folder, &opts, &args_desc)?;
-            println!("Scanned root:        {}", s.root_path);
-            println!(
-                "Code checksum:       {} (v{})",
+            let mut out = String::new();
+            out.push_str(&format!("Scanned root:        {}\n", s.root_path));
+            out.push_str(&format!(
+                "Code checksum:       {} (v{})\n",
                 &CURRENT_CODE_CHECKSUM[..16],
                 DETECTOR_VERSION
-            );
-            println!("Discovered FLACs:    {}", s.discovered);
+            ));
+            out.push_str(&format!("Discovered FLACs:    {}\n", s.discovered));
             if let Some(n) = s.sampled {
-                println!(
-                    "Pilot sample:        {} track(s) (seed={})",
+                out.push_str(&format!(
+                    "Pilot sample:        {} track(s) (seed={})\n",
                     n,
                     s.sample_seed.unwrap_or(0)
-                );
+                ));
             }
             if s.failed_dirs > 0 {
-                println!(
-                    "Unreadable dirs:     {} (files under those subtrees protected from auto-purge)",
+                out.push_str(&format!(
+                    "Unreadable dirs:     {} (files under those subtrees protected from auto-purge)\n",
                     s.failed_dirs
-                );
+                ));
             }
-            println!("Stale code purged:   {}", s.stale_code_purged);
-            println!("Missing purged:      {}", s.missing_purged);
-            println!("Skipped (unchanged): {}", s.skipped_unchanged);
-            println!("Moved/retagged:      {}", s.rekeyed_moved);
-            println!("Analyzed (ok):       {}", s.analyzed_ok);
-            println!("Errors:              {}", s.errors);
+            out.push_str(&format!("Stale code purged:   {}\n", s.stale_code_purged));
+            out.push_str(&format!("Missing purged:      {}\n", s.missing_purged));
+            out.push_str(&format!("Skipped (unchanged): {}\n", s.skipped_unchanged));
+            out.push_str(&format!("Moved/retagged:      {}\n", s.rekeyed_moved));
+            out.push_str(&format!("Analyzed (ok):       {}\n", s.analyzed_ok));
+            out.push_str(&format!("Errors:              {}\n", s.errors));
             if s.analyzed_ok > 0 && s.elapsed_s > 0.0 {
                 let rt_x = s.total_audio_s / s.elapsed_s;
-                println!(
-                    "Throughput:          {:.2} s wall for {:.2} h audio ({:.0}x realtime)",
+                out.push_str(&format!(
+                    "Throughput:          {:.2} s wall for {:.2} h audio ({:.0}x realtime)\n",
                     s.elapsed_s,
                     s.total_audio_s / 3600.0,
                     rt_x
-                );
+                ));
             }
             if s.cancelled {
-                println!("Notice:              Scan interrupted by Ctrl-C; completed batches were saved safely.");
+                out.push_str("Notice:              Scan interrupted by Ctrl-C; completed batches were saved safely.\n");
             }
-            Ok(())
+            write_stdout(&out)?;
+            if s.cancelled {
+                Ok(ExitCode::from(130))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
         }
 
         Commands::Purge {
@@ -627,74 +853,86 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
             older_than,
             all,
             dry_run,
+            force,
             json,
         } => {
-            let mut db = Database::open(db_path)?;
-            // H6: Bare `purge` defaults to `--stale-code` ONLY (keep `--missing` opt-in).
-            let default_mode = !stale_code && !missing && older_than.is_none() && !all;
-            let mut report = PurgeReport {
-                dry_run,
-                ..Default::default()
+            // M29: Require explicit `--force` for destructive full-DB wipes (`--all` or `--older-than 0`)
+            // unless running in `--dry-run` preview mode, and refuse creating a brand-new DB at a typo path.
+            if all && !dry_run && !force {
+                return Err(
+                    "refusing to purge all database records without --force (use --dry-run to preview or pass --force to confirm)"
+                        .into(),
+                );
+            }
+            let older_than_secs = match older_than {
+                Some(ref age_str) => {
+                    let secs = parse_duration_secs(age_str)?;
+                    if secs == 0 && !dry_run && !force {
+                        return Err(
+                            "refusing to purge with --older-than 0 without --force (deletes nearly all records; use --dry-run to preview or pass --force to confirm)"
+                                .into(),
+                        );
+                    }
+                    Some(secs)
+                }
+                None => None,
             };
 
-            if all {
+            let mut db = Database::open_existing(db_path)?;
+            ensure_db_outside_roots(&db, db_path)?;
+            // H6: Bare `purge` defaults to `--stale-code` ONLY (keep `--missing` opt-in).
+            let default_mode = !stale_code && !missing && older_than_secs.is_none() && !all;
+            let report = if all {
                 let removed = db
                     .purge_all_files(dry_run)
                     .map_err(|e| format!("purge --all failed: {e}"))?;
-                report.total_files_removed = removed;
+                PurgeReport {
+                    dry_run,
+                    total_files_removed: removed,
+                    ..Default::default()
+                }
             } else {
-                if stale_code || default_mode {
-                    let r = db
-                        .purge_stale_code_records(DETECTOR_VERSION, CURRENT_CODE_CHECKSUM, dry_run)
-                        .map_err(|e| format!("purge stale code failed: {e}"))?;
-                    report.stale_code_files = r.stale_code_files;
-                    report.stale_scores = r.stale_scores;
-                    report.stale_recommendations = r.stale_recommendations;
-                    report.orphaned_recordings += r.orphaned_recordings;
-                }
-                if missing {
-                    let (removed_missing, skipped_roots) = db.purge_missing_on_disk(dry_run)?;
-                    report.missing_files = removed_missing;
-                    report.skipped_roots = skipped_roots;
-                }
-                if let Some(age_str) = older_than {
-                    let secs = parse_duration_secs(&age_str)?;
-                    report.expired_files = db
-                        .purge_older_than(secs, dry_run)
-                        .map_err(|e| format!("purge older-than failed: {e}"))?;
-                }
-                report.total_files_removed =
-                    report.stale_code_files + report.missing_files + report.expired_files;
-            }
+                db.purge_combined(
+                    stale_code || default_mode,
+                    missing,
+                    older_than_secs,
+                    DETECTOR_VERSION,
+                    CURRENT_CODE_CHECKSUM,
+                    force,
+                    dry_run,
+                )?
+            };
 
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| format!("{e}"))?
-                );
+                write_stdout_ln(
+                    &serde_json::to_string_pretty(&report).map_err(|e| format!("{e}"))?,
+                )?;
             } else {
                 let verb = if dry_run { "Would purge" } else { "Purged" };
-                println!("{verb} {} file record(s):", report.total_files_removed);
-                println!("  stale code/version:  {}", report.stale_code_files);
-                println!("  missing on disk:     {}", report.missing_files);
-                println!("  expired timestamp:   {}", report.expired_files);
-                println!("  stale score rows:    {}", report.stale_scores);
-                println!("  stale recs:          {}", report.stale_recommendations);
+                let mut out = String::new();
+                out.push_str(&format!("{verb} {} file record(s):\n", report.total_files_removed));
+                out.push_str(&format!("  stale code/version:  {}\n", report.stale_code_files));
+                out.push_str(&format!("  missing on disk:     {}\n", report.missing_files));
+                out.push_str(&format!("  expired timestamp:   {}\n", report.expired_files));
+                out.push_str(&format!("  stale score rows:    {}\n", report.stale_scores));
+                out.push_str(&format!("  stale recs:          {}\n", report.stale_recommendations));
                 if !report.skipped_roots.is_empty() {
-                    println!(
-                        "  skipped unmounted roots ({}):",
+                    out.push_str(&format!(
+                        "  skipped unmounted roots ({}):\n",
                         report.skipped_roots.len()
-                    );
+                    ));
                     for sr in &report.skipped_roots {
-                        println!("    - {sr}");
+                        out.push_str(&format!("    - {sr}\n"));
                     }
                 }
+                write_stdout(&out)?;
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Rank { weights } => {
-            let mut db = Database::open(db_path)?;
+            let mut db = Database::open_existing(db_path)?;
+            ensure_db_outside_roots(&db, db_path)?;
             let w: ScoringWeights = if let Some(w_path) = weights {
                 let raw = fs::read_to_string(&w_path)
                     .map_err(|e| format!("failed to read weights '{}': {e}", w_path.display()))?;
@@ -733,18 +971,20 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
                     mqd_core::types::QualityGrade::F => counts[4] += 1,
                 }
             }
-            println!(
-                "Ranked {} files (ranking_version={}, weights={}, purged {} stale scores):",
+            let out = format!(
+                "Ranked {} files (ranking_version={}, weights={}, purged {} stale scores):\n  Grades: A={}  B={}  C={}  D={}  F={}\n",
                 files.len(),
                 RANKING_VERSION,
                 &weights_hash[..weights_hash.len().min(12)],
-                purged_scores
+                purged_scores,
+                counts[0],
+                counts[1],
+                counts[2],
+                counts[3],
+                counts[4]
             );
-            println!(
-                "  Grades: A={}  B={}  C={}  D={}  F={}",
-                counts[0], counts[1], counts[2], counts[3], counts[4]
-            );
-            Ok(())
+            write_stdout(&out)?;
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Compare {
@@ -752,7 +992,13 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
             alternative,
             margin,
         } => {
-            let mut db = Database::open(db_path)?;
+            if !margin.is_finite() || margin < 0.0 {
+                return Err(format!(
+                    "--margin must be a finite non-negative number (got {margin})"
+                ));
+            }
+            let mut db = Database::open_existing(db_path)?;
+            ensure_db_outside_roots(&db, db_path)?;
             // Ensure all files have up-to-date scores under the active persisted weights (M5).
             let (active_w, weights_hash) = db.load_active_weights();
             let files = db.list_all_files().map_err(|e| format!("{e}"))?;
@@ -774,32 +1020,36 @@ fn run(cmd: Commands, db_path: &Path) -> Result<(), String> {
             };
             let summary =
                 run_comparison(&mut db, primary.as_deref(), alternative.as_deref(), &opts)?;
-            println!("Primary files:           {}", summary.primary_files);
-            println!("Alternative files:       {}", summary.alternative_files);
-            println!("Matched recordings:      {}", summary.matched_pairs);
-            println!("Track recommendations:   {}", summary.track_recommendations);
-            println!("Album recommendations:   {}", summary.album_recommendations);
+            let mut out = String::new();
+            out.push_str(&format!("Primary files:           {}\n", summary.primary_files));
+            out.push_str(&format!("Alternative files:       {}\n", summary.alternative_files));
+            out.push_str(&format!("Matched recordings:      {}\n", summary.matched_pairs));
+            out.push_str(&format!("Track recommendations:   {}\n", summary.track_recommendations));
+            out.push_str(&format!("Album recommendations:   {}\n", summary.album_recommendations));
             if summary.partial_album_recommendations > 0 {
-                println!(
-                    "Partial album recs:      {}",
+                out.push_str(&format!(
+                    "Partial album recs:      {}\n",
                     summary.partial_album_recommendations
-                );
+                ));
             }
             if summary.track_recommendations > 0
                 || summary.album_recommendations > 0
                 || summary.partial_album_recommendations > 0
             {
-                println!();
-                let tbl = render_report(&db, ReportFormat::Table, ReportFilter::Replace)?;
-                print!("{tbl}");
+                out.push('\n');
+                out.push_str(&render_report(&db, ReportFormat::Table, ReportFilter::Replace)?);
             }
-            Ok(())
+            write_stdout(&out)?;
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
 
 fn parse_duration_secs(raw: &str) -> Result<i64, String> {
     let t = raw.trim().to_ascii_lowercase();
+    if t == "0" {
+        return Ok(0);
+    }
     let (num_str, mult) = if let Some(s) = t.strip_suffix('d') {
         (s, 86_400i64)
     } else if let Some(s) = t.strip_suffix('h') {
@@ -809,7 +1059,9 @@ fn parse_duration_secs(raw: &str) -> Result<i64, String> {
     } else if let Some(s) = t.strip_suffix('s') {
         (s, 1i64)
     } else {
-        (t.as_str(), 1i64)
+        return Err(format!(
+            "invalid duration '{raw}': specify a unit suffix ('d', 'h', 'm', or 's', e.g. '30d', '12h', '600s')"
+        ));
     };
     let n: i64 = num_str
         .parse()

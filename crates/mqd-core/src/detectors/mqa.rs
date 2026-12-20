@@ -265,7 +265,8 @@ pub fn parse_sample_rate_tag(upper: &str) -> Option<u32> {
     }
 }
 
-/// Match whole-word `"MQA"` while ignoring negated comments like `"NOT MQA"`, `"NON-MQA"`, `"NO MQA"`.
+/// Match whole-word `"MQA"` while ignoring negated comments like `"NOT MQA"`, `"NON-MQA"`,
+/// `"NO MQA"`, `"MQA-free"`, `"decoded MQA"`, and `"unfolded MQA"`.
 fn contains_positive_mqa_token(upper: &str) -> bool {
     let tokens: Vec<&str> = upper
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -273,8 +274,14 @@ fn contains_positive_mqa_token(upper: &str) -> bool {
         .collect();
     for (i, &tok) in tokens.iter().enumerate() {
         if tok == "MQA" || tok == "MQAENCODE" || tok == "MQAENCODER" {
-            let negated = i > 0 && matches!(tokens[i - 1], "NOT" | "NON" | "NO" | "WITHOUT" | "UN");
-            if !negated {
+            let negated_before = i > 0
+                && matches!(
+                    tokens[i - 1],
+                    "NOT" | "NON" | "NO" | "WITHOUT" | "UN" | "DECODED" | "UNFOLDED"
+                );
+            let negated_after =
+                i + 1 < tokens.len() && matches!(tokens[i + 1], "FREE" | "DECODED" | "UNFOLDED");
+            if !negated_before && !negated_after {
                 return true;
             }
         }
@@ -282,27 +289,26 @@ fn contains_positive_mqa_token(upper: &str) -> bool {
     false
 }
 
-/// Decode original sample rate from the 64-bit post-sync payload (M15, empirically verified
-/// against real 2L 352.8 kHz DXD `0x70061004a028d000` and 44.1 kHz `0x00020804c0280093` MQA files).
+/// Decode original sample rate from the 64-bit post-sync payload (M6, matching `MQA_identifier`
+/// and verified against real 44.1 kHz, 88.2 kHz, and 2L 352.8 kHz DXD headers as well as
+/// 48 kHz-family headers).
 ///
-/// Post-sync bit indices `2..=5` (`(post_bits >> 58) & 0x0F`) store a 4-bit bit-reversed power-of-two
-/// multiplier (`0` -> 1×, `1` -> 2×, `2` -> 4×, `3` -> 8×, `4` -> 16×) relative to the carrier's
-/// 44.1/48 kHz base family.
+/// Post-sync bit indices `2..=5` (`(post_bits >> 58) & 0x0F`):
+/// - `b5` (bit 0 of the 4-bit nibble): base-rate family (`0` -> 44.1 kHz, `1` -> 48 kHz)
+/// - `b2..=b4` (bits 3..1 of the 4-bit nibble): 3-bit bit-reversed power-of-two multiplier
+///   (`0` -> 1×, `1` -> 2×, `2` -> 4×, `3` -> 8×, `4` -> 16×)
 pub fn decode_mqa_orig_rate(post_bits: u64, carrier_rate: u32) -> Option<u32> {
     let raw4 = ((post_bits >> 58) & 0x0F) as u8;
-    // Reverse the 4 bits: b3 b2 b1 b0 -> b0 b1 b2 b3
-    let exp = ((raw4 & 1) << 3)
-        | ((raw4 & 2) << 1)
-        | ((raw4 & 4) >> 1)
-        | ((raw4 & 8) >> 3);
-    if exp > 4 {
-        return None;
-    }
-    let base = if carrier_rate % 48_000 == 0 {
+    let base = if (raw4 & 1) != 0 {
         48_000u32
     } else {
         44_100u32
     };
+    // Reverse the 3 exponent bits b2 (bit 3), b3 (bit 2), b4 (bit 1) -> b4 b3 b2
+    let exp = ((raw4 >> 3) & 1) | (((raw4 >> 2) & 1) << 1) | (((raw4 >> 1) & 1) << 2);
+    if exp > 4 {
+        return None;
+    }
     let candidate = base.checked_mul(1u32 << exp)?;
     if candidate >= carrier_rate && candidate <= 768_000 {
         Some(candidate)
@@ -356,18 +362,28 @@ mod tests {
 
         // Real 44.1 kHz MQA Studio captured from library
         assert_eq!(decode_mqa_orig_rate(0x0002_0804_c028_0093, 44_100), Some(44_100));
+        assert_eq!(decode_mqa_orig_rate(0x4002_0804_a028_1000, 44_100), Some(44_100));
         assert!(decode_mqa_studio_flag(0x0002_0804_c028_0093));
 
-        // Real 2L 352.8 kHz DXD MQA Studio captured from library
+        // Real 88.2 kHz MQA Studio captured from library
+        assert_eq!(decode_mqa_orig_rate(0x6002_0804_a028_d000, 44_100), Some(88_200));
+
+        // Real 2L 352.8 kHz DXD MQA Studio captured from library (b5=0 -> 44.1k family)
         assert_eq!(decode_mqa_orig_rate(0x7006_1004_a028_d000, 44_100), Some(352_800));
         assert!(decode_mqa_studio_flag(0x7006_1004_a028_d000));
+
+        // M6: 48 kHz-family headers (b5=1 in post-sync bits 2..=5)
+        assert_eq!(decode_mqa_orig_rate(0x0402_0804_c028_0093, 48_000), Some(48_000));
+        assert_eq!(decode_mqa_orig_rate(0x6402_0804_a028_d000, 48_000), Some(96_000));
+        assert_eq!(decode_mqa_orig_rate(0x5402_0804_a028_d000, 48_000), Some(192_000));
+        assert_eq!(decode_mqa_orig_rate(0x7406_1004_a028_d000, 48_000), Some(384_000));
     }
 
     #[test]
     fn requires_two_hits_for_positive_and_single_hit_is_inconclusive() {
         let mut pcm = vec![0i32; 4000 * 2];
-        // Real 2L DXD header on 48k carrier -> 384k, Studio
-        let post_bits: u64 = 0x7006_1004_a028_d000;
+        // M6: Genuine 48 kHz-family 384 kHz MQA Studio header (b5=1, exp=3 -> 48k * 8 = 384k)
+        let post_bits: u64 = 0x7406_1004_a028_d000;
         embed_mqa_sync(&mut pcm, 8, post_bits, 100);
 
         // Only 1 hit -> Inconclusive (H8)
@@ -393,7 +409,14 @@ mod tests {
     fn negated_mqa_comments_do_not_trigger_tag_flag_and_khz_parses() {
         assert!(!contains_positive_mqa_token("NOT MQA CLEAN PCM"));
         assert!(!contains_positive_mqa_token("NON-MQA TRANSFER"));
+        assert!(!contains_positive_mqa_token("MQA-FREE MASTER"));
+        assert!(!contains_positive_mqa_token("DECODED MQA 24/96"));
+        assert!(!contains_positive_mqa_token("MQA DECODED PCM"));
+        assert!(!contains_positive_mqa_token("UNFOLDED MQA STREAM"));
+        assert!(!contains_positive_mqa_token("MQA UNFOLDED TO 96KHZ"));
         assert!(contains_positive_mqa_token("ENCODED WITH MQA STUDIO"));
+        assert!(contains_positive_mqa_token("MQA 24/48"));
+        assert!(contains_positive_mqa_token("MQAENCODE"));
         assert_eq!(parse_sample_rate_tag("44.1 KHZ"), Some(44_100));
         assert_eq!(parse_sample_rate_tag("192000 HZ"), Some(192_000));
     }

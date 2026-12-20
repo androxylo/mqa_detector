@@ -4,16 +4,18 @@
 //! `mqd-db`: SQLite storage layer with per-track timestamps, file & code checksums,
 //! incremental scan lookups, transactional forward migrations, and safe cascading purging.
 
+pub mod glossary;
 pub mod models;
 pub mod queries;
 pub mod schema;
 pub mod stats;
 pub mod trends;
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 
 pub struct Database {
     pub(crate) conn: Connection,
@@ -41,8 +43,34 @@ impl Database {
         })
     }
 
+    /// Open an existing SQLite database for read/write without creating a brand-new empty DB
+    /// if the path does not exist (M29: prevents typo paths on `purge`, `rank`, and `compare`).
+    pub fn open_existing(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Err(format!(
+                "database '{}' does not exist (check --db path or run `mqa-detector scan` first)",
+                path.display()
+            ));
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(path, flags)
+            .map_err(|e| format!("failed to open existing SQLite DB '{}': {e}", path.display()))?;
+        let schema_outcome = schema::init_schema(&mut conn)?;
+        Ok(Self {
+            conn,
+            schema_outcome,
+            read_only: false,
+        })
+    }
+
     /// Open an existing SQLite database strictly read-only. Never creates a missing file or
     /// runs schema migrations (ideal for `status`, `stats`, `report`, `explain`, and `mcp`).
+    ///
+    /// M17: When neither `<db>-wal` nor `<db>-shm` exists on disk (quiescent database), opens
+    /// directly via SQLite URI `?mode=ro&immutable=1` so read-only commands never create stray
+    /// `-wal`/`-shm` sidecar files. When `-wal` or `-shm` is present (active/uncheckpointed writer),
+    /// opens normally and still falls back to `?mode=ro&immutable=1` if the media/directory is
+    /// read-only.
     pub fn open_readonly(path: &Path) -> Result<Self, String> {
         if !path.exists() {
             return Err(format!(
@@ -50,15 +78,85 @@ impl Database {
                 path.display()
             ));
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)
-            .map_err(|e| format!("failed to open SQLite DB '{}' read-only: {e}", path.display()))?;
+        let wal_exists = append_path_suffix(path, "-wal").exists();
+        let shm_exists = append_path_suffix(path, "-shm").exists();
+        let conn = if !wal_exists && !shm_exists {
+            Self::open_readonly_immutable_conn(path)
+                .and_then(|c| {
+                    c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+                        .optional()?;
+                    Ok(c)
+                })
+                .map_err(|err| {
+                    format!(
+                        "failed to open SQLite DB '{}' in immutable read-only mode: {err}",
+                        path.display()
+                    )
+                })?
+        } else {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let normal_attempt = Connection::open_with_flags(path, flags).and_then(|c| {
+                // Probe sqlite_master immediately so WAL `-shm` creation failures on read-only media
+                // surface here and trigger the `?mode=ro&immutable=1` fallback cleanly.
+                c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+                    .optional()?;
+                Ok(c)
+            });
+            match normal_attempt {
+                Ok(c) => c,
+                Err(err) if is_readonly_media_sqlite_err(&err) => {
+                    Self::open_readonly_immutable_conn(path).map_err(|imm_err| {
+                        format!(
+                            "failed to open SQLite DB '{}' read-only ({err}; immutable fallback also failed: {imm_err})",
+                            path.display()
+                        )
+                    })?
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed to open SQLite DB '{}' read-only: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        };
         let schema_outcome = schema::verify_readonly_schema(&conn)?;
         Ok(Self {
             conn,
             schema_outcome,
             read_only: true,
         })
+    }
+
+    /// Open an existing SQLite database strictly read-only in immutable mode (`?mode=ro&immutable=1`),
+    /// which never creates `-wal` or `-shm` sidecar files.
+    pub fn open_readonly_immutable(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Err(format!(
+                "database '{}' does not exist (run `mqa-detector scan` first)",
+                path.display()
+            ));
+        }
+        let conn = Self::open_readonly_immutable_conn(path).map_err(|e| {
+            format!(
+                "failed to open SQLite DB '{}' in immutable read-only mode: {e}",
+                path.display()
+            )
+        })?;
+        let schema_outcome = schema::verify_readonly_schema(&conn)?;
+        Ok(Self {
+            conn,
+            schema_outcome,
+            read_only: true,
+        })
+    }
+
+    fn open_readonly_immutable_conn(path: &Path) -> rusqlite::Result<Connection> {
+        let uri = sqlite_immutable_readonly_uri(path);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        Connection::open_with_flags(&uri, flags)
     }
 
     /// Open an in-memory SQLite database (useful for tests).
@@ -102,6 +200,86 @@ impl Database {
         }
         std::env::temp_dir().join("mqa_detector").join("library.db")
     }
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn is_readonly_media_sqlite_err(err: &rusqlite::Error) -> bool {
+    match err.sqlite_error() {
+        Some(se) => {
+            matches!(
+                se.code,
+                ErrorCode::CannotOpen
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::PermissionDenied
+            ) || (se.extended_code & 0xFF) == 15 // SQLITE_PROTOCOL (WAL lock/shm protocol error)
+        }
+        None => false,
+    }
+}
+
+fn percent_encode_sqlite_uri(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            ' ' => out.push_str("%20"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn sqlite_immutable_readonly_uri(path: &Path) -> String {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let raw = abs.to_string_lossy();
+    let normalized = if cfg!(windows) {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!("//{}", unc.replace('\\', "/"))
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            format!("/{}", rest.replace('\\', "/"))
+        } else if raw.starts_with(r"\\") {
+            raw.replace('\\', "/")
+        } else {
+            let slash = raw.replace('\\', "/");
+            if slash.starts_with('/') {
+                slash
+            } else {
+                format!("/{slash}")
+            }
+        }
+    } else {
+        raw.into_owned()
+    };
+
+    let mut encoded = String::with_capacity(normalized.len() + 32);
+    encoded.push_str("file:");
+    if normalized.starts_with("//") {
+        encoded.push_str(&percent_encode_sqlite_uri(&normalized));
+    } else {
+        encoded.push_str("//");
+        if !normalized.starts_with('/') {
+            encoded.push('/');
+        }
+        encoded.push_str(&percent_encode_sqlite_uri(&normalized));
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
 }
 
 #[cfg(test)]
@@ -330,11 +508,564 @@ mod tests {
         assert_eq!(skipped, 0);
         assert_eq!(db.list_all_files().unwrap().len(), 1);
 
-        // Without failed prefix, deleting missing file works
+        // H2: When 100% of tracked files disappear (empty mountpoint), refuse without `--force`!
+        let guard_err = db.purge_missing_in_root_safe(root_a.id, &HashSet::new(), &[], false, false);
+        assert!(guard_err.is_err(), "H2 must refuse 100% purge without --force");
+        assert_eq!(db.list_all_files().unwrap().len(), 1);
+
+        // With `force = true`, deleting missing file works
         let removed = db
             .purge_missing_in_root_safe(root_a.id, &HashSet::new(), &[], true, false)
             .unwrap();
         assert_eq!(removed, 1);
         assert!(db.list_all_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rekey_overwrite_collision_and_empty_mountpoint_purge_guard() {
+        use mqd_core::types::{FileIdentity, FlacHeaderInfo, TrackAnalysis};
+        use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION};
+        use std::collections::{BTreeMap, HashSet};
+
+        let mut db = Database::open_in_memory().unwrap();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "mqd_db_h2_empty_mount_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let root = db
+            .upsert_root(&tmp_root.to_string_lossy(), RootRole::Primary, false)
+            .unwrap();
+
+        let make_track = |sha: &str, md5: &str| {
+            let id = FileIdentity {
+                size: 1000,
+                mtime: 100,
+                created_at: None,
+                file_sha256: sha.to_string(),
+                head_hash: sha[..16].to_string(),
+            };
+            let analysis = TrackAnalysis {
+                header: FlacHeaderInfo {
+                    channels: 2,
+                    channel_mask: 0,
+                    sample_rate: 44_100,
+                    bits_per_sample: 16,
+                    total_samples: Some(44_100),
+                    streaminfo_md5: Some(md5.to_string()),
+                    tags: vec![],
+                    cuesheet_pre_emphasis: false,
+                },
+                decoded_frames: 44_100,
+                duration_s: 1.0,
+                audio_md5: Some(md5.to_string()),
+                md5_matches: Some(true),
+                decode_error: None,
+                metrics: BTreeMap::new(),
+                detections: vec![],
+                loudness_envelope_db: vec![],
+                chromaprint_pcm_11025: vec![],
+            };
+            (id, analysis)
+        };
+
+        let (id_x, an_x) = make_track(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "11111111111111111111111111111111",
+        );
+        let (id_y, an_y) = make_track(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "22222222222222222222222222222222",
+        );
+        let ids = db
+            .upsert_track_batch(
+                root.id,
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+                &[
+                    queries::BatchWriteItem::Analyzed {
+                        rel_path: "a/x.flac".to_string(),
+                        identity: id_x,
+                        analysis: an_x,
+                        fingerprint: None,
+                        score: None,
+                    },
+                    queries::BatchWriteItem::Analyzed {
+                        rel_path: "b/y.flac".to_string(),
+                        identity: id_y,
+                        analysis: an_y,
+                        fingerprint: None,
+                        score: None,
+                    },
+                ],
+            )
+            .unwrap();
+        let x_row_id = ids[0];
+
+        // H1: Overwrite b/y.flac with retagged content of since-deleted a/x.flac
+        let mut present = HashSet::new();
+        present.insert("b/y.flac".to_string());
+        let id_x_retagged = FileIdentity {
+            size: 1020,
+            mtime: 200,
+            created_at: None,
+            file_sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
+            head_hash: "cccccccccccccccc".into(),
+        };
+        let rekeyed = db
+            .try_rekey_moved_or_retagged_file(
+                root.id,
+                "b/y.flac",
+                &id_x_retagged,
+                Some("11111111111111111111111111111111"),
+                Some(1.0),
+                Some(&[("TITLE".into(), "Moved".into())]),
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+                &present,
+            )
+            .unwrap();
+        assert_eq!(rekeyed, Some(x_row_id));
+        let all = db.list_all_files().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].rel_path, "b/y.flac");
+        assert_eq!(
+            all[0].streaminfo_md5.as_deref(),
+            Some("11111111111111111111111111111111")
+        );
+
+        // H2: `purge_missing_on_disk` against an existing EMPTY directory must refuse without `--force`
+        let err = db.purge_missing_on_disk(false, false);
+        assert!(err.is_err(), "H2 must refuse empty mountpoint without --force");
+        assert_eq!(db.list_all_files().unwrap().len(), 1);
+
+        // With `force = true`, it deletes cleanly
+        let (removed, _) = db.purge_missing_on_disk(true, false).unwrap();
+        assert_eq!(removed, 1);
+        assert!(db.list_all_files().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn step2_m15_m16_m17_m29_upsert_preserves_id_retries_errors_and_immutable_readonly() {
+        use crate::queries::{ComparisonWriteRecord, RecommendationWriteItem};
+
+        let mut db = Database::open_in_memory().unwrap();
+        let root_p = db.upsert_root("/music/pri", RootRole::Primary, false).unwrap();
+        let root_a = db.upsert_root("/music/alt", RootRole::Alternative, false).unwrap();
+
+        let id1 = FileIdentity {
+            size: 5000,
+            mtime: 1_700_000_000,
+            created_at: Some(1_699_000_000),
+            file_sha256: "1".repeat(64),
+            head_hash: "1".repeat(32),
+        };
+        let id2 = FileIdentity {
+            size: 6000,
+            mtime: 1_700_000_000,
+            created_at: Some(1_699_000_000),
+            file_sha256: "2".repeat(64),
+            head_hash: "2".repeat(32),
+        };
+        let mut analysis1 = dummy_analysis();
+        let analysis2 = dummy_analysis();
+
+        let pri_id = db
+            .upsert_track_analysis(
+                root_p.id,
+                "Album/01.flac",
+                &id1,
+                &analysis1,
+                Some(("chromaprint_v2", &[1, 2, 3])),
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        let alt_id = db
+            .upsert_track_analysis(
+                root_a.id,
+                "Album/01.flac",
+                &id2,
+                &analysis2,
+                Some(("chromaprint_v2", &[1, 2, 3])),
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+
+        db.replace_comparisons_atomic(
+            mqd_core::RANKING_VERSION,
+            &[ComparisonWriteRecord {
+                mbid: None,
+                isrc: None,
+                norm_artist: "artist".into(),
+                norm_title: "track 1".into(),
+                primary_file_id: pri_id,
+                candidate_file_id: alt_id,
+                match_method: "fingerprint".into(),
+                match_confidence: 0.96,
+                master_group: 0,
+            }],
+            &[RecommendationWriteItem {
+                current_file_id: pri_id,
+                candidate_file_id: alt_id,
+                delta: 15.0,
+                same_master: Some(true),
+                reason: "cleaner source".into(),
+                album_level: false,
+                partial_album: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(db.list_recommendations(mqd_core::RANKING_VERSION).unwrap().len(), 1);
+
+        // M15: Rescanning a changed file must preserve `files.id`, `recording_members`, and `recommendations`!
+        let id1_changed = FileIdentity {
+            size: 5100,
+            mtime: 1_700_000_500,
+            created_at: Some(1_699_000_000),
+            file_sha256: "3".repeat(64),
+            head_hash: "3".repeat(32),
+        };
+        analysis1.header.tags = vec![("TITLE".into(), "Track 1 Updated".into())];
+        analysis1.metrics.insert("dr".into(), 14.0);
+        let pri_id_after = db
+            .upsert_track_analysis(
+                root_p.id,
+                "Album/01.flac",
+                &id1_changed,
+                &analysis1,
+                Some(("chromaprint_v2", &[4, 5, 6])),
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        assert_eq!(pri_id_after, pri_id, "M15: upsert must keep existing file_id");
+        assert_eq!(
+            db.list_recommendations(mqd_core::RANKING_VERSION).unwrap().len(),
+            1,
+            "M15: recommendations must not be cascade-deleted on rescan"
+        );
+        let rec_members_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM recording_members WHERE file_id = ?1",
+                rusqlite::params![pri_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rec_members_count, 1, "M15: recording_members must survive rescan");
+        assert_eq!(
+            db.load_tags(pri_id).unwrap(),
+            vec![("TITLE".into(), "Track 1 Updated".into())]
+        );
+        assert_eq!(db.load_metrics(pri_id).unwrap().get("dr").copied(), Some(14.0));
+
+        // M16: `status = 'error'` row must NOT return `UpToDate` even with matching size/mtime/checksum
+        let err_id = db
+            .upsert_failed_file(
+                root_p.id,
+                "Album/01.flac",
+                &id1_changed,
+                "transient SMB read error",
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        assert_eq!(err_id, pri_id, "M15: failed rescan must also preserve file_id");
+        let freshness = db
+            .check_file_freshness(
+                root_p.id,
+                "Album/01.flac",
+                id1_changed.size,
+                id1_changed.mtime,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        assert!(
+            matches!(freshness, FileFreshness::StaleOrMissing),
+            "M16: status='error' row must return StaleOrMissing so next scan retries it (got {freshness:?})"
+        );
+        let fresh_paths = db
+            .load_fresh_rel_paths(root_p.id, DETECTOR_VERSION, CURRENT_CODE_CHECKSUM)
+            .unwrap();
+        assert!(
+            !fresh_paths.contains("Album/01.flac"),
+            "M16: load_fresh_rel_paths must exclude status='error' rows"
+        );
+
+        // M17 & M29: On-disk immutable read-only mode creates no `-wal`/`-shm`, and `open_existing` refuses missing paths
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mqd_db_step2_m17 #1_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let disk_db_path = tmp_dir.join("test library.db");
+        let missing_db_path = tmp_dir.join("does_not_exist.db");
+
+        assert!(
+            Database::open_existing(&missing_db_path).is_err(),
+            "M29: open_existing must fail on nonexistent DB"
+        );
+        assert!(
+            !missing_db_path.exists(),
+            "M29: open_existing must NOT create a DB file at a typo path"
+        );
+
+        {
+            let mut disk_db = Database::open(&disk_db_path).unwrap();
+            let r = disk_db.upsert_root("/music/ro", RootRole::Primary, false).unwrap();
+            disk_db
+                .upsert_track_analysis(
+                    r.id,
+                    "track.flac",
+                    &id1,
+                    &analysis1,
+                    None,
+                    None,
+                    DETECTOR_VERSION,
+                    CURRENT_CODE_CHECKSUM,
+                )
+                .unwrap();
+        }
+
+        // Remove any lingering sidecars (clean close checkpoints WAL)
+        let wal_path = tmp_dir.join("test library.db-wal");
+        let shm_path = tmp_dir.join("test library.db-shm");
+        assert!(!wal_path.exists() && !shm_path.exists());
+
+        let uri = sqlite_immutable_readonly_uri(&disk_db_path);
+        assert!(uri.starts_with("file://"), "unexpected URI: {uri}");
+        assert!(uri.contains("%231"), "URI must percent-encode '#': {uri}");
+        assert!(uri.contains("%20"), "URI must percent-encode space: {uri}");
+        assert!(uri.ends_with("?mode=ro&immutable=1"), "unexpected URI: {uri}");
+
+        let imm_db = Database::open_readonly_immutable(&disk_db_path).unwrap();
+        assert!(imm_db.is_read_only());
+        assert_eq!(imm_db.list_all_files().unwrap().len(), 1);
+        assert!(
+            !wal_path.exists() && !shm_path.exists(),
+            "M17: immutable read-only open must never create -wal or -shm files"
+        );
+        drop(imm_db);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn step6_m19_sql_search_flagged_report_stats_trends_and_purge_dedup() {
+        use mqd_core::RANKING_VERSION;
+        use mqd_core::scoring::{DimensionScores, ScoreResult};
+        use mqd_core::types::QualityGrade;
+
+        use crate::models::TrackSearchFilter;
+        use crate::stats::compute_library_stats;
+        use crate::trends::{DateAxis, TimeBucket, compute_date_trends};
+
+        let mut db = Database::open_in_memory().unwrap();
+        let root_p = db.upsert_root("/music/pri", RootRole::Primary, false).unwrap();
+        let root_a = db.upsert_root("/music/alt", RootRole::Alternative, false).unwrap();
+
+        let make_id = |ch: char, created_at: Option<i64>| FileIdentity {
+            size: 4096,
+            mtime: 1_700_000_000 + created_at.unwrap_or(0) % 1000,
+            created_at,
+            file_sha256: ch.to_string().repeat(64),
+            head_hash: ch.to_string().repeat(32),
+        };
+        let make_analysis = |artist: &str, title: &str, dr: f64, det: &str, verdict: DetectorVerdict| {
+            let mut metrics = BTreeMap::new();
+            metrics.insert("dr".into(), dr);
+            metrics.insert("lufs_i".into(), -14.0);
+            TrackAnalysis {
+                header: FlacHeaderInfo {
+                    channels: 2,
+                    channel_mask: 3,
+                    sample_rate: 44_100,
+                    bits_per_sample: 16,
+                    total_samples: Some(44_100 * 60),
+                    streaminfo_md5: Some("0123456789abcdef0123456789abcdef".into()),
+                    tags: vec![
+                        ("ARTIST".into(), artist.into()),
+                        ("TITLE".into(), title.into()),
+                    ],
+                    cuesheet_pre_emphasis: false,
+                },
+                decoded_frames: 44_100 * 60,
+                duration_s: 60.0,
+                audio_md5: Some("0123456789abcdef0123456789abcdef".into()),
+                md5_matches: Some(true),
+                decode_error: None,
+                metrics,
+                detections: vec![DetectionRecord::new(
+                    det,
+                    verdict,
+                    0.95,
+                    serde_json::json!({}),
+                )],
+                loudness_envelope_db: vec![-16.0],
+                chromaprint_pcm_11025: Vec::new(),
+            }
+        };
+        let make_score = |score: f64, grade: QualityGrade| ScoreResult {
+            score,
+            grade,
+            hard_gate: None,
+            dims: DimensionScores {
+                source_authenticity: 30.0,
+                dynamics: 20.0,
+                mastering_defects: 20.0,
+                channel_authenticity: 15.0,
+                resolution: 5.0,
+            },
+            deductions: Vec::new(),
+            explanation: format!("score {score}"),
+        };
+
+        // 1. Primary MQA flagged track (score 65, Grade D)
+        let id1 = db
+            .upsert_track_analysis(
+                root_p.id,
+                "Album1/01_mqa.flac",
+                &make_id('1', Some(1_700_000_000)),
+                &make_analysis("Alpha Band", "Blue Sky", 6.0, "mqa_signal", DetectorVerdict::Positive),
+                Some(("chromaprint_v2", &[1, 2, 3, 4])),
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        db.upsert_score(id1, RANKING_VERSION, "default", &make_score(65.0, QualityGrade::D))
+            .unwrap();
+
+        // 2. Primary clean track (score 95, Grade A, created_at=0 -> skipped in created trend!)
+        let id2 = db
+            .upsert_track_analysis(
+                root_p.id,
+                "Album1/02_clean.flac",
+                &make_id('2', Some(0)),
+                &make_analysis("Beta Band", "Green Field", 14.0, "mqa_signal", DetectorVerdict::Negative),
+                Some(("chromaprint_v2", &[5, 6, 7, 8])),
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        db.upsert_score(id2, RANKING_VERSION, "default", &make_score(95.0, QualityGrade::A))
+            .unwrap();
+
+        // 3. Alternative clean low-score track (score 68, Grade D, no positive detector, stale checksum)
+        let id3 = db
+            .upsert_track_analysis(
+                root_a.id,
+                "Alt/03_low.flac",
+                &make_id('3', Some(1_710_000_000)),
+                &make_analysis("Gamma Band", "Red Moon", 10.0, "mqa_signal", DetectorVerdict::Negative),
+                Some(("chromaprint_v2", &[9, 10, 11, 12])),
+                None,
+                DETECTOR_VERSION,
+                "stale_checksum_val",
+            )
+            .unwrap();
+        db.upsert_score(id3, RANKING_VERSION, "default", &make_score(68.0, QualityGrade::D))
+            .unwrap();
+
+        // search_tracks_paged: SQL filters + light hydration (fingerprint is None!)
+        let (p_mqa, tot_mqa) = db
+            .search_tracks_paged(
+                &TrackSearchFilter {
+                    role: Some(RootRole::Primary),
+                    detector: Some("mqa_signal".into()),
+                    verdict: Some("positive".into()),
+                    ..Default::default()
+                },
+                RANKING_VERSION,
+                10,
+                0,
+            )
+            .unwrap();
+        assert_eq!(tot_mqa, 1);
+        assert_eq!(p_mqa[0].file.rel_path, "Album1/01_mqa.flac");
+        assert!(p_mqa[0].fingerprint.is_none(), "M19: light view must skip fingerprint blobs");
+
+        let (p_tag, tot_tag) = db
+            .search_tracks_paged(
+                &TrackSearchFilter {
+                    query: Some("green field".into()),
+                    grade: Some("a".into()),
+                    min_score: Some(90.0),
+                    max_score: Some(100.0),
+                    ..Default::default()
+                },
+                RANKING_VERSION,
+                10,
+                0,
+            )
+            .unwrap();
+        assert_eq!(tot_tag, 1);
+        assert_eq!(p_tag[0].file.id, id2);
+        assert!(p_tag[0].fingerprint.is_none());
+
+        // list_flagged_paged: flagged = 2 (id1 positive + id3 score < 70), mqa = 1 (id1)
+        let (flg_p1, flg_tot) = db
+            .list_flagged_paged("flagged", None, RANKING_VERSION, 1, 0)
+            .unwrap();
+        assert_eq!(flg_tot, 2);
+        assert_eq!(flg_p1.len(), 1);
+        assert!(flg_p1[0].fingerprint.is_none());
+        let (mqa_page, mqa_tot) = db
+            .list_flagged_paged("mqa", Some(RootRole::Primary), RANKING_VERSION, 10, 0)
+            .unwrap();
+        assert_eq!(mqa_tot, 1);
+        assert_eq!(mqa_page[0].file.id, id1);
+
+        // load_report_entries
+        let rep_all = db.load_report_entries("all", RANKING_VERSION).unwrap();
+        assert_eq!(rep_all.len(), 3);
+        let rep_mqa = db.load_report_entries("mqa", RANKING_VERSION).unwrap();
+        assert_eq!(rep_mqa.len(), 1);
+        assert_eq!(rep_mqa[0].flags, vec!["mqa_signal".to_string()]);
+        assert_eq!(rep_mqa[0].dr, Some(6.0));
+        assert_eq!(rep_mqa[0].lufs_i, Some(-14.0));
+
+        // compute_library_stats bulk queries + interpolated median (n=2 primary DRs: 6.0 and 14.0 -> 10.0)
+        let st_pri = compute_library_stats(&db, Some(RootRole::Primary), 5).unwrap();
+        assert_eq!(st_pri.total_files, 2);
+        assert_eq!(st_pri.scored_files, 2);
+        assert_eq!(st_pri.metric_stats["dr"].median, 10.0);
+        assert_eq!(st_pri.detector_hits.len(), 1);
+        assert_eq!(st_pri.detector_hits[0].positive, 1);
+        assert_eq!(st_pri.detector_hits[0].negative, 1);
+
+        // compute_date_trends bulk queries (created_at=0 skipped!)
+        let tr = compute_date_trends(&db, None, DateAxis::Created, TimeBucket::Month).unwrap();
+        assert_eq!(tr.total_scored_with_date, 2);
+        assert_eq!(tr.skipped_missing_date, 1);
+
+        // purge_combined dry-run deduplication: id3 matches BOTH stale_code and older_than(0)
+        db.conn
+            .execute(
+                "UPDATE files SET analyzed_at_epoch = analyzed_at_epoch - 10",
+                [],
+            )
+            .unwrap();
+        let dry = db
+            .purge_combined(true, false, Some(0), DETECTOR_VERSION, CURRENT_CODE_CHECKSUM, false, true)
+            .unwrap();
+        assert_eq!(dry.stale_code_files, 1);
+        assert_eq!(dry.expired_files, 3);
+        assert_eq!(dry.total_files_removed, 3, "dry-run must deduplicate overlapping IDs");
+        assert_eq!(db.list_all_files().unwrap().len(), 3, "dry-run must not delete anything");
     }
 }

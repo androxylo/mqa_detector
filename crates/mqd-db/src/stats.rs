@@ -5,14 +5,16 @@
 //! format distributions, grade/score quantiles, dynamics/loudness/stereo metric percentiles,
 //! detector positive/inconclusive/negative hit rates with sample tracks, and top/bottom tracks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mqd_core::types::{DetectorVerdict, QualityGrade};
 use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION, RANKING_VERSION};
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
 use serde::Serialize;
 
 use crate::Database;
-use crate::models::{FullFileView, RootRole};
+use crate::models::RootRole;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DistributionStats {
@@ -102,24 +104,7 @@ pub fn compute_library_stats(
     role_filter: Option<RootRole>,
     top_n: usize,
 ) -> Result<LibraryStats, String> {
-    let all_files = match role_filter {
-        Some(rf) => db
-            .list_files_by_role(rf)
-            .map_err(|e| format!("failed to list files: {e}"))?,
-        None => db
-            .list_all_files()
-            .map_err(|e| format!("failed to list files: {e}"))?,
-    };
-
-    let mut views: Vec<FullFileView> = Vec::with_capacity(all_files.len());
-    for f in all_files {
-        let v = db
-            .load_full_view(f, RANKING_VERSION)
-            .map_err(|e| format!("failed to load file view: {e}"))?;
-        views.push(v);
-    }
-
-    let total_files = views.len();
+    let mut total_files = 0usize;
     let mut ok_files = 0usize;
     let mut error_files = 0usize;
     let mut stale_code_files = 0usize;
@@ -140,98 +125,235 @@ pub fn compute_library_stats(
     // detector -> (pos, inc, neg, sample_paths)
     let mut det_map: BTreeMap<String, (usize, usize, usize, Vec<String>)> = BTreeMap::new();
     let mut scored_tracks: Vec<TrackHighlight> = Vec::new();
+    let mut scored_idx_by_file_id: HashMap<i64, usize> = HashMap::new();
 
-    for v in &views {
-        let is_ok = v.file.status == "ok";
-        if is_ok {
-            ok_files += 1;
-            total_duration_s += v.file.duration_s;
-        } else {
-            error_files += 1;
+    // Query 1 (M19): Bulk files + roots + scores (never loads tags, detail_json, or fingerprints).
+    {
+        let mut sql = String::from(
+            "SELECT f.id, f.rel_path, f.status, f.channels, f.bits_per_sample, f.sample_rate,
+                    f.duration_s, f.size, f.analyzed_at, f.detector_version, f.code_checksum,
+                    s.score, s.grade, s.hard_gate, s.explanation
+             FROM files f
+             JOIN roots r ON r.id = f.root_id
+             LEFT JOIN scores s ON s.file_id = f.id AND s.ranking_version = ?",
+        );
+        let mut bind: Vec<SqlValue> = vec![SqlValue::Integer(i64::from(RANKING_VERSION))];
+        if let Some(rf) = role_filter {
+            sql.push_str(" WHERE r.role = ?");
+            bind.push(SqlValue::Text(rf.as_str().to_string()));
         }
-        if v.file.detector_version != DETECTOR_VERSION
-            || v.file.code_checksum != CURRENT_CODE_CHECKSUM
-        {
-            stale_code_files += 1;
-        }
-        total_size_bytes = total_size_bytes.saturating_add(v.file.size);
+        sql.push_str(" ORDER BY r.role ASC, f.rel_path ASC, f.id ASC");
 
-        match &oldest_ts {
-            None => oldest_ts = Some(v.file.analyzed_at.clone()),
-            Some(cur) if v.file.analyzed_at < *cur => oldest_ts = Some(v.file.analyzed_at.clone()),
-            _ => {}
-        }
-        match &newest_ts {
-            None => newest_ts = Some(v.file.analyzed_at.clone()),
-            Some(cur) if v.file.analyzed_at > *cur => newest_ts = Some(v.file.analyzed_at.clone()),
-            _ => {}
-        }
+        let mut stmt = db
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare stats files query: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? as u8,
+                    r.get::<_, i64>(4)? as u16,
+                    r.get::<_, i64>(5)? as u32,
+                    r.get::<_, f64>(6)?,
+                    r.get::<_, i64>(7)? as u64,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, u32>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, Option<f64>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, Option<String>>(14)?,
+                ))
+            })
+            .map_err(|e| format!("failed to query stats files: {e}"))?;
 
-        let fmt_key = if is_ok {
-            let k = format!(
-                "{}ch {}/{:.1}k",
-                v.file.channels,
-                v.file.bits_per_sample,
-                f64::from(v.file.sample_rate) / 1000.0
-            );
-            // Exclude failed (`0ch 0/0.0k`) files from format distribution buckets.
-            *fmt_counts.entry(k.clone()).or_insert(0) += 1;
-            k
-        } else {
-            "error".to_string()
-        };
+        for row in rows {
+            let (
+                file_id,
+                rel_path,
+                status,
+                channels,
+                bits_per_sample,
+                sample_rate,
+                duration_s,
+                size,
+                analyzed_at,
+                detector_version,
+                code_checksum,
+                score_opt,
+                grade_opt,
+                hard_gate_opt,
+                explanation_opt,
+            ) = row.map_err(|e| format!("failed to read stats file row: {e}"))?;
 
-        if is_ok {
-            for &mname in SUMMARY_METRICS {
-                if let Some(&val) = v.metrics.get(mname) {
-                    if val.is_finite() {
-                        metric_values
-                            .entry(mname.to_string())
-                            .or_default()
-                            .push(val);
+            total_files += 1;
+            let is_ok = status == "ok";
+            if is_ok {
+                ok_files += 1;
+                total_duration_s += duration_s;
+            } else {
+                error_files += 1;
+            }
+            if detector_version != DETECTOR_VERSION || code_checksum != CURRENT_CODE_CHECKSUM {
+                stale_code_files += 1;
+            }
+            total_size_bytes = total_size_bytes.saturating_add(size);
+
+            match &oldest_ts {
+                None => oldest_ts = Some(analyzed_at.clone()),
+                Some(cur) if analyzed_at < *cur => oldest_ts = Some(analyzed_at.clone()),
+                _ => {}
+            }
+            match &newest_ts {
+                None => newest_ts = Some(analyzed_at.clone()),
+                Some(cur) if analyzed_at > *cur => newest_ts = Some(analyzed_at.clone()),
+                _ => {}
+            }
+
+            let fmt_key = if is_ok {
+                let k = format!(
+                    "{}ch {}/{:.1}k",
+                    channels,
+                    bits_per_sample,
+                    f64::from(sample_rate) / 1000.0
+                );
+                // Exclude failed (`0ch 0/0.0k`) files from format distribution buckets.
+                *fmt_counts.entry(k.clone()).or_insert(0) += 1;
+                k
+            } else {
+                "error".to_string()
+            };
+
+            if let Some(score) = score_opt {
+                let grade_str = grade_opt
+                    .as_deref()
+                    .map(QualityGrade::from_str_lossy)
+                    .unwrap_or(QualityGrade::F)
+                    .as_str()
+                    .to_string();
+                *grade_counts.entry(grade_str.clone()).or_insert(0) += 1;
+                scores_vec.push(score);
+                if let Some(gates) = &hard_gate_opt {
+                    for g in gates.split(',') {
+                        let gt = g.trim();
+                        if !gt.is_empty() {
+                            *hard_gate_counts.entry(gt.to_string()).or_insert(0) += 1;
+                        }
                     }
+                }
+                let idx = scored_tracks.len();
+                scored_idx_by_file_id.insert(file_id, idx);
+                scored_tracks.push(TrackHighlight {
+                    rel_path,
+                    format: fmt_key,
+                    dr: None,
+                    lufs_i: None,
+                    score,
+                    grade: grade_str,
+                    explanation: explanation_opt.unwrap_or_default(),
+                });
+            }
+        }
+    }
+
+    // Query 2 (M19): Bulk summary metrics across ok files.
+    if ok_files > 0 {
+        let metric_in = SUMMARY_METRICS
+            .iter()
+            .map(|m| format!("'{m}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut sql = format!(
+            "SELECT m.file_id, m.name, m.value
+             FROM metrics m
+             JOIN files f ON f.id = m.file_id
+             JOIN roots r ON r.id = f.root_id
+             WHERE f.status = 'ok' AND m.name IN ({metric_in})"
+        );
+        let mut bind: Vec<SqlValue> = Vec::new();
+        if let Some(rf) = role_filter {
+            sql.push_str(" AND r.role = ?");
+            bind.push(SqlValue::Text(rf.as_str().to_string()));
+        }
+
+        let mut stmt = db
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare stats metrics query: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| format!("failed to query stats metrics: {e}"))?;
+
+        for row in rows {
+            let (fid, mname, val) =
+                row.map_err(|e| format!("failed to read stats metric row: {e}"))?;
+            if val.is_finite() {
+                metric_values.entry(mname.clone()).or_default().push(val);
+            }
+            if let Some(&idx) = scored_idx_by_file_id.get(&fid) {
+                if mname == "dr" {
+                    scored_tracks[idx].dr = Some(val);
+                } else if mname == "lufs_i" {
+                    scored_tracks[idx].lufs_i = Some(val);
                 }
             }
         }
+    }
 
-        for d in &v.detections {
+    // Query 3 (M19): Bulk detections summary (ordered deterministically for sample_positives).
+    if total_files > 0 {
+        let mut sql = String::from(
+            "SELECT d.detector, d.verdict, f.rel_path
+             FROM detections d
+             JOIN files f ON f.id = d.file_id
+             JOIN roots r ON r.id = f.root_id",
+        );
+        let mut bind: Vec<SqlValue> = Vec::new();
+        if let Some(rf) = role_filter {
+            sql.push_str(" WHERE r.role = ?");
+            bind.push(SqlValue::Text(rf.as_str().to_string()));
+        }
+        sql.push_str(" ORDER BY r.role ASC, f.rel_path ASC, f.id ASC");
+
+        let mut stmt = db
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare stats detections query: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("failed to query stats detections: {e}"))?;
+
+        for row in rows {
+            let (detector, verdict_str, rel_path) =
+                row.map_err(|e| format!("failed to read stats detection row: {e}"))?;
             let entry = det_map
-                .entry(d.detector.clone())
+                .entry(detector)
                 .or_insert_with(|| (0, 0, 0, Vec::new()));
-            match d.verdict {
+            match DetectorVerdict::from_str_lossy(&verdict_str) {
                 DetectorVerdict::Positive => {
                     entry.0 += 1;
                     if entry.3.len() < 3 {
-                        entry.3.push(v.file.rel_path.clone());
+                        entry.3.push(rel_path);
                     }
                 }
                 DetectorVerdict::Inconclusive => entry.1 += 1,
                 DetectorVerdict::Negative => entry.2 += 1,
             }
-        }
-
-        if let Some(sc) = &v.score {
-            *grade_counts
-                .entry(sc.grade.as_str().to_string())
-                .or_insert(0) += 1;
-            scores_vec.push(sc.score);
-            if let Some(gates) = &sc.hard_gate {
-                for g in gates.split(',') {
-                    let gt = g.trim();
-                    if !gt.is_empty() {
-                        *hard_gate_counts.entry(gt.to_string()).or_insert(0) += 1;
-                    }
-                }
-            }
-            scored_tracks.push(TrackHighlight {
-                rel_path: v.file.rel_path.clone(),
-                format: fmt_key,
-                dr: v.metrics.get("dr").copied(),
-                lufs_i: v.metrics.get("lufs_i").copied(),
-                score: sc.score,
-                grade: sc.grade.as_str().to_string(),
-                explanation: sc.explanation.clone(),
-            });
         }
     }
 
@@ -471,9 +593,19 @@ fn summarize_distribution(vals: &mut [f64]) -> Option<DistributionStats> {
     })
 }
 
+/// Standard R-7 linear-interpolated percentile (so median of `n=2` is `(a + b) / 2`).
 fn percentile(sorted: &[f64], p: f64) -> f64 {
-    let idx = ((sorted.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = (sorted.len() - 1) as f64 * p.clamp(0.0, 1.0);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
 fn round1(v: f64) -> f64 {
@@ -482,4 +614,19 @@ fn round1(v: f64) -> f64 {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_uses_linear_interpolation_for_even_and_odd_sizes() {
+        assert!((percentile(&[42.0], 0.50) - 42.0).abs() < 1e-12);
+        assert!((percentile(&[10.0, 20.0], 0.50) - 15.0).abs() < 1e-12);
+        assert!((percentile(&[10.0, 20.0, 30.0], 0.50) - 20.0).abs() < 1e-12);
+        assert!((percentile(&[10.0, 20.0, 30.0, 40.0], 0.50) - 25.0).abs() < 1e-12);
+        assert!((percentile(&[10.0, 20.0, 30.0, 40.0], 0.25) - 17.5).abs() < 1e-12);
+        assert!((percentile(&[10.0, 20.0, 30.0, 40.0], 0.75) - 32.5).abs() < 1e-12);
+    }
 }

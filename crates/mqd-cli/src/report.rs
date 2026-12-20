@@ -4,9 +4,8 @@
 //! Report generation in Table, CSV (with formula-injection neutralization), JSON, and HTML formats.
 
 use mqd_core::RANKING_VERSION;
-use mqd_core::types::DetectorVerdict;
 use mqd_db::Database;
-use mqd_db::models::{FullFileView, RecommendationRow};
+use mqd_db::models::RecommendationRow;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,67 +53,47 @@ pub fn render_report(
         return render_recommendations(&recs, format);
     }
 
-    let files = db
-        .list_all_files()
-        .map_err(|e| format!("failed to list files: {e}"))?;
+    let only_str = match filter {
+        ReportFilter::All => "all",
+        ReportFilter::Flagged => "flagged",
+        ReportFilter::Mqa => "mqa",
+        ReportFilter::Replace => unreachable!(),
+    };
+    let entries = db
+        .load_report_entries(only_str, RANKING_VERSION)
+        .map_err(|e| format!("failed to load report entries: {e}"))?;
 
-    let mut rows: Vec<ReportRow> = Vec::new();
-    for f in files {
-        let view = db
-            .load_full_view(f, RANKING_VERSION)
-            .map_err(|e| format!("failed to load file details: {e}"))?;
-        let flags = positive_flags(&view);
-
-        let keep = match filter {
-            ReportFilter::All => true,
-            ReportFilter::Flagged => {
-                !flags.is_empty() || view.score.as_ref().is_some_and(|s| s.score < 70.0)
-            }
-            ReportFilter::Mqa => flags
-                .iter()
-                .any(|fl| fl == "mqa_signal" || fl == "mqa_tag"),
-            ReportFilter::Replace => unreachable!(),
-        };
-        if !keep {
-            continue;
-        }
-
-        let grade = view
-            .score
-            .as_ref()
-            .map(|s| s.grade.as_str().to_string())
+    let mut rows: Vec<ReportRow> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let grade = entry
+            .grade
+            .map(|g| g.as_str().to_string())
             .unwrap_or_else(|| "-".to_string());
-        let explanation = view
-            .score
-            .as_ref()
-            .map(|s| s.explanation.clone())
-            .unwrap_or_default();
-
-        let fmt_str = if view.file.status == "ok" {
+        let fmt_str = if entry.status == "ok" {
             format!(
                 "{}ch {}/{:.1}k",
-                view.file.channels,
-                view.file.bits_per_sample,
-                f64::from(view.file.sample_rate) / 1000.0
+                entry.channels,
+                entry.bits_per_sample,
+                f64::from(entry.sample_rate) / 1000.0
             )
         } else {
             "error".to_string()
         };
 
         rows.push(ReportRow {
-            role: view.file.root_role.as_str().to_string(),
-            root_path: view.file.root_path,
-            rel_path: view.file.rel_path,
+            role: entry.root_role.as_str().to_string(),
+            root_path: entry.root_path,
+            rel_path: entry.rel_path,
             format: fmt_str,
-            dr: view.metrics.get("dr").copied(),
-            lufs_i: view.metrics.get("lufs_i").copied(),
-            score: view.score.as_ref().map(|s| s.score),
+            dr: entry.dr,
+            lufs_i: entry.lufs_i,
+            score: entry.score,
             grade,
-            flags,
-            explanation,
-            analyzed_at: view.file.analyzed_at,
-            file_sha256: view.file.file_sha256,
-            code_checksum: view.file.code_checksum,
+            flags: entry.flags,
+            explanation: entry.explanation,
+            analyzed_at: entry.analyzed_at,
+            file_sha256: entry.file_sha256,
+            code_checksum: entry.code_checksum,
         });
     }
 
@@ -286,7 +265,7 @@ fn render_html_files(rows: &[ReportRow]) -> String {
          .gC{color:#facc15;font-weight:700}.gD{color:#fb923c;font-weight:700}.gF{color:#f87171;font-weight:700}\
          code{font-size:11px;color:#9ca3af}</style></head><body><h1>MQA Detector Library Report</h1>\
          <table><thead><tr><th>Grade</th><th>Score</th><th>DR</th><th>Format</th><th>Role</th>\
-         <th>Track</th><th>Explanation</th><th>Analyzed (UTC)</th><th>SHA-256</th></tr></thead><tbody>",
+         <th>Track</th><th>Flags</th><th>Explanation</th><th>Analyzed (UTC)</th><th>SHA-256</th></tr></thead><tbody>",
     );
     for r in rows {
         let dr_s = r
@@ -300,7 +279,7 @@ fn render_html_files(rows: &[ReportRow]) -> String {
         let sha_short = &r.file_sha256[..r.file_sha256.len().min(12)];
         out.push_str(&format!(
             "<tr><td class='g{}'>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-             <td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
             html_escape(&r.grade),
             html_escape(&r.grade),
             sc_s,
@@ -308,6 +287,7 @@ fn render_html_files(rows: &[ReportRow]) -> String {
             html_escape(&r.format),
             html_escape(&r.role),
             html_escape(&r.rel_path),
+            html_escape(&r.flags.join(", ")),
             html_escape(&r.explanation),
             html_escape(&r.analyzed_at),
             html_escape(sha_short),
@@ -315,14 +295,6 @@ fn render_html_files(rows: &[ReportRow]) -> String {
     }
     out.push_str("</tbody></table></body></html>");
     out
-}
-
-fn positive_flags(view: &FullFileView) -> Vec<String> {
-    view.detections
-        .iter()
-        .filter(|d| d.verdict == DetectorVerdict::Positive)
-        .map(|d| d.detector.clone())
-        .collect()
 }
 
 /// Escape CSV string cell AND neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).

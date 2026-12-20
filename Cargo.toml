@@ -14,6 +14,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 authors = ["androxylo"]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/androxylo/mqa_detector"
@@ -28,6 +29,7 @@ rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+unicode-normalization = "0.1"
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 
 [profile.dev.package."*"]
@@ -35,3 +37,8 @@ opt-level = 3
 
 [profile.dev.package.mqd-core]
 opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

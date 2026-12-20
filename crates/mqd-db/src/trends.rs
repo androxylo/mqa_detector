@@ -7,11 +7,13 @@
 //! Spearman/Pearson correlations, OLS slopes, 95% bootstrap confidence intervals, per-bucket
 //! cohort tables, and per-detector driver correlations.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use mqd_core::RANKING_VERSION;
-use mqd_core::types::{DetectorVerdict, QualityGrade};
+use mqd_core::types::QualityGrade;
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
 use serde::Serialize;
 
 use crate::Database;
@@ -109,67 +111,136 @@ pub fn compute_date_trends(
     axis: DateAxis,
     bucket: TimeBucket,
 ) -> Result<DateTrendReport, String> {
-    let files = match role_filter {
-        Some(rf) => db
-            .list_files_by_role(rf)
-            .map_err(|e| format!("failed to list files: {e}"))?,
-        None => db
-            .list_all_files()
-            .map_err(|e| format!("failed to list files: {e}"))?,
-    };
-
     let mut points: Vec<TrackPoint> = Vec::new();
+    let mut idx_by_file_id: HashMap<i64, usize> = HashMap::new();
     let mut skipped_missing_date = 0usize;
 
-    for f in files {
-        if f.status != "ok" {
-            continue;
+    // Query 1 (M19): Bulk scored ok files + DR metric (never loads tags, detail_json, or fingerprints).
+    {
+        let mut sql = String::from(
+            "SELECT f.id, f.root_id, f.rel_path, f.file_created_at, f.mtime,
+                    f.bits_per_sample, f.sample_rate, s.score, s.grade, m_dr.value
+             FROM files f
+             JOIN roots r ON r.id = f.root_id
+             JOIN scores s ON s.file_id = f.id AND s.ranking_version = ?
+             LEFT JOIN metrics m_dr ON m_dr.file_id = f.id AND m_dr.name = 'dr'
+             WHERE f.status = 'ok'",
+        );
+        let mut bind: Vec<SqlValue> = vec![SqlValue::Integer(i64::from(RANKING_VERSION))];
+        if let Some(rf) = role_filter {
+            sql.push_str(" AND r.role = ?");
+            bind.push(SqlValue::Text(rf.as_str().to_string()));
         }
-        let view = db
-            .load_full_view(f, RANKING_VERSION)
-            .map_err(|e| format!("failed to load file view: {e}"))?;
-        let Some(sc) = &view.score else {
-            continue;
-        };
-        let ts_opt = match axis {
-            DateAxis::Created => view.file.file_created_at,
-            DateAxis::Modified => {
-                if view.file.mtime > 0 {
-                    Some(view.file.mtime)
-                } else {
-                    None
+        sql.push_str(" ORDER BY r.role ASC, f.rel_path ASC, f.id ASC");
+
+        let mut stmt = db
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare trends query: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)? as u16,
+                    r.get::<_, i64>(6)? as u32,
+                    r.get::<_, f64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, Option<f64>>(9)?,
+                ))
+            })
+            .map_err(|e| format!("failed to query trends files: {e}"))?;
+
+        for row in rows {
+            let (
+                file_id,
+                root_id,
+                rel_path,
+                file_created_at,
+                mtime,
+                bits_per_sample,
+                sample_rate,
+                score,
+                grade_str,
+                dr,
+            ) = row.map_err(|e| format!("failed to read trends file row: {e}"))?;
+
+            let ts_opt = match axis {
+                DateAxis::Created => file_created_at.filter(|&ts| ts > 0),
+                DateAxis::Modified => (mtime > 0).then_some(mtime),
+            };
+            let Some(ts) = ts_opt else {
+                skipped_missing_date += 1;
+                continue;
+            };
+
+            let dir_rel = Path::new(&rel_path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+
+            let idx = points.len();
+            idx_by_file_id.insert(file_id, idx);
+            points.push(TrackPoint {
+                ts,
+                dir_key: (root_id, dir_rel),
+                score,
+                grade: QualityGrade::from_str_lossy(&grade_str),
+                dr,
+                mqa: false,
+                lossy: false,
+                fake_hires: false,
+                iso: false,
+                loudness_war: false,
+                hires: bits_per_sample >= 24 || sample_rate > 48_000,
+            });
+        }
+    }
+
+    // Query 2 (M19): Bulk positive flags for trend drivers.
+    if !points.is_empty() {
+        let mut sql = String::from(
+            "SELECT d.file_id, d.detector
+             FROM detections d
+             JOIN files f ON f.id = d.file_id
+             JOIN roots r ON r.id = f.root_id
+             WHERE f.status = 'ok'
+               AND d.verdict = 'positive'
+               AND d.detector IN ('mqa_signal', 'lossy_origin', 'fake_hires', 'intersample_overs', 'loudness_war')",
+        );
+        let mut bind: Vec<SqlValue> = Vec::new();
+        if let Some(rf) = role_filter {
+            sql.push_str(" AND r.role = ?");
+            bind.push(SqlValue::Text(rf.as_str().to_string()));
+        }
+
+        let mut stmt = db
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare trends detections query: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("failed to query trends detections: {e}"))?;
+
+        for row in rows {
+            let (fid, det) = row.map_err(|e| format!("failed to read trends detection row: {e}"))?;
+            if let Some(&idx) = idx_by_file_id.get(&fid) {
+                let p = &mut points[idx];
+                match det.as_str() {
+                    "mqa_signal" => p.mqa = true,
+                    "lossy_origin" => p.lossy = true,
+                    "fake_hires" => p.fake_hires = true,
+                    "intersample_overs" => p.iso = true,
+                    "loudness_war" => p.loudness_war = true,
+                    _ => {}
                 }
             }
-        };
-        let Some(ts) = ts_opt else {
-            skipped_missing_date += 1;
-            continue;
-        };
-
-        let dir_rel = Path::new(&view.file.rel_path)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-
-        let has_pos = |name: &str| {
-            view.detections
-                .iter()
-                .any(|d| d.detector == name && d.verdict == DetectorVerdict::Positive)
-        };
-
-        points.push(TrackPoint {
-            ts,
-            dir_key: (view.file.root_id, dir_rel),
-            score: sc.score,
-            grade: sc.grade,
-            dr: view.metrics.get("dr").copied(),
-            mqa: has_pos("mqa_signal"),
-            lossy: has_pos("lossy_origin"),
-            fake_hires: has_pos("fake_hires"),
-            iso: has_pos("intersample_overs"),
-            loudness_war: has_pos("loudness_war"),
-            hires: view.file.bits_per_sample >= 24 || view.file.sample_rate > 48_000,
-        });
+        }
     }
 
     let total_scored_with_date = points.len();
@@ -274,13 +345,16 @@ pub fn compute_date_trends(
         }
         let t_rho = spearman_rho(&t_xy).unwrap_or(0.0);
         let d_rho = spearman_rho(&d_xy).unwrap_or(0.0);
-        let (_, old_m, new_m) = split_half_means(&t_xy);
+        let (_, old_m, new_m, _) = split_half_means(&t_xy);
+        let fallback_mean = t_xy.iter().map(|&(_, y)| y).sum::<f64>() / (t_xy.len() as f64);
+        let safe_old = if old_m.is_finite() { old_m } else { fallback_mean };
+        let safe_new = if new_m.is_finite() { new_m } else { fallback_mean };
         out.push(DriverCorrelation {
             name: name.to_string(),
             track_spearman_rho: round3(t_rho),
             dir_spearman_rho: round3(d_rho),
-            older_half_mean: round3(old_m),
-            newer_half_mean: round3(new_m),
+            older_half_mean: round3(safe_old),
+            newer_half_mean: round3(safe_new),
         });
     };
 
@@ -491,7 +565,10 @@ fn compute_trend_summary(xy: &[(f64, f64)], seed: u64) -> Option<TrendMetricSumm
         two_tailed_t_p_approx(t, df)
     };
 
-    let (med_ts, older_mean, newer_mean) = split_half_means(xy);
+    let (med_ts, older_mean, newer_mean, inclusive_older) = split_half_means(xy);
+    if !older_mean.is_finite() || !newer_mean.is_finite() {
+        return None;
+    }
     let half_diff = newer_mean - older_mean;
 
     // 2,000-resample deterministic bootstrap for 95% CIs on Spearman rho and (newer - older) diff
@@ -510,14 +587,19 @@ fn compute_trend_summary(xy: &[(f64, f64)], seed: u64) -> Option<TrendMetricSumm
         if let Some(br) = spearman_rho(&sample) {
             boot_rhos.push(br);
         }
-        let (_, om, nm) = split_half_means_at(&sample, med_ts);
+        let (_, om, nm) = split_half_means_at(&sample, med_ts, inclusive_older);
         if om.is_finite() && nm.is_finite() {
             boot_diffs.push(nm - om);
         }
     }
 
     let rho_ci = bootstrap_ci95(&mut boot_rhos).unwrap_or((rho, rho));
-    let diff_ci = bootstrap_ci95(&mut boot_diffs).unwrap_or((half_diff, half_diff));
+    let raw_diff_ci = bootstrap_ci95(&mut boot_diffs).unwrap_or((half_diff, half_diff));
+    let diff_ci = if raw_diff_ci.0.is_finite() && raw_diff_ci.1.is_finite() {
+        raw_diff_ci
+    } else {
+        (half_diff, half_diff)
+    };
 
     Some(TrendMetricSummary {
         n,
@@ -534,19 +616,32 @@ fn compute_trend_summary(xy: &[(f64, f64)], seed: u64) -> Option<TrendMetricSumm
     })
 }
 
-fn split_half_means(xy: &[(f64, f64)]) -> (f64, f64, f64) {
+fn split_half_means(xy: &[(f64, f64)]) -> (f64, f64, f64, bool) {
     let mut xs: Vec<f64> = xy.iter().map(|&(x, _)| x).collect();
     let med = median_in_place(&mut xs).unwrap_or(0.0);
-    split_half_means_at(xy, med)
+    let (_, old_m, new_m) = split_half_means_at(xy, med, true);
+    if new_m.is_finite() {
+        (med, old_m, new_m, true)
+    } else {
+        // When >= 50% of timestamps tie at the maximum, fall back to strict `x < med` so the
+        // newer half contains the tied maximum cluster instead of being empty (NaN).
+        let (_, old_s, new_s) = split_half_means_at(xy, med, false);
+        (med, old_s, new_s, false)
+    }
 }
 
-fn split_half_means_at(xy: &[(f64, f64)], split_x: f64) -> (f64, f64, f64) {
+fn split_half_means_at(xy: &[(f64, f64)], split_x: f64, inclusive_older: bool) -> (f64, f64, f64) {
     let mut old_sum = 0.0;
     let mut old_n = 0usize;
     let mut new_sum = 0.0;
     let mut new_n = 0usize;
     for &(x, y) in xy {
-        if x <= split_x {
+        let is_older = if inclusive_older {
+            x <= split_x
+        } else {
+            x < split_x
+        };
+        if is_older {
             old_sum += y;
             old_n += 1;
         } else {
@@ -727,5 +822,34 @@ mod tests {
         assert!(s.p_value_approx < 0.001);
         assert!(s.half_diff > 10.0);
         assert!(s.half_diff_ci95.0 > 5.0);
+    }
+
+    #[test]
+    fn tied_max_timestamps_never_produce_nan_or_null() {
+        // 4 older points + 6 tied at the exact max timestamp (default x <= med leaves newer empty).
+        let xy: Vec<(f64, f64)> = vec![
+            (1_700_000_000.0, 60.0),
+            (1_700_100_000.0, 62.0),
+            (1_700_200_000.0, 64.0),
+            (1_700_300_000.0, 66.0),
+            (1_700_900_000.0, 80.0),
+            (1_700_900_000.0, 82.0),
+            (1_700_900_000.0, 84.0),
+            (1_700_900_000.0, 86.0),
+            (1_700_900_000.0, 88.0),
+            (1_700_900_000.0, 90.0),
+        ];
+        let s = compute_trend_summary(&xy, 7).expect("strict fallback should keep both halves non-empty");
+        assert!(s.older_half_mean.is_finite());
+        assert!(s.newer_half_mean.is_finite());
+        assert!(s.half_diff.is_finite());
+        assert!(s.half_diff_ci95.0.is_finite() && s.half_diff_ci95.1.is_finite());
+        assert!(s.newer_half_mean > s.older_half_mean);
+        let serialized = serde_json::to_string(&s).unwrap();
+        assert!(!serialized.contains("null"), "unexpected null in JSON: {serialized}");
+
+        // All-identical timestamps: no valid split -> returns None instead of NaN.
+        let flat: Vec<(f64, f64)> = (0..8).map(|i| (1_700_000_000.0, 70.0 + i as f64)).collect();
+        assert!(compute_trend_summary(&flat, 9).is_none());
     }
 }

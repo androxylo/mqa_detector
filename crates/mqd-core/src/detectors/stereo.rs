@@ -64,8 +64,16 @@ impl Biquad {
     #[inline]
     fn process(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.s1;
-        self.s1 = self.b1 * x - self.a1 * y + self.s2;
-        self.s2 = self.b2 * x - self.a2 * y;
+        let s1 = self.b1 * x - self.a1 * y + self.s2;
+        let s2 = self.b2 * x - self.a2 * y;
+        // M8: Flush both states together when below 1e-30 during digital silence.
+        if s1.abs() < 1e-30 && s2.abs() < 1e-30 {
+            self.s1 = 0.0;
+            self.s2 = 0.0;
+        } else {
+            self.s1 = s1;
+            self.s2 = s2;
+        }
         y
     }
 }
@@ -105,9 +113,11 @@ pub struct StereoDetector {
     cur_band_lr: f64,
     band_window_corrs: Vec<f64>,
 
-    // Decimated (~11 kHz) sample capture for lag cross-correlation (pseudo-stereo)
+    // Anti-aliased decimated (~11 kHz) sample capture for lag cross-correlation (M9)
     decim_step: usize,
     decim_counter: usize,
+    decim_lp_l: Biquad,
+    decim_lp_r: Biquad,
     decim_l: Vec<f32>,
     decim_r: Vec<f32>,
     decim_max_samples: usize,
@@ -118,7 +128,8 @@ impl StereoDetector {
         let fs = sample_rate.max(8_000) as f64;
         let win_frames = ((fs * 0.4).round() as usize).max(256);
         let decim_step = (sample_rate / 11_025).max(1) as usize;
-        // Capture up to 30 seconds at ~11 kHz (~330k samples) for fast lag search.
+        let eff_fs = fs / (decim_step as f64);
+        // Capture up to 30 seconds at ~11 kHz (~330k samples) for fast multi-window lag search.
         let decim_max_samples = 30 * (sample_rate as usize / decim_step).max(1);
 
         Self {
@@ -150,6 +161,8 @@ impl StereoDetector {
             band_window_corrs: Vec::new(),
             decim_step,
             decim_counter: 0,
+            decim_lp_l: Biquad::butterworth_lp(fs, (0.40 * eff_fs).max(500.0)),
+            decim_lp_r: Biquad::butterworth_lp(fs, (0.40 * eff_fs).max(500.0)),
             decim_l: Vec::with_capacity(65_536),
             decim_r: Vec::with_capacity(65_536),
             decim_max_samples,
@@ -224,9 +237,15 @@ impl StereoDetector {
             }
 
             if self.decim_l.len() < self.decim_max_samples {
+                // M9: Apply anti-alias low-pass before decimation so HF energy doesn't fold in.
+                let (dl, dr) = if self.decim_step > 1 {
+                    (self.decim_lp_l.process(l), self.decim_lp_r.process(r))
+                } else {
+                    (l, r)
+                };
                 if self.decim_counter == 0 {
-                    self.decim_l.push(l as f32);
-                    self.decim_r.push(r as f32);
+                    self.decim_l.push(dl as f32);
+                    self.decim_r.push(dr as f32);
                 }
                 self.decim_counter += 1;
                 if self.decim_counter >= self.decim_step {
@@ -363,14 +382,28 @@ impl StereoDetector {
             json!({ "balance_db": lr_balance_db }),
         ));
 
-        // 4. Dual mono (mono_in_stereo): bit-exact, absolute side < -90 dBFS, or relative side/mid < -60 dB
+        // 4. Dual mono (mono_in_stereo) (M10): bit-exact OR least-squares fit L ≈ g * R with tiny
+        // residual (catches 0.1+ dB gain-mismatched dual-mono where naive Side/Mid is -44.8 dB).
+        let ls_gain = if self.sum_r2 > 1e-18 {
+            self.sum_lr / self.sum_r2
+        } else {
+            0.0
+        };
+        let ls_residual_sq = (self.sum_l2 - ls_gain * self.sum_lr).max(0.0);
+        let rms_ls_residual_db = lin_to_db((ls_residual_sq * inv_n).sqrt());
+        let ls_residual_rel_db = if self.sum_l2 > 1e-18 {
+            10.0 * (ls_residual_sq / self.sum_l2).max(1e-24).log10()
+        } else {
+            0.0
+        };
         let is_dual_mono = track_active
             && !left_silent
             && !right_silent
             && (self.bit_exact_equal
-                || (global_corr > 0.9999
+                || (ls_gain > 0.0
+                    && global_corr > 0.9999
                     && rms_mid_db > -70.0
-                    && (rms_side_db < -90.0 || side_mid_db < -60.0)));
+                    && (rms_ls_residual_db < -90.0 || ls_residual_rel_db < -60.0)));
         detections.push(DetectionRecord::new(
             "dual_mono",
             if is_dual_mono {
@@ -383,6 +416,9 @@ impl StereoDetector {
                 "bit_exact": self.bit_exact_equal,
                 "corr_global": global_corr,
                 "side_dbfs": rms_side_db,
+                "ls_gain_db": lin_to_db(ls_gain.abs()),
+                "ls_residual_db": ls_residual_rel_db,
+                "ls_residual_dbfs": rms_ls_residual_db,
             }),
         ));
 
@@ -447,97 +483,186 @@ impl StereoDetector {
             }),
         ));
 
-        // 7. Pseudo-stereo (delay / Haas comb filter between L and R)
+        // 7. Pseudo-stereo (delay / Haas comb filter between L and R) (M9: multi-window consistency)
         let eff_fs = (self.sample_rate as f64) / (self.decim_step as f64);
-        let (best_lag_ms, best_lag_corr, zero_lag_corr) =
-            detect_delay_lag(&self.decim_l, &self.decim_r, eff_fs);
-        metrics.insert("pseudo_stereo_lag_ms".into(), best_lag_ms);
-        metrics.insert("pseudo_stereo_lag_corr".into(), best_lag_corr);
+        let lag_res = detect_delay_lag_multi_window(&self.decim_l, &self.decim_r, eff_fs);
+        metrics.insert("pseudo_stereo_lag_ms".into(), lag_res.lag_ms);
+        metrics.insert("pseudo_stereo_lag_corr".into(), lag_res.lag_corr);
 
-        let is_pseudo_stereo = track_active
+        let eligible_stereo = track_active
             && !is_dual_mono
             && !polarity_inverted
             && !left_silent
-            && !right_silent
-            && best_lag_ms.abs() >= 0.5
-            && best_lag_corr >= 0.75
-            && (best_lag_corr - zero_lag_corr.abs()) >= 0.25;
+            && !right_silent;
+        let abs_lag = lag_res.lag_ms.abs();
+        let corr_gain = lag_res.lag_corr - lag_res.zero_corr.abs();
+
+        // Require cross-window lag consistency so spaced-mic recordings (AB / Decca tree) with
+        // shifting per-instrument arrival times do not false-positive.
+        let is_pseudo_stereo = eligible_stereo
+            && lag_res.is_consistent
+            && corr_gain >= 0.25
+            && ((abs_lag >= 2.0 && lag_res.lag_corr >= 0.75)
+                || (abs_lag >= 0.5 && lag_res.lag_corr >= 0.88));
+        let sub_ms_time_offset = eligible_stereo
+            && !is_pseudo_stereo
+            && lag_res.is_consistent
+            && abs_lag >= 0.08
+            && abs_lag < 0.5
+            && lag_res.lag_corr >= 0.90
+            && corr_gain >= 0.15;
+
+        let (pseudo_verdict, pseudo_conf) = if is_pseudo_stereo {
+            (DetectorVerdict::Positive, 0.82)
+        } else if sub_ms_time_offset {
+            (DetectorVerdict::Inconclusive, 0.55)
+        } else {
+            (DetectorVerdict::Negative, 0.92)
+        };
 
         detections.push(DetectionRecord::new(
             "pseudo_stereo",
-            if is_pseudo_stereo {
-                DetectorVerdict::Positive
-            } else {
-                DetectorVerdict::Negative
-            },
-            if is_pseudo_stereo { 0.80 } else { 0.92 },
+            pseudo_verdict,
+            pseudo_conf,
             json!({
-                "peak_lag_ms": best_lag_ms,
-                "peak_lag_corr": best_lag_corr,
-                "zero_lag_corr": zero_lag_corr,
+                "peak_lag_ms": lag_res.lag_ms,
+                "peak_lag_corr": lag_res.lag_corr,
+                "zero_lag_corr": lag_res.zero_corr,
+                "windows_checked": lag_res.windows_checked,
+                "windows_consistent": lag_res.windows_consistent,
+                "channel_time_offset_suspected": sub_ms_time_offset,
             }),
         ));
     }
 }
 
-fn detect_delay_lag(l: &[f32], r: &[f32], fs: f64) -> (f64, f64, f64) {
+#[derive(Debug, Clone, Copy, Default)]
+struct DelayLagResult {
+    lag_ms: f64,
+    lag_corr: f64,
+    zero_corr: f64,
+    windows_checked: usize,
+    windows_consistent: usize,
+    is_consistent: bool,
+}
+
+fn detect_delay_lag_multi_window(l: &[f32], r: &[f32], fs: f64) -> DelayLagResult {
     let n = l.len().min(r.len());
-    let min_lag = ((fs * 0.0005).round() as usize).max(3); // ~0.5 ms
+    let min_lag = 1usize; // ~0.09 ms at 11 kHz so sub-0.5 ms time offsets are also visible
     let max_lag = ((fs * 0.035).round() as usize).min(400); // ~35 ms
-    if n < max_lag * 4 + 256 {
-        return (0.0, 0.0, 0.0);
+    if n < max_lag * 2 + 512 {
+        return DelayLagResult::default();
     }
 
-    // Use up to 44,100 decimated samples (~4 s) from the active middle segment for speed.
-    let start = (n / 4).min(n.saturating_sub(max_lag * 4));
-    let len = (n - start - max_lag).min(44_100);
-    if len < 512 {
-        return (0.0, 0.0, 0.0);
-    }
+    let usable_start = max_lag;
+    let usable_end = n - max_lag;
+    let usable = usable_end - usable_start;
+    let target_win = ((fs * 2.0).round() as usize).clamp(4_096, 22_050);
+    let min_win = ((fs * 1.0).round() as usize).max(2_048);
 
-    let mut e_l = 0.0f64;
-    let mut e_r = 0.0f64;
-    let mut dot0 = 0.0f64;
-    for i in 0..len {
-        let a = f64::from(l[start + i]);
-        let b = f64::from(r[start + i]);
-        e_l += a * a;
-        e_r += b * b;
-        dot0 += a * b;
-    }
-    let denom = (e_l * e_r).sqrt();
-    if denom < 1e-12 {
-        return (0.0, 0.0, 0.0);
-    }
-    let zero_corr = (dot0 / denom).clamp(-1.0, 1.0);
+    let (num_windows, win_len) = if usable >= min_win * 2 {
+        let count = (usable / target_win).clamp(2, 5);
+        let len = (usable / count).min(target_win);
+        (count, len)
+    } else {
+        (1, usable.min(target_win))
+    };
 
-    let mut best_corr = 0.0f64;
-    let mut best_lag_signed = 0isize;
+    let mut per_win: Vec<(isize, f64, f64)> = Vec::with_capacity(num_windows);
+    for w in 0..num_windows {
+        let start = if num_windows == 1 {
+            usable_start
+        } else {
+            let span = usable.saturating_sub(win_len);
+            usable_start + (span * w) / (num_windows - 1)
+        };
+        if start < max_lag || start + win_len + max_lag > n {
+            continue;
+        }
 
-    for lag in min_lag..=max_lag {
-        let mut dot_pos = 0.0f64;
-        let mut dot_neg = 0.0f64;
-        for i in 0..len {
+        let mut e_l = 0.0f64;
+        let mut e_r = 0.0f64;
+        let mut dot0 = 0.0f64;
+        for i in 0..win_len {
             let a = f64::from(l[start + i]);
-            dot_pos += a * f64::from(r[start + i + lag]);
-            if start + i >= lag {
+            let b = f64::from(r[start + i]);
+            e_l += a * a;
+            e_r += b * b;
+            dot0 += a * b;
+        }
+        let win_energy = (e_l + e_r) / (2.0 * win_len as f64);
+        let denom = (e_l * e_r).sqrt();
+        if win_energy < 1e-8 || denom < 1e-12 {
+            continue;
+        }
+        let zero_corr = (dot0 / denom).clamp(-1.0, 1.0);
+
+        let mut best_corr = 0.0f64;
+        let mut best_lag_signed = 0isize;
+        for lag in min_lag..=max_lag {
+            let mut dot_pos = 0.0f64;
+            let mut dot_neg = 0.0f64;
+            for i in 0..win_len {
+                let a = f64::from(l[start + i]);
+                dot_pos += a * f64::from(r[start + i + lag]);
                 dot_neg += a * f64::from(r[start + i - lag]);
             }
+            let cp = (dot_pos / denom).abs();
+            if cp > best_corr {
+                best_corr = cp;
+                best_lag_signed = lag as isize;
+            }
+            let cn = (dot_neg / denom).abs();
+            if cn > best_corr {
+                best_corr = cn;
+                best_lag_signed = -(lag as isize);
+            }
         }
-        let cp = (dot_pos / denom).abs();
-        if cp > best_corr {
-            best_corr = cp;
-            best_lag_signed = lag as isize;
-        }
-        let cn = (dot_neg / denom).abs();
-        if cn > best_corr {
-            best_corr = cn;
-            best_lag_signed = -(lag as isize);
+        per_win.push((best_lag_signed, best_corr.clamp(0.0, 1.0), zero_corr));
+    }
+
+    let windows_checked = per_win.len();
+    if windows_checked == 0 {
+        return DelayLagResult::default();
+    }
+
+    // Find the largest lag cluster (windows agreeing on signed lag within ±1 decimated sample).
+    let mut best_cluster: Vec<(isize, f64, f64)> = Vec::new();
+    let mut best_cluster_corr = -1.0f64;
+    for &(seed_lag, _, _) in &per_win {
+        let cluster: Vec<(isize, f64, f64)> = per_win
+            .iter()
+            .copied()
+            .filter(|&(lag, _, _)| (lag - seed_lag).abs() <= 1)
+            .collect();
+        let mean_c = cluster.iter().map(|&(_, c, _)| c).sum::<f64>() / (cluster.len() as f64);
+        if cluster.len() > best_cluster.len()
+            || (cluster.len() == best_cluster.len() && mean_c > best_cluster_corr)
+        {
+            best_cluster = cluster;
+            best_cluster_corr = mean_c;
         }
     }
 
-    let lag_ms = (best_lag_signed as f64) * 1000.0 / fs;
-    (lag_ms, best_corr.clamp(0.0, 1.0), zero_corr)
+    let windows_consistent = best_cluster.len();
+    let cnt = windows_consistent as f64;
+    let mean_lag = best_cluster.iter().map(|&(lg, _, _)| lg as f64).sum::<f64>() / cnt;
+    let mean_corr = best_cluster.iter().map(|&(_, c, _)| c).sum::<f64>() / cnt;
+    let mean_zero = best_cluster.iter().map(|&(_, _, z)| z).sum::<f64>() / cnt;
+    let is_consistent = if windows_checked >= 2 {
+        windows_consistent >= 2 && (windows_consistent as f64 / windows_checked as f64) >= 0.75
+    } else {
+        windows_consistent == 1
+    };
+
+    DelayLagResult {
+        lag_ms: mean_lag * 1000.0 / fs,
+        lag_corr: mean_corr.clamp(0.0, 1.0),
+        zero_corr: mean_zero.clamp(-1.0, 1.0),
+        windows_checked,
+        windows_consistent,
+        is_consistent,
+    }
 }
 
 fn classify_multichannel_layout(channels: u8, mask: u32) -> &'static str {
@@ -657,5 +782,101 @@ mod tests {
         delayed[delay..].copy_from_slice(&sig[..n - delay]);
         let (_, dets) = run_stereo(&sig, &delayed, fs);
         assert_eq!(verdict_of(&dets, "pseudo_stereo"), DetectorVerdict::Positive);
+    }
+
+    #[test]
+    fn m10_dual_mono_catches_0_1_db_gain_mismatch_without_false_positives() {
+        let fs = 44_100u32;
+        let n = fs as usize * 2;
+        let sig: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs as f64;
+                0.25 * (2.0 * PI * 440.0 * t).sin() + 0.15 * (2.0 * PI * 1_100.0 * t).sin()
+            })
+            .collect();
+
+        // 0.1 dB gain mismatch (L = 10^(0.1/20) * R) gave naive side/mid = -44.8 dB previously
+        let gain_01db = 10.0_f64.powf(0.1 / 20.0);
+        let scaled: Vec<f64> = sig.iter().map(|&x| x * gain_01db).collect();
+        let (_, dets) = run_stereo(&scaled, &sig, fs);
+        let dm = dets.iter().find(|d| d.detector == "dual_mono").unwrap();
+        assert_eq!(
+            dm.verdict,
+            DetectorVerdict::Positive,
+            "0.1 dB gain-mismatched dual-mono must be caught via least-squares residual"
+        );
+        assert_eq!(dm.detail["bit_exact"], false);
+
+        // Real stereo (distinct musical content in L vs R) must stay Negative
+        let right_stereo: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs as f64;
+                0.25 * (2.0 * PI * 523.25 * t).sin() + 0.15 * (2.0 * PI * 1_318.5 * t).sin()
+            })
+            .collect();
+        let (_, dets2) = run_stereo(&sig, &right_stereo, fs);
+        assert_eq!(verdict_of(&dets2, "dual_mono"), DetectorVerdict::Negative);
+    }
+
+    #[test]
+    fn m9_pseudo_stereo_rejects_inconsistent_spaced_mic_and_flags_sub_ms_offset() {
+        let fs = 44_100u32;
+        let n = fs as usize * 8; // 8 seconds -> 4 multi-window segments
+        let sig: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs as f64;
+                0.18 * (2.0 * PI * 317.0 * t).sin()
+                    + 0.18 * (2.0 * PI * 733.0 * t).sin()
+                    + 0.16 * (2.0 * PI * 1481.0 * t).sin()
+                    + 0.14 * (2.0 * PI * 2903.0 * t).sin()
+            })
+            .collect();
+
+        // Spaced-mic simulation: first half has +4 ms delay, second half has -5 ms delay
+        // (shifting source azimuth across windows) -> must NOT fire pseudo_stereo Positive!
+        let d1 = (fs as f64 * 0.004) as usize;
+        let d2 = (fs as f64 * 0.005) as usize;
+        let mut r_spaced = vec![0.0; n];
+        for i in 0..n {
+            if i < n / 2 {
+                if i >= d1 {
+                    r_spaced[i] = sig[i - d1];
+                }
+            } else if i + d2 < n {
+                r_spaced[i] = sig[i + d2];
+            }
+        }
+        let (_, dets_spaced) = run_stereo(&sig, &r_spaced, fs);
+        assert_eq!(
+            verdict_of(&dets_spaced, "pseudo_stereo"),
+            DetectorVerdict::Negative,
+            "inconsistent lag across windows (spaced-mic recording) must not flag pseudo_stereo"
+        );
+
+        // Consistent sub-0.5 ms channel time offset (~0.27 ms = 12 samples at 44.1 kHz)
+        let sub_delay = 12usize;
+        let mut r_sub = vec![0.0; n];
+        r_sub[sub_delay..].copy_from_slice(&sig[..n - sub_delay]);
+        let (_, dets_sub) = run_stereo(&sig, &r_sub, fs);
+        let ps = dets_sub.iter().find(|d| d.detector == "pseudo_stereo").unwrap();
+        assert_eq!(ps.verdict, DetectorVerdict::Inconclusive);
+        assert_eq!(ps.detail["channel_time_offset_suspected"], true);
+    }
+
+    #[test]
+    fn m8_stereo_biquad_flushes_subnormals_to_zero() {
+        let mut hp = Biquad::butterworth_hp(48_000.0, 100.0);
+        let mut lp = Biquad::butterworth_lp(48_000.0, 7_000.0);
+        let _ = lp.process(hp.process(1.0));
+        for _ in 0..100_000 {
+            let y = lp.process(hp.process(0.0));
+            assert!(!y.is_subnormal());
+            assert!(!hp.s1.is_subnormal() && !hp.s2.is_subnormal());
+            assert!(!lp.s1.is_subnormal() && !lp.s2.is_subnormal());
+        }
+        assert_eq!(hp.s1, 0.0);
+        assert_eq!(hp.s2, 0.0);
+        assert_eq!(lp.s1, 0.0);
+        assert_eq!(lp.s2, 0.0);
     }
 }

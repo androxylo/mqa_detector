@@ -10,7 +10,7 @@
 //! raw `i32` samples directly for bit-exact MQA, DTS/IEC 61937, and HDCD inspection.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use flac_codec::decode::Metadata;
@@ -32,13 +32,68 @@ pub struct FlacStreamReader<R: Read> {
     interleaved: Vec<i32>,
 }
 
+/// M4: Skip one or more leading ID3v2 tag blocks (`"ID3"` + 10-byte header + syncsafe size +
+/// optional 10-byte footer when flag bit `0x10` is set) before the `fLaC` stream marker.
+/// Returns total bytes skipped, rewinding cleanly if the stream does not start with an ID3v2 header.
+pub fn skip_id3v2_prefix<R: Read + Seek>(reader: &mut R) -> Result<u64, String> {
+    let mut total_skipped = 0u64;
+    for _ in 0..4 {
+        let start_pos = reader
+            .stream_position()
+            .map_err(|e| format!("failed to query FLAC stream position: {e}"))?;
+        let mut hdr = [0u8; 10];
+        let mut got = 0usize;
+        while got < hdr.len() {
+            match reader.read(&mut hdr[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("failed to probe ID3v2 prefix: {e}")),
+            }
+        }
+        if got < 10
+            || &hdr[0..3] != b"ID3"
+            || hdr[3] == 0xFF
+            || hdr[4] == 0xFF
+            || hdr[6..10].iter().any(|&b| b >= 0x80)
+        {
+            reader
+                .seek(SeekFrom::Start(start_pos))
+                .map_err(|e| format!("failed to rewind FLAC stream: {e}"))?;
+            break;
+        }
+        let body_size = ((u64::from(hdr[6])) << 21)
+            | ((u64::from(hdr[7])) << 14)
+            | ((u64::from(hdr[8])) << 7)
+            | u64::from(hdr[9]);
+        let footer_size = if (hdr[5] & 0x10) != 0 { 10u64 } else { 0u64 };
+        let advance = body_size.saturating_add(footer_size);
+        let next_pos = start_pos.saturating_add(10).saturating_add(advance);
+        reader
+            .seek(SeekFrom::Start(next_pos))
+            .map_err(|e| format!("failed to skip ID3v2 prefix: {e}"))?;
+        total_skipped = total_skipped.saturating_add(10).saturating_add(advance);
+    }
+    Ok(total_skipped)
+}
+
 impl FlacStreamReader<BufReader<File>> {
-    /// Open a local FLAC file strictly read-only.
+    /// Open a local FLAC file strictly read-only, transparently skipping any leading ID3v2 tag.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let file = File::open(path)
+        let mut file = File::open(path)
             .map_err(|e| format!("failed to open FLAC '{}': {e}", path.display()))?;
+        skip_id3v2_prefix(&mut file)
+            .map_err(|e| format!("failed to parse FLAC '{}': {e}", path.display()))?;
         Self::from_reader(BufReader::with_capacity(64 * 1024, file))
             .map_err(|e| format!("failed to parse FLAC '{}': {e}", path.display()))
+    }
+}
+
+impl<R: Read + Seek> FlacStreamReader<R> {
+    /// Open a seekable FLAC stream, transparently skipping any leading ID3v2 tag prefix (M4).
+    pub fn from_seekable_reader(mut reader: R) -> Result<Self, String> {
+        skip_id3v2_prefix(&mut reader)?;
+        Self::from_reader(reader)
     }
 }
 
@@ -271,4 +326,82 @@ fn parse_cuesheet_track1_pre_emphasis(cuesheet: &Cuesheet) -> bool {
         return track.pre_emphasis;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn encode_test_flac_bytes(samples: &[i32]) -> Vec<u8> {
+        use flac_codec::encode::{FlacSampleWriter, Options};
+        let mut out = Cursor::new(Vec::new());
+        let mut writer = FlacSampleWriter::new(
+            &mut out,
+            Options::default(),
+            44_100,
+            16,
+            2,
+            Some(samples.len() as u64),
+        )
+        .expect("create flac writer");
+        writer.write(samples).expect("write samples");
+        writer.finalize().expect("finalize flac");
+        out.into_inner()
+    }
+
+    fn build_id3v2_tag(body_len: usize, with_footer: bool) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3");
+        tag.push(if with_footer { 4 } else { 3 }); // version 2.4 or 2.3
+        tag.push(0); // revision
+        tag.push(if with_footer { 0x10 } else { 0x00 }); // flags
+        // Syncsafe 28-bit size
+        tag.push(((body_len >> 21) & 0x7F) as u8);
+        tag.push(((body_len >> 14) & 0x7F) as u8);
+        tag.push(((body_len >> 7) & 0x7F) as u8);
+        tag.push((body_len & 0x7F) as u8);
+        tag.extend(std::iter::repeat_n(0x5Au8, body_len));
+        if with_footer {
+            tag.extend_from_slice(b"3DI");
+            tag.extend_from_slice(&[4, 0, 0x10, 0, 0, 0, 0]);
+        }
+        tag
+    }
+
+    #[test]
+    fn m4_opens_flac_with_leading_id3v2_tag_and_optional_footer() {
+        let samples: Vec<i32> = (0..4096)
+            .flat_map(|i| {
+                let s = ((i * 17) % 10_000) as i32 - 5_000;
+                [s, -s]
+            })
+            .collect();
+        let raw_flac = encode_test_flac_bytes(&samples);
+
+        // Plain FLAC (no ID3v2 prefix)
+        let mut plain_reader =
+            FlacStreamReader::from_seekable_reader(Cursor::new(raw_flac.clone()))
+                .expect("open plain FLAC");
+        let mut decoded_plain = Vec::new();
+        while let Some(frame) = plain_reader.next_frame().expect("decode plain") {
+            decoded_plain.extend_from_slice(frame);
+        }
+        assert_eq!(decoded_plain, samples);
+        let expected_md5 = plain_reader.computed_md5().unwrap().to_string();
+
+        // ID3v2.3 prefix (no footer) + ID3v2.4 prefix (with 10-byte footer)
+        for with_footer in [false, true] {
+            let mut prefixed = build_id3v2_tag(180, with_footer);
+            prefixed.extend_from_slice(&raw_flac);
+            let mut reader = FlacStreamReader::from_seekable_reader(Cursor::new(prefixed))
+                .expect("open ID3v2-prefixed FLAC");
+            let mut decoded = Vec::new();
+            while let Some(frame) = reader.next_frame().expect("decode prefixed") {
+                decoded.extend_from_slice(frame);
+            }
+            assert_eq!(decoded, samples);
+            assert_eq!(reader.computed_md5(), Some(expected_md5.as_str()));
+        }
+    }
 }

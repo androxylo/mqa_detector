@@ -268,13 +268,18 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
             points: w.fake_24bit_penalty,
         });
     }
+    let lossy_partial = input
+        .detection("lossy_origin")
+        .and_then(|d| d.detail.get("partial_decode"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     if lossy == DetectorVerdict::Positive {
         auth = 0.0;
         deductions.push(Deduction {
             label: "lossy transcode".into(),
             points: w.source_authenticity_max,
         });
-    } else if lossy == DetectorVerdict::Inconclusive {
+    } else if lossy == DetectorVerdict::Inconclusive && !lossy_partial {
         auth -= w.lossy_inconclusive_penalty;
         deductions.push(Deduction {
             label: "lossy suspected".into(),
@@ -442,9 +447,9 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
     }
     let channel_authenticity = safe_bound(chan, 0.0, w.channel_authenticity_max);
 
-    // 6. Resolution bonus (default max 5 — granted ONLY when authentic and not fake 24-bit)
+    // 6. Resolution bonus (default max 5 — granted ONLY when authentic and not suspected/confirmed lossy or fake 24-bit)
     let authentic_source = mqa_sig != DetectorVerdict::Positive
-        && lossy != DetectorVerdict::Positive
+        && lossy == DetectorVerdict::Negative
         && fake_hires != DetectorVerdict::Positive
         && fake_24 != DetectorVerdict::Positive;
     let eff_bits = input

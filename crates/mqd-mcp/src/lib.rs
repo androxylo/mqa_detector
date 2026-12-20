@@ -4,23 +4,109 @@
 //! Read-only Model Context Protocol (MCP) stdio server for `mqa-detector`.
 //!
 //! Strictly read-only toward both audio files and SQLite (`Database::open_readonly`).
-//! Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout (`protocolVersion: "2024-11-05"`).
+//! Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout with protocol version negotiation
+//! (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`).
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use mqd_core::RANKING_VERSION;
 use mqd_core::types::DetectorVerdict;
 use mqd_db::Database;
+use mqd_db::glossary::{MCP_DETECTOR_PARAM_HELP, mcp_server_instructions};
 use mqd_db::models::{FullFileView, RecommendationRow, RootRole, TrackSearchFilter};
 use mqd_db::stats::compute_library_stats;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+];
+pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+pub const MAX_MCP_LINE_BYTES: usize = 1_048_576; // 1 MiB
 pub const DEFAULT_PAGE_LIMIT: usize = 25;
 pub const MAX_PAGE_LIMIT: usize = 200;
+
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// Read a single newline-delimited line up to `max_bytes` without unbounded allocation (M26).
+/// When a line exceeds `max_bytes`, drains the remainder through the next `\n` (or EOF) and
+/// returns `BoundedLine::TooLong` so the server can emit `-32600` and stay alive.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut out = Vec::new();
+    let mut too_long = false;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(if too_long {
+                BoundedLine::TooLong
+            } else if out.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line(out)
+            });
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !too_long {
+                if out.len().saturating_add(pos) > max_bytes {
+                    too_long = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(&buf[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            return Ok(if too_long {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line(out)
+            });
+        }
+        let len = buf.len();
+        if !too_long {
+            if out.len().saturating_add(len) > max_bytes {
+                too_long = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(buf);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+/// Negotiate the Model Context Protocol version (M27): echo the client's requested version when
+/// supported, otherwise respond with the latest supported version.
+fn negotiate_protocol_version(params: &Value) -> Result<&'static str, String> {
+    match params.get("protocolVersion") {
+        None | Some(Value::Null) => Ok(MCP_PROTOCOL_VERSION),
+        Some(Value::String(requested)) => {
+            if let Some(&matched) = SUPPORTED_PROTOCOL_VERSIONS
+                .iter()
+                .find(|&&v| v == requested.as_str())
+            {
+                Ok(matched)
+            } else {
+                Ok(MCP_PROTOCOL_VERSION)
+            }
+        }
+        Some(_) => Err("parameter 'protocolVersion' must be a string".to_string()),
+    }
+}
 
 /// Run the read-only MCP server over process stdin/stdout until EOF.
 pub fn run_stdio_server(db_path: &Path) -> Result<(), String> {
@@ -34,25 +120,40 @@ pub fn run_stdio_server(db_path: &Path) -> Result<(), String> {
 /// Serve newline-delimited JSON-RPC 2.0 MCP messages from `reader` to `writer`.
 pub fn serve_io<R: BufRead, W: Write>(
     db_path: &Path,
-    reader: R,
+    mut reader: R,
     mut writer: W,
 ) -> Result<(), String> {
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("MCP stdin read error: {e}"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_jsonrpc_message(db_path, &msg),
-            Err(e) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32700,
-                    "message": format!("Parse error: {e}")
+    loop {
+        let response = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)
+            .map_err(|e| format!("MCP stdin read error: {e}"))?
+        {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: message exceeds 1 MiB limit",
+            )),
+            BoundedLine::Line(bytes) => match std::str::from_utf8(&bytes) {
+                Err(e) => Some(jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    &format!("Parse error: invalid UTF-8 ({e})"),
+                )),
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(msg) => handle_jsonrpc_message(db_path, &msg),
+                        Err(e) => Some(jsonrpc_error(
+                            Value::Null,
+                            -32700,
+                            &format!("Parse error: {e}"),
+                        )),
+                    }
                 }
-            })),
+            },
         };
 
         if let Some(resp) = response {
@@ -69,33 +170,96 @@ pub fn serve_io<R: BufRead, W: Write>(
 }
 
 /// Process a single decoded JSON-RPC 2.0 request or notification.
-/// Returns `None` for notifications (messages without an `"id"` field).
+/// Returns `None` for valid notifications and stray client responses.
 pub fn handle_jsonrpc_message(db_path: &Path, msg: &Value) -> Option<Value> {
-    let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+    // Reject JSON-RPC batches and non-object top-level values with -32600 (M26).
+    let Some(obj) = msg.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected a single JSON-RPC 2.0 object (batches are not supported)",
+        ));
+    };
 
-    // Notifications (no id) require no response per JSON-RPC 2.0 & MCP.
-    if id.is_none() || method.starts_with("notifications/") {
+    // Ignore stray client responses (no 'method', has 'result' or 'error') (M26).
+    if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error")) {
         return None;
     }
-    let id = id.unwrap_or(Value::Null);
+
+    // Validate 'id': absent = notification; present must be string or number (never null/object).
+    let id = match obj.get("id") {
+        None => None,
+        Some(v @ (Value::String(_) | Value::Number(_))) => Some(v.clone()),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: 'id' must be a string or number",
+            ));
+        }
+    };
+
+    // Validate 'jsonrpc' envelope version.
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: 'jsonrpc' must be \"2.0\"",
+        ));
+    }
+
+    // Validate 'method' exists and is a non-empty string (-32600, not -32601).
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: missing or invalid 'method'",
+        ));
+    };
+
+    // Valid notifications (no 'id') require no response per JSON-RPC 2.0 & MCP.
+    let Some(id) = id else {
+        return None;
+    };
+
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                id,
+                -32602,
+                "Invalid params: 'params' must be a JSON object",
+            ));
+        }
+    };
 
     match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "mqa-detector",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" => {
+            let negotiated = match negotiate_protocol_version(&params) {
+                Ok(v) => v,
+                Err(msg) => return Some(jsonrpc_error(id, -32602, &format!("Invalid params: {msg}"))),
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "mqa-detector",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": mcp_server_instructions()
                 }
-            }
-        })),
+            }))
+        }
         "ping" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -109,35 +273,77 @@ pub fn handle_jsonrpc_message(db_path: &Path, msg: &Value) -> Option<Value> {
             }
         })),
         "tools/call" => {
-            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
-                return Some(jsonrpc_error(id, -32602, "missing required parameter 'name'"));
-            };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if !args.is_object() {
+            let Some(tool_name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 return Some(jsonrpc_error(
                     id,
                     -32602,
-                    "parameter 'arguments' must be a JSON object",
+                    "Invalid params: missing or invalid parameter 'name'",
                 ));
-            }
-            let result = match dispatch_tool(db_path, tool_name, &args) {
-                Ok(payload) => tool_ok(payload),
-                Err(err_msg) => tool_err(err_msg),
             };
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            }))
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(jsonrpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: parameter 'arguments' must be a JSON object",
+                    ));
+                }
+            };
+
+            // Validate tool name and argument types/constraints BEFORE opening SQLite (M26).
+            let validated = match validate_tool_call(tool_name, &args) {
+                Ok(call) => call,
+                Err(err_msg) => {
+                    return Some(jsonrpc_error(
+                        id,
+                        -32602,
+                        &format!("Invalid params: {err_msg}"),
+                    ));
+                }
+            };
+
+            // Isolate panics so a single malformed query cannot crash the stdio server (M26).
+            let dispatch_result =
+                catch_unwind(AssertUnwindSafe(|| dispatch_validated_tool(db_path, validated)));
+            match dispatch_result {
+                Ok(Ok(payload)) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": tool_ok(payload)
+                })),
+                Ok(Err(err_msg)) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": tool_err(err_msg)
+                })),
+                Err(panic_payload) => Some(jsonrpc_error(
+                    id,
+                    -32603,
+                    &format!("Internal error: {}", panic_message(panic_payload.as_ref())),
+                )),
+            }
         }
         other => Some(jsonrpc_error(
             id,
             -32601,
             &format!("Method not found: '{other}'"),
         )),
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected panic while executing tool".to_string()
     }
 }
 
@@ -168,10 +374,23 @@ fn tool_err(message: String) -> Value {
 }
 
 fn tool_definitions() -> Value {
+    let rec_detector_desc = format!(
+        "Optional filter requiring the current track to have a positive hit for this defect detector \
+(use 'mqa' as a shortcut to match either 'mqa_signal' [Master Quality Authenticated audio signal] \
+or 'mqa_tag' [Master Quality Authenticated metadata tag]). {MCP_DETECTOR_PARAM_HELP}"
+    );
+    let readonly_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
     json!([
         {
             "name": "status",
-            "description": "Read-only database status: DB path, schema version, active code checksum, detector/ranking versions, tracked/fresh/stale file counts, timestamps, and registered library roots.",
+            "title": "Database Status",
+            "annotations": readonly_annotations,
+            "description": "Read-only SQLite database status: database file path, schema version, active detector code checksum, detector and ranking versions, tracked/fresh/stale file counts, analysis timestamps, and registered music library roots.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -180,14 +399,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "stats",
-            "description": "Library-wide statistical summary: format distribution, quality grade distribution, hard-gate counts, score and audio metric quantiles (DR, LUFS, LRA, PLR, true peak, clipping, stereo), detector hit rates, and top/bottom tracks.",
+            "title": "Library Quality Statistics",
+            "annotations": readonly_annotations,
+            "description": "Library-wide statistical summary: audio format distribution, A-F quality grade distribution, severe hard-gate defect counts, quality score and audio metric quantiles (Dynamic Range [DR], Integrated Loudness in Loudness Units relative to Full Scale [LUFS], Loudness Range [LRA], Peak-to-Loudness Ratio [PLR], True Peak in decibels True Peak [dBTP], Sample Peak in decibels relative to Full Scale [dBFS], Crest Factor, digital clipping, brickwall limiter activity, stereo phase correlation, left/right channel balance, effective frequency bandwidth, and effective bit depth), defect detector hit rates, and highest/lowest-ranked tracks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "role": {
                         "type": "string",
                         "enum": ["primary", "alternative"],
-                        "description": "Optional library root role filter."
+                        "description": "Optional library root role filter ('primary' library or 'alternative' candidate folder)."
                     },
                     "top": {
                         "type": "integer",
@@ -202,7 +423,9 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "search_tracks",
-            "description": "Search scanned tracks with optional filters on path, artist/title/album tags, root role, grade, detector hit (e.g. mqa_signal, mqa_tag, dts_bitstream, dual_mono, hdcd, lossy_origin, fake_hires, fake_24bit, matrix_surround, broadcast_processed), and score range. Returns bounded paginated results.",
+            "title": "Search Scanned Tracks",
+            "annotations": readonly_annotations,
+            "description": "Search scanned Free Lossless Audio Codec (FLAC) tracks with optional filters on file path, artist/title/album metadata tags, library root role, A-F quality grade, specific audio defect detector hit (such as Master Quality Authenticated [MQA] signal or tag, Digital Theater Systems [DTS] or International Electrotechnical Commission [IEC] 61937 surround bitstream, Lossy Compression Origin from Moving Picture Experts Group Audio Layer III [MP3] or Advanced Audio Coding [AAC], Fake High-Resolution, Fake 24-Bit, High Definition Compatible Digital [HDCD], Loudness War compression, Digital Clipping, Inter-Sample Overs, Frequency Modulation [FM] Radio Broadcast Processing, Compact Disc [CD] Pre-Emphasis, Direct Current [DC] Offset, Dual Mono, Pseudo-Stereo, Matrix-Encoded Surround, Dolby Atmos Downmix, Polarity-Inverted Channel, Silent Channel, or Left/Right Channel Imbalance), and numeric quality score range. Returns bounded paginated results.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -212,27 +435,27 @@ fn tool_definitions() -> Value {
                     },
                     "artist_or_title": {
                         "type": "string",
-                        "description": "Case-insensitive substring filter on artist, album, title tags, or relative path."
+                        "description": "Case-insensitive substring filter on artist, album, title metadata tags, or relative path."
                     },
                     "role": {
                         "type": "string",
                         "enum": ["primary", "alternative"],
-                        "description": "Optional root role filter."
+                        "description": "Optional library root role filter."
                     },
                     "grade": {
                         "type": "string",
                         "enum": ["A", "B", "C", "D", "F"],
-                        "description": "Optional quality grade filter."
+                        "description": "Optional quality letter grade filter (A >= 85, B >= 70, C >= 55, D >= 40, F < 40 or severe hard-gate defect)."
                     },
                     "detector": {
                         "type": "string",
-                        "description": "Detector name to filter on (e.g. 'mqa_signal', 'dts_bitstream', 'dual_mono', 'hdcd', 'lossy_origin')."
+                        "description": MCP_DETECTOR_PARAM_HELP
                     },
                     "verdict": {
                         "type": "string",
                         "enum": ["positive", "inconclusive", "negative"],
                         "default": "positive",
-                        "description": "Detector verdict to match when 'detector' is specified (default 'positive')."
+                        "description": "Detector verdict to match when 'detector' is specified: 'positive' (defect confirmed), 'inconclusive' (borderline/suspected), or 'negative' (clean). Defaults to 'positive'."
                     },
                     "min_score": {
                         "type": "number",
@@ -259,13 +482,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "explain_track",
-            "description": "Return every stored metric, detector verdict with evidence JSON, quality score, dimension breakdown, deductions, timestamps, checksums (file SHA-256, STREAMINFO MD5, audio MD5, code checksum), tags, and any replacement recommendations for one track.",
+            "title": "Explain Track Quality",
+            "annotations": readonly_annotations,
+            "description": "Return every stored audio quality metric, all 24 audio defect detector verdicts with supporting evidence, overall quality score (0..100) and A-F grade, 5-dimension breakdown (Source Authenticity, Dynamics, Mastering Defects, Channel Authenticity, Resolution), point deductions, analysis timestamps, checksums (full-file Secure Hash Algorithm 256-bit [SHA-256], embedded Free Lossless Audio Codec [FLAC] header Message-Digest 5 [MD5], recomputed decoded-audio Message-Digest 5 [MD5], and detector code checksum), metadata tags, and any replacement recommendations for one track.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": {
                         "type": "string",
-                        "description": "Full path, relative path, unique path substring, or >=8-character SHA-256 prefix."
+                        "description": "Full path, relative path, unique path substring, or >=8-character Secure Hash Algorithm 256-bit (SHA-256) prefix."
                     }
                 },
                 "required": ["file"],
@@ -274,7 +499,9 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_flagged",
-            "description": "List flagged tracks or replacements mirroring `mqa-detector report --only flagged|mqa|replace`, with bounded pagination.",
+            "title": "List Flagged Tracks",
+            "annotations": readonly_annotations,
+            "description": "List tracks with detected audio defects or better-quality replacement recommendations, mirroring `mqa-detector report --only flagged|mqa|replace`, with bounded pagination.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -282,12 +509,12 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["flagged", "mqa", "replace"],
                         "default": "flagged",
-                        "description": "'flagged' (any positive detector or score < 70), 'mqa' (mqa_signal or mqa_tag positive), or 'replace' (replacement recommendations)."
+                        "description": "'flagged' (any positive audio defect detector or quality score below 70), 'mqa' (Master Quality Authenticated audio signal or metadata tag detected), or 'replace' (better-quality replacement recommendations)."
                     },
                     "role": {
                         "type": "string",
                         "enum": ["primary", "alternative"],
-                        "description": "Optional root role filter (for 'flagged' and 'mqa')."
+                        "description": "Optional library root role filter (for 'flagged' and 'mqa')."
                     },
                     "limit": {
                         "type": "integer",
@@ -306,27 +533,29 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_recommendations",
-            "description": "List track-level and album-level better-quality replacement recommendations with score deltas, master relationship, current track detector flags, album folder, and human-readable reasons.",
+            "title": "List Replacement Recommendations",
+            "annotations": readonly_annotations,
+            "description": "List track-level and album-level better-quality replacement recommendations comparing primary vs alternative library folders, including quality score improvement deltas, whether both copies share the same audio master or are different remasters, current track defect flags, album folder, and human-readable reasons.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "album_only": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, return only album-level recommendations."
+                        "description": "When true, return only album-level replacement recommendations."
                     },
                     "include_partial_albums": {
                         "type": "boolean",
                         "default": true,
-                        "description": "When false, exclude partial-match album recommendations."
+                        "description": "When false, exclude partial-match album recommendations where only a subset of album tracks matched."
                     },
                     "detector": {
                         "type": "string",
-                        "description": "Optional filter requiring the current track to have a positive hit for this detector (use 'mqa' to match either 'mqa_signal' or 'mqa_tag')."
+                        "description": rec_detector_desc
                     },
                     "min_delta": {
                         "type": "number",
-                        "description": "Optional minimum score improvement delta."
+                        "description": "Optional minimum quality score improvement delta."
                     },
                     "limit": {
                         "type": "integer",
@@ -346,18 +575,292 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn dispatch_tool(db_path: &Path, name: &str, args: &Value) -> Result<Value, String> {
-    // Strictly read-only DB open on every tool invocation — never creates or mutates SQLite.
+enum ValidatedToolCall {
+    Status,
+    Stats {
+        role: Option<RootRole>,
+        top: usize,
+    },
+    SearchTracks {
+        filter: TrackSearchFilter,
+        limit: usize,
+        offset: usize,
+    },
+    ExplainTrack {
+        query: String,
+    },
+    ListFlagged {
+        only: String,
+        role: Option<RootRole>,
+        limit: usize,
+        offset: usize,
+    },
+    ListRecommendations {
+        album_only: bool,
+        include_partial: bool,
+        detector: Option<String>,
+        min_delta: Option<f64>,
+        limit: usize,
+        offset: usize,
+    },
+}
+
+fn reject_unknown_keys(args: &Value, allowed: &[&str]) -> Result<(), String> {
+    if let Some(obj) = args.as_object() {
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!("unknown argument '{key}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_opt_string(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| format!("parameter '{key}' must be a string")),
+    }
+}
+
+fn parse_opt_f64(args: &Value, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("parameter '{key}' must be a finite number")),
+    }
+}
+
+fn parse_opt_bool(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("parameter '{key}' must be a boolean")),
+    }
+}
+
+/// Validate tool name, allowed argument keys, and strict argument types/bounds BEFORE opening DB.
+fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, String> {
+    match name {
+        "status" => {
+            reject_unknown_keys(args, &[])?;
+            Ok(ValidatedToolCall::Status)
+        }
+        "stats" => {
+            reject_unknown_keys(args, &["role", "top"])?;
+            let role = parse_optional_role(args)?;
+            let top = match args.get("top") {
+                None | Some(Value::Null) => 10usize,
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| "parameter 'top' must be a positive integer".to_string())?;
+                    if n == 0 {
+                        return Err("parameter 'top' must be >= 1".to_string());
+                    }
+                    (n as usize).min(50)
+                }
+            };
+            Ok(ValidatedToolCall::Stats { role, top })
+        }
+        "search_tracks" => {
+            reject_unknown_keys(
+                args,
+                &[
+                    "path",
+                    "artist_or_title",
+                    "role",
+                    "grade",
+                    "detector",
+                    "verdict",
+                    "min_score",
+                    "max_score",
+                    "limit",
+                    "cursor",
+                ],
+            )?;
+            let (limit, offset) = parse_pagination(args)?;
+            let role = parse_optional_role(args)?;
+            let path_contains = parse_opt_string(args, "path")?;
+            let query = parse_opt_string(args, "artist_or_title")?;
+            let grade = match parse_opt_string(args, "grade")? {
+                None => None,
+                Some(g) => {
+                    let gu = g.trim().to_ascii_uppercase();
+                    if !matches!(gu.as_str(), "A" | "B" | "C" | "D" | "F") {
+                        return Err(format!(
+                            "parameter 'grade' must be one of A, B, C, D, F (got '{g}')"
+                        ));
+                    }
+                    Some(gu)
+                }
+            };
+            let detector = parse_opt_string(args, "detector")?;
+            let verdict = match parse_opt_string(args, "verdict")? {
+                None => None,
+                Some(v) => {
+                    let vl = v.trim().to_ascii_lowercase();
+                    if !matches!(vl.as_str(), "positive" | "inconclusive" | "negative") {
+                        return Err(format!(
+                            "parameter 'verdict' must be 'positive', 'inconclusive', or 'negative' (got '{v}')"
+                        ));
+                    }
+                    Some(vl)
+                }
+            };
+            let min_score = parse_opt_f64(args, "min_score")?;
+            if let Some(s) = min_score {
+                if !(0.0..=100.0).contains(&s) {
+                    return Err(format!(
+                        "parameter 'min_score' must be between 0 and 100 (got {s})"
+                    ));
+                }
+            }
+            let max_score = parse_opt_f64(args, "max_score")?;
+            if let Some(s) = max_score {
+                if !(0.0..=100.0).contains(&s) {
+                    return Err(format!(
+                        "parameter 'max_score' must be between 0 and 100 (got {s})"
+                    ));
+                }
+            }
+            if let (Some(lo), Some(hi)) = (min_score, max_score) {
+                if lo > hi {
+                    return Err(format!(
+                        "parameter 'min_score' ({lo}) must be <= 'max_score' ({hi})"
+                    ));
+                }
+            }
+            Ok(ValidatedToolCall::SearchTracks {
+                filter: TrackSearchFilter {
+                    role,
+                    path_contains,
+                    query,
+                    grade,
+                    detector,
+                    verdict,
+                    min_score,
+                    max_score,
+                },
+                limit,
+                offset,
+            })
+        }
+        "explain_track" => {
+            reject_unknown_keys(args, &["file"])?;
+            let query = parse_opt_string(args, "file")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "parameter 'file' is required and must be a non-empty string".to_string()
+                })?;
+            Ok(ValidatedToolCall::ExplainTrack { query })
+        }
+        "list_flagged" => {
+            reject_unknown_keys(args, &["only", "role", "limit", "cursor"])?;
+            let only = parse_opt_string(args, "only")?
+                .unwrap_or_else(|| "flagged".to_string())
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(only.as_str(), "flagged" | "mqa" | "replace") {
+                return Err(format!(
+                    "invalid 'only' filter '{only}' (expected 'flagged', 'mqa', or 'replace')"
+                ));
+            }
+            let role = parse_optional_role(args)?;
+            let (limit, offset) = parse_pagination(args)?;
+            if only == "replace" {
+                Ok(ValidatedToolCall::ListRecommendations {
+                    album_only: false,
+                    include_partial: true,
+                    detector: None,
+                    min_delta: None,
+                    limit,
+                    offset,
+                })
+            } else {
+                Ok(ValidatedToolCall::ListFlagged {
+                    only,
+                    role,
+                    limit,
+                    offset,
+                })
+            }
+        }
+        "list_recommendations" => {
+            reject_unknown_keys(
+                args,
+                &[
+                    "album_only",
+                    "include_partial_albums",
+                    "detector",
+                    "min_delta",
+                    "limit",
+                    "cursor",
+                ],
+            )?;
+            let (limit, offset) = parse_pagination(args)?;
+            let album_only = parse_opt_bool(args, "album_only", false)?;
+            let include_partial = parse_opt_bool(args, "include_partial_albums", true)?;
+            let detector = parse_opt_string(args, "detector")?
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let min_delta = parse_opt_f64(args, "min_delta")?;
+            Ok(ValidatedToolCall::ListRecommendations {
+                album_only,
+                include_partial,
+                detector,
+                min_delta,
+                limit,
+                offset,
+            })
+        }
+        other => Err(format!("unknown MCP tool '{other}'")),
+    }
+}
+
+fn dispatch_validated_tool(db_path: &Path, call: ValidatedToolCall) -> Result<Value, String> {
+    // Strictly read-only DB open on every validated tool invocation — never creates or mutates SQLite.
     let db = Database::open_readonly(db_path)?;
 
-    match name {
-        "status" => tool_status(&db, db_path),
-        "stats" => tool_stats(&db, args),
-        "search_tracks" => tool_search_tracks(&db, args),
-        "explain_track" => tool_explain_track(&db, args),
-        "list_flagged" => tool_list_flagged(&db, args),
-        "list_recommendations" => tool_list_recommendations(&db, args),
-        other => Err(format!("unknown MCP tool '{other}'")),
+    match call {
+        ValidatedToolCall::Status => tool_status(&db, db_path),
+        ValidatedToolCall::Stats { role, top } => tool_stats(&db, role, top),
+        ValidatedToolCall::SearchTracks {
+            filter,
+            limit,
+            offset,
+        } => tool_search_tracks(&db, &filter, limit, offset),
+        ValidatedToolCall::ExplainTrack { query } => tool_explain_track(&db, &query),
+        ValidatedToolCall::ListFlagged {
+            only,
+            role,
+            limit,
+            offset,
+        } => tool_list_flagged(&db, &only, role, limit, offset),
+        ValidatedToolCall::ListRecommendations {
+            album_only,
+            include_partial,
+            detector,
+            min_delta,
+            limit,
+            offset,
+        } => tool_list_recommendations(
+            &db,
+            album_only,
+            include_partial,
+            detector.as_deref(),
+            min_delta,
+            limit,
+            offset,
+        ),
     }
 }
 
@@ -434,17 +937,7 @@ fn tool_status(db: &Database, db_path: &Path) -> Result<Value, String> {
     }))
 }
 
-fn tool_stats(db: &Database, args: &Value) -> Result<Value, String> {
-    let role = parse_optional_role(args)?;
-    let top = match args.get("top") {
-        None | Some(Value::Null) => 10usize,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "parameter 'top' must be a positive integer".to_string())?;
-            (n as usize).clamp(1, 50)
-        }
-    };
+fn tool_stats(db: &Database, role: Option<RootRole>, top: usize) -> Result<Value, String> {
     let stats = compute_library_stats(db, role, top)?;
     serde_json::to_value(&stats).map_err(|e| format!("failed to serialize stats: {e}"))
 }
@@ -568,36 +1061,14 @@ fn load_track_rec_map(db: &Database) -> Result<HashMap<i64, (f64, String)>, Stri
     Ok(map)
 }
 
-fn tool_search_tracks(db: &Database, args: &Value) -> Result<Value, String> {
-    let (limit, offset) = parse_pagination(args)?;
-    let filter = TrackSearchFilter {
-        role: parse_optional_role(args)?,
-        path_contains: args
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        query: args
-            .get("artist_or_title")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        grade: args
-            .get("grade")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        detector: args
-            .get("detector")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        verdict: args
-            .get("verdict")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        min_score: args.get("min_score").and_then(Value::as_f64),
-        max_score: args.get("max_score").and_then(Value::as_f64),
-    };
-
+fn tool_search_tracks(
+    db: &Database,
+    filter: &TrackSearchFilter,
+    limit: usize,
+    offset: usize,
+) -> Result<Value, String> {
     let (page, total) = db
-        .search_tracks_paged(&filter, RANKING_VERSION, limit, offset)
+        .search_tracks_paged(filter, RANKING_VERSION, limit, offset)
         .map_err(|e| format!("search_tracks query failed: {e}"))?;
     let rec_map = load_track_rec_map(db)?;
     let items: Vec<TrackSummary> = page.iter().map(|v| summarize_view(v, &rec_map)).collect();
@@ -612,14 +1083,7 @@ fn tool_search_tracks(db: &Database, args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn tool_explain_track(db: &Database, args: &Value) -> Result<Value, String> {
-    let query = args
-        .get("file")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "parameter 'file' is required and must be a non-empty string".to_string())?;
-
+fn tool_explain_track(db: &Database, query: &str) -> Result<Value, String> {
     let rec = db
         .find_file_by_query(query)?
         .ok_or_else(|| format!("no track found in database matching '{query}'"))?;
@@ -644,53 +1108,18 @@ fn tool_explain_track(db: &Database, args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn tool_list_flagged(db: &Database, args: &Value) -> Result<Value, String> {
-    let only = args
-        .get("only")
-        .and_then(Value::as_str)
-        .unwrap_or("flagged")
-        .trim()
-        .to_ascii_lowercase();
-
-    if only == "replace" {
-        return tool_list_recommendations(db, args);
-    }
-    if only != "flagged" && only != "mqa" {
-        return Err(format!(
-            "invalid 'only' filter '{only}' (expected 'flagged', 'mqa', or 'replace')"
-        ));
-    }
-
-    let (limit, offset) = parse_pagination(args)?;
-    let role_filter = parse_optional_role(args)?;
-    let files = match role_filter {
-        Some(rf) => db
-            .list_files_by_role(rf)
-            .map_err(|e| format!("failed to list files: {e}"))?,
-        None => db
-            .list_all_files()
-            .map_err(|e| format!("failed to list files: {e}"))?,
-    };
+fn tool_list_flagged(
+    db: &Database,
+    only: &str,
+    role_filter: Option<RootRole>,
+    limit: usize,
+    offset: usize,
+) -> Result<Value, String> {
+    let (page, total) = db
+        .list_flagged_paged(only, role_filter, RANKING_VERSION, limit, offset)
+        .map_err(|e| format!("failed to list flagged tracks: {e}"))?;
     let rec_map = load_track_rec_map(db)?;
-
-    let mut matched: Vec<TrackSummary> = Vec::new();
-    for f in files {
-        let view = db
-            .load_full_view(f, RANKING_VERSION)
-            .map_err(|e| format!("failed to load file details: {e}"))?;
-        let flags = positive_detectors_of(&view);
-        let keep = match only.as_str() {
-            "flagged" => !flags.is_empty() || view.score.as_ref().is_some_and(|s| s.score < 70.0),
-            "mqa" => flags.iter().any(|fl| fl == "mqa_signal" || fl == "mqa_tag"),
-            _ => unreachable!(),
-        };
-        if keep {
-            matched.push(summarize_view(&view, &rec_map));
-        }
-    }
-
-    let total = matched.len();
-    let items: Vec<TrackSummary> = matched.into_iter().skip(offset).take(limit).collect();
+    let items: Vec<TrackSummary> = page.iter().map(|v| summarize_view(v, &rec_map)).collect();
     let returned = items.len();
 
     Ok(json!({
@@ -720,23 +1149,15 @@ struct EnrichedRecommendation {
     created_at: String,
 }
 
-fn tool_list_recommendations(db: &Database, args: &Value) -> Result<Value, String> {
-    let (limit, offset) = parse_pagination(args)?;
-    let album_only = args
-        .get("album_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_partial = args
-        .get("include_partial_albums")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let det_filter = args
-        .get("detector")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let min_delta = args.get("min_delta").and_then(Value::as_f64);
-
+fn tool_list_recommendations(
+    db: &Database,
+    album_only: bool,
+    include_partial: bool,
+    det_filter: Option<&str>,
+    min_delta: Option<f64>,
+    limit: usize,
+    offset: usize,
+) -> Result<Value, String> {
     let recs = db
         .list_recommendations(RANKING_VERSION)
         .map_err(|e| format!("failed to list recommendations: {e}"))?;
@@ -772,7 +1193,7 @@ fn tool_list_recommendations(db: &Database, args: &Value) -> Result<Value, Strin
             pos
         };
 
-        if let Some(df) = &det_filter {
+        if let Some(df) = det_filter {
             let matches = if df == "mqa" {
                 current_flags
                     .iter()
@@ -854,7 +1275,23 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 3, "notification must not emit a response");
         assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        let instructions = lines[0]["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Master Quality Authenticated"));
+        assert!(instructions.contains("Digital Theater Systems"));
+        assert!(instructions.contains("High Definition Compatible Digital"));
+        assert!(instructions.contains("Direct Current"));
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
+        let search_tool = tools
+            .iter()
+            .find(|t| t["name"] == "search_tracks")
+            .unwrap();
+        let det_desc = search_tool["inputSchema"]["properties"]["detector"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(det_desc.contains("Master Quality Authenticated"));
+        assert!(det_desc.contains("International Electrotechnical Commission"));
+        assert!(det_desc.contains("High Definition Compatible Digital"));
+        assert!(det_desc.contains("Modified Discrete Cosine Transform"));
         let names: Vec<&str> = tools
             .iter()
             .map(|t| t["name"].as_str().unwrap())
@@ -902,5 +1339,152 @@ mod tests {
         assert_eq!(resp["result"]["isError"], true);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn m26_framing_invalid_utf8_oversized_line_batches_and_envelope_validation() {
+        let path = temp_db_path("m26_missing");
+        let _ = std::fs::remove_file(&path);
+
+        // Build a raw stdio stream with:
+        // 1) Invalid UTF-8 bytes
+        // 2) Valid ping (proves server recovers cleanly after invalid UTF-8)
+        // 3) Oversized line (> 1 MiB)
+        // 4) Valid ping (proves server recovers cleanly after oversized line)
+        // 5) Malformed JSON syntax
+        // 6) Batch array
+        // 7) Non-object JSON scalar
+        // 8) Missing 'method' (must return -32600, NOT -32601)
+        // 9) Stray client response (must be ignored — no reply)
+        // 10) Invalid 'id' (object) -> -32600 with id: null
+        // 11) Invalid 'id' (null) -> -32600 with id: null
+        // 12) Wrongly typed argument min_score: "70" -> -32602
+        // 13) Wrongly typed argument album_only: "true" -> -32602
+        // 14) Unknown argument -> -32602
+        // 15) Unknown tool on missing DB -> -32602 without creating DB
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"\xff\xfe\xfd\n");
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        raw.extend(std::iter::repeat_n(b'a', MAX_MCP_LINE_BYTES + 128));
+        raw.push(b'\n');
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+        raw.extend_from_slice(b"{not json\n");
+        raw.extend_from_slice(b"[{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}]\n");
+        raw.extend_from_slice(b"42\n");
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":5}\n");
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"ok\":true}}\n");
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-1,\"message\":\"x\"}}\n");
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":{\"bad\":1},\"method\":\"ping\"}\n");
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}\n");
+        raw.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tracks\",\"arguments\":{\"min_score\":\"70\"}}}\n",
+        );
+        raw.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"list_recommendations\",\"arguments\":{\"album_only\":\"true\"}}}\n",
+        );
+        raw.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{\"unexpected\":1}}}\n",
+        );
+        raw.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}\n",
+        );
+
+        let mut out = Vec::new();
+        serve_io(&path, Cursor::new(raw), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let resps: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        // 16 inputs - 2 stray client responses = 14 replies
+        assert_eq!(resps.len(), 14, "got responses: {resps:#?}");
+
+        // 0: invalid UTF-8 -> -32700
+        assert_eq!(resps[0]["error"]["code"], -32700);
+        assert!(resps[0]["id"].is_null());
+        // 1: recovery ping id=1
+        assert_eq!(resps[1]["id"], 1);
+        assert!(resps[1]["result"].is_object());
+        // 2: oversized line -> -32600
+        assert_eq!(resps[2]["error"]["code"], -32600);
+        assert!(resps[2]["id"].is_null());
+        // 3: recovery ping id=2
+        assert_eq!(resps[3]["id"], 2);
+        assert!(resps[3]["result"].is_object());
+        // 4: parse error
+        assert_eq!(resps[4]["error"]["code"], -32700);
+        // 5: batch array -> -32600
+        assert_eq!(resps[5]["error"]["code"], -32600);
+        // 6: scalar -> -32600
+        assert_eq!(resps[6]["error"]["code"], -32600);
+        // 7: missing method -> -32600 (NOT -32601)
+        assert_eq!(resps[7]["id"], 5);
+        assert_eq!(resps[7]["error"]["code"], -32600);
+        // 8: object id -> -32600 with id: null
+        assert!(resps[8]["id"].is_null());
+        assert_eq!(resps[8]["error"]["code"], -32600);
+        // 9: null id -> -32600 with id: null
+        assert!(resps[9]["id"].is_null());
+        assert_eq!(resps[9]["error"]["code"], -32600);
+        // 10..13: bad args and unknown tool -> -32602
+        for (idx, expected_id) in [(10, 10), (11, 11), (12, 12), (13, 13)] {
+            assert_eq!(resps[idx]["id"], expected_id);
+            assert_eq!(resps[idx]["error"]["code"], -32602);
+        }
+
+        // Validation ran before opening SQLite; missing DB must never be created.
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn m27_protocol_version_negotiation_and_tool_annotations() {
+        let path = temp_db_path("m27_unused");
+        let _ = std::fs::remove_file(&path);
+
+        for ver in SUPPORTED_PROTOCOL_VERSIONS {
+            let resp = handle_jsonrpc_message(
+                &path,
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion": ver}}),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["protocolVersion"], *ver);
+        }
+
+        // Unsupported version falls back to latest supported version
+        let resp = handle_jsonrpc_message(
+            &path,
+            &json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+        // Non-string protocolVersion rejected with -32602
+        let resp = handle_jsonrpc_message(
+            &path,
+            &json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion": 123}}),
+        )
+        .unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+
+        // All 6 tools carry plain-English title + read-only/idempotent annotations
+        let list_resp = handle_jsonrpc_message(
+            &path,
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}),
+        )
+        .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        for t in tools {
+            assert!(
+                t["title"].as_str().is_some_and(|s| !s.is_empty()),
+                "tool '{}' missing title",
+                t["name"]
+            );
+            assert_eq!(t["annotations"]["readOnlyHint"], true);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
+            assert_eq!(t["annotations"]["idempotentHint"], true);
+            assert_eq!(t["annotations"]["openWorldHint"], false);
+        }
     }
 }

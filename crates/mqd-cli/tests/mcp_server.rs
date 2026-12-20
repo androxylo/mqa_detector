@@ -90,13 +90,15 @@ fn gen_pcm(sr: u32, dur_s: usize, bits: u32, freq_offset: f64) -> Vec<i32> {
         };
         let f_mod = 310.0 + freq_offset + 95.0 * (0.55 * t).sin();
         let l = env
-            * (0.5 * (2.0 * PI * f_mod * t).sin()
-                + 0.3 * (2.0 * PI * (f_mod * 2.11) * t).sin()
-                + 0.15 * (2.0 * PI * 14_200.0 * t).sin());
+            * (0.45 * (2.0 * PI * f_mod * t).sin()
+                + 0.30 * (2.0 * PI * (f_mod * 2.11) * t).sin()
+                + 0.15 * (2.0 * PI * 14_200.0 * t).sin()
+                + 0.10 * (2.0 * PI * 19_200.0 * t).sin());
         let r = env
-            * (0.5 * (2.0 * PI * (f_mod * 1.09) * t).cos()
-                + 0.3 * (2.0 * PI * (f_mod * 2.27) * t).sin()
-                + 0.15 * (2.0 * PI * 15_000.0 * t).cos());
+            * (0.45 * (2.0 * PI * (f_mod * 1.09) * t).cos()
+                + 0.30 * (2.0 * PI * (f_mod * 2.27) * t).sin()
+                + 0.15 * (2.0 * PI * 15_000.0 * t).cos()
+                + 0.10 * (2.0 * PI * 19_600.0 * t).cos());
         out.push((l.clamp(-0.98, 0.98) * max_amp) as i32);
         out.push((r.clamp(-0.98, 0.98) * max_amp) as i32);
     }
@@ -183,7 +185,7 @@ fn mcp_handles_missing_db_and_empty_db_strictly_readonly() {
         ],
     );
     assert_eq!(resps.len(), 3);
-    assert_eq!(resps[0]["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(resps[0]["result"]["protocolVersion"], mqd_mcp::MCP_PROTOCOL_VERSION);
     assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 6);
     let (is_err, _) = parse_tool_payload(&resps[2]);
     assert!(is_err, "status on non-existent DB should return tool error");
@@ -281,7 +283,14 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
         assert!(out.status.success(), "cmd {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
     }
 
-    let db_meta_before = fs::metadata(&db_path).unwrap();
+    let db_sha_before = mqd_core::hash::compute_file_identity(&db_path)
+        .unwrap()
+        .file_sha256;
+    let mut db_dir_before: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    db_dir_before.sort();
 
     // Exercise ALL 6 MCP tools + pagination + §11 exit criterion query
     let resps = call_mcp_stdio(
@@ -361,11 +370,109 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
     assert!(item["delta"].as_f64().unwrap() >= 15.0);
     assert!(item["current_flags"].as_array().unwrap().iter().any(|f| f == "mqa_signal"));
 
-    // Verify DB was never modified by MCP queries
-    let db_meta_after = fs::metadata(&db_path).unwrap();
-    assert_eq!(db_meta_before.len(), db_meta_after.len());
-    assert_eq!(
-        db_meta_before.modified().unwrap(),
-        db_meta_after.modified().unwrap()
+    // Verify DB was never modified (full SHA-256) and no -wal/-shm sidecars were created by MCP
+    let db_sha_after = mqd_core::hash::compute_file_identity(&db_path)
+        .unwrap()
+        .file_sha256;
+    assert_eq!(db_sha_before, db_sha_after, "MCP must never mutate the SQLite DB bytes");
+    let mut db_dir_after: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    db_dir_after.sort();
+    assert_eq!(db_dir_before, db_dir_after, "MCP must not create -wal/-shm or other files in DB dir");
+}
+
+#[test]
+fn mcp_m26_m27_malformed_stdio_negotiation_and_db_sha256_unchanged() {
+    let dir = TempDir::new("m26_m27");
+    let db_path = dir.path().join("library.db");
+    let bin = env!("CARGO_BIN_EXE_mqa-detector");
+
+    // Initialize an empty database and capture its SHA-256 before launching MCP
+    {
+        let _db = Database::open(&db_path).unwrap();
+    }
+    let sha_before = mqd_core::hash::compute_file_identity(&db_path)
+        .unwrap()
+        .file_sha256;
+
+    let mut child = Command::new(bin)
+        .args(["--db", db_path.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn mqa-detector mcp");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        // Raw invalid UTF-8 line followed by malformed JSON, batch, missing method,
+        // bad arg type, unknown tool, protocol negotiation, and valid status/search_tracks
+        stdin.write_all(b"\xff\xfeinvalid\n").unwrap();
+        stdin.write_all(b"{bad json\n").unwrap();
+        stdin
+            .write_all(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]\n")
+            .unwrap();
+        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5}\n").unwrap();
+        stdin
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tracks\",\"arguments\":{\"min_score\":\"70\"}}}\n",
+            )
+            .unwrap();
+        stdin
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}\n",
+            )
+            .unwrap();
+        stdin
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+            )
+            .unwrap();
+        stdin
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{}}}\n",
+            )
+            .unwrap();
+        stdin
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tracks\",\"arguments\":{\"min_score\":70}}}\n",
+            )
+            .unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "mcp failed after malformed input: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let resps: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC line"))
+        .collect();
+    assert_eq!(resps.len(), 9);
+    assert_eq!(resps[0]["error"]["code"], -32700); // invalid UTF-8
+    assert_eq!(resps[1]["error"]["code"], -32700); // malformed JSON
+    assert_eq!(resps[2]["error"]["code"], -32600); // batch
+    assert_eq!(resps[3]["error"]["code"], -32600); // missing method
+    assert_eq!(resps[3]["id"], 5);
+    assert_eq!(resps[4]["error"]["code"], -32602); // min_score: "70"
+    assert_eq!(resps[5]["error"]["code"], -32602); // unknown tool
+    assert_eq!(resps[6]["result"]["protocolVersion"], "2025-06-18");
+    let (err_status, st) = parse_tool_payload(&resps[7]);
+    assert!(!err_status);
+    assert_eq!(st["total_files"], 0);
+    let (err_search, sr) = parse_tool_payload(&resps[8]);
+    assert!(!err_search);
+    assert_eq!(sr["total"], 0);
+
+    // DB file must be byte-for-byte identical after the MCP session
+    let sha_after = mqd_core::hash::compute_file_identity(&db_path)
+        .unwrap()
+        .file_sha256;
+    assert_eq!(sha_before, sha_after, "MCP must never mutate the SQLite DB");
 }

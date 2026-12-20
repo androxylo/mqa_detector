@@ -3,9 +3,10 @@
 
 [package]
 name = "mqd-cli"
-description = "Read-only FLAC library scanner for MQA, surround/matrix, dynamic range, and quality ranking"
+description = "Read-only Free Lossless Audio Codec (FLAC) library scanner for Master Quality Authenticated (MQA) encoding, surround bitstreams, dynamic range, audio defects, and quality ranking"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true

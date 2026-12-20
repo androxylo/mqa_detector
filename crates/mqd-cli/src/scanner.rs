@@ -13,7 +13,7 @@ use std::sync::{Arc, Once, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mqd_core::detectors::analyze_flac_file;
-use mqd_core::flac::read_flac_header_only;
+use mqd_core::flac::{FlacStreamReader, read_flac_header_only};
 use mqd_core::hash::{compute_file_identity, stat_size_mtime};
 use mqd_core::scoring::score_track;
 use mqd_core::types::{DetectionRecord, DetectorVerdict, FileIdentity, TrackAnalysis};
@@ -163,56 +163,122 @@ fn is_skipped_system_dir(name: &str) -> bool {
 }
 
 /// Recursively discover `.flac` files strictly read-only, skipping macOS `._*` AppleDouble files,
-/// excluded directory names, and tracking any unreadable directory prefixes (H5).
+/// excluded directory names, symlinks, and non-UTF-8 paths, while tracking:
+/// - `failed_prefixes`: subtrees that encountered directory/entry I/O errors (H5 + M11)
+/// - `protected_prefixes`: subtrees skipped intentionally (`--exclude-dir`, symlinks) so existing
+///   DB rows under them are never purged as "missing" (M12).
 fn collect_flac_files(
     root: &Path,
     dir: &Path,
     exclude_dirs_upper: &[String],
     out: &mut Vec<(PathBuf, String)>,
     failed_prefixes: &mut Vec<String>,
+    protected_prefixes: &mut Vec<String>,
 ) {
+    let dir_rel = || -> String {
+        dir.strip_prefix(root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .map(normalize_rel_path)
+            .unwrap_or_default()
+    };
+
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(err) => {
-            let rel = dir
-                .strip_prefix(root)
-                .map(|p| normalize_rel_path(&p.to_string_lossy()))
-                .unwrap_or_default();
+            let rel = dir_rel();
             eprintln!("warning: cannot read directory '{}': {err}", dir.display());
-            failed_prefixes.push(rel);
+            failed_prefixes.push(rel.clone());
+            protected_prefixes.push(rel);
             return;
         }
     };
 
     for entry_res in entries {
-        let Ok(entry) = entry_res else {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                // M11: Do not silently ignore per-entry walk errors; protect the parent directory.
+                let rel = dir_rel();
+                eprintln!(
+                    "warning: cannot read entry in '{}': {err} (protecting directory from missing-file purge)",
+                    dir.display()
+                );
+                failed_prefixes.push(rel.clone());
+                protected_prefixes.push(rel);
+                continue;
+            }
+        };
+        let path = entry.path();
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                // M11: Protect entry (or its parent directory if non-UTF-8) on metadata/file_type error.
+                let rel = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .map(normalize_rel_path)
+                    .unwrap_or_else(dir_rel);
+                eprintln!(
+                    "warning: cannot inspect '{}': {err} (protecting path from missing-file purge)",
+                    path.display()
+                );
+                failed_prefixes.push(rel.clone());
+                protected_prefixes.push(rel);
+                continue;
+            }
+        };
+
+        // M13: Reject non-UTF-8 file/directory names cleanly instead of storing lossy U+FFFD paths.
+        let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
+            eprintln!(
+                "warning: skipping non-UTF-8 path '{}' (cannot represent losslessly in UTF-8 database)",
+                path.display()
+            );
             continue;
         };
-        let Ok(ft) = entry.file_type() else {
+        let Some(rel_str) = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .map(normalize_rel_path)
+        else {
+            eprintln!(
+                "warning: skipping non-UTF-8 path '{}' (cannot represent losslessly in UTF-8 database)",
+                path.display()
+            );
             continue;
         };
+
         if ft.is_symlink() {
+            // M12: Protect skipped symlinked paths so previously tracked rows underneath are not purged.
+            protected_prefixes.push(rel_str);
             continue;
         }
-        let path = entry.path();
         if ft.is_dir() {
-            if let Some(name) = entry.file_name().to_str() {
-                if is_skipped_system_dir(name)
-                    || exclude_dirs_upper
-                        .iter()
-                        .any(|ex| ex == &name.to_ascii_uppercase())
-                {
-                    continue;
-                }
+            if is_skipped_system_dir(&name_str) {
+                continue;
             }
-            collect_flac_files(root, &path, exclude_dirs_upper, out, failed_prefixes);
+            if exclude_dirs_upper
+                .iter()
+                .any(|ex| ex == &name_str.to_ascii_uppercase())
+            {
+                // M12: Protect `--exclude-dir` subtrees so existing DB rows are not purged on rescan.
+                protected_prefixes.push(rel_str);
+                continue;
+            }
+            collect_flac_files(
+                root,
+                &path,
+                exclude_dirs_upper,
+                out,
+                failed_prefixes,
+                protected_prefixes,
+            );
         } else if ft.is_file() {
             // Skip macOS AppleDouble resource forks (`._*.flac`)
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("._"))
-            {
+            if name_str.starts_with("._") {
                 continue;
             }
             let is_flac = path
@@ -220,10 +286,7 @@ fn collect_flac_files(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
             if is_flac {
-                let rel = normalize_rel_path(
-                    &path.strip_prefix(root).unwrap_or(&path).to_string_lossy(),
-                );
-                out.push((path, rel));
+                out.push((path, rel_str));
             }
         }
     }
@@ -254,6 +317,8 @@ pub struct ScanOptions {
     pub seed: Option<u64>,
     /// Optional directory names to skip during discovery (case-insensitive).
     pub exclude_dirs: Vec<String>,
+    /// Optional newline-delimited list of FLAC paths to scan instead of walking the full folder.
+    pub file_list: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -342,6 +407,34 @@ fn analyze_one_isolated(
     }
 }
 
+/// M18: Verify every FLAC frame (CRC-8/CRC-16, total sample count, and recomputed RFC 9639 PCM MD5)
+/// before trusting the STREAMINFO MD5 retag fast path. This skips all 24 DSP detectors and
+/// Chromaprint fingerprinting while ensuring post-header audio corruption or truncation can never
+/// be masked as a benign metadata retag.
+fn verify_flac_audio_matches_md5(path: &Path, expected_md5: &str) -> bool {
+    let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut reader = match FlacStreamReader::open(path) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        let expected_samples = reader.header().total_samples;
+        loop {
+            match reader.next_frame() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => return false,
+            }
+        }
+        if let Some(exp) = expected_samples {
+            if reader.decoded_frames() != exp {
+                return false;
+            }
+        }
+        reader.computed_md5() == Some(expected_md5)
+    }));
+    caught.unwrap_or(false)
+}
+
 fn process_queued_task(
     task: &QueuedTask,
     fresh_sha256s: &HashSet<String>,
@@ -374,11 +467,14 @@ fn process_queued_task(
                     mtime: identity.mtime,
                 };
             }
-            // Bytes changed on an existing path: check cheap FLAC header STREAMINFO MD5 for M8 retag fast path!
+            // Bytes changed on an existing path: check FLAC header STREAMINFO MD5 AND verify
+            // decoded audio frames match that MD5 before taking the M8 retag fast path (M18).
             if !fresh_md5s.is_empty() {
                 if let Ok(hdr) = read_flac_header_only(&task.abs_path) {
                     if let Some(md5) = hdr.streaminfo_md5.as_deref() {
-                        if fresh_md5s.contains(md5) {
+                        if fresh_md5s.contains(md5)
+                            && verify_flac_audio_matches_md5(&task.abs_path, md5)
+                        {
                             let dur = if hdr.sample_rate > 0 {
                                 hdr.total_samples
                                     .map(|ts| (ts as f64) / f64::from(hdr.sample_rate))
@@ -399,7 +495,7 @@ fn process_queued_task(
             }
         }
         FileFreshness::StaleOrMissing => {
-            // M8 move fast path: exact SHA-256 match
+            // M8 move fast path: exact SHA-256 match (cryptographically covers entire file)
             if fresh_sha256s.contains(&identity.file_sha256) {
                 return WorkerOutcome::TryRekey {
                     abs_path: task.abs_path.clone(),
@@ -410,11 +506,13 @@ fn process_queued_task(
                     tags: None,
                 };
             }
-            // M8 move + retag fast path: cheap STREAMINFO MD5 header match
+            // M8 + M18 move + retag fast path: STREAMINFO MD5 header match verified against decoded audio
             if !fresh_md5s.is_empty() {
                 if let Ok(hdr) = read_flac_header_only(&task.abs_path) {
                     if let Some(md5) = hdr.streaminfo_md5.as_deref() {
-                        if fresh_md5s.contains(md5) {
+                        if fresh_md5s.contains(md5)
+                            && verify_flac_audio_matches_md5(&task.abs_path, md5)
+                        {
                             let dur = if hdr.sample_rate > 0 {
                                 hdr.total_samples
                                     .map(|ts| (ts as f64) / f64::from(hdr.sample_rate))
@@ -476,12 +574,9 @@ pub fn scan_folder(
     // M2: Refuses to silently flip an existing root's role unless `--reassign-role` was passed.
     let root = db.upsert_root(&canonical, opts.role, opts.reassign_role)?;
 
-    // M1: Automatically purge stale code records ONLY inside the root being scanned.
-    let stale_report = db
-        .purge_stale_code_in_root(root.id, DETECTOR_VERSION, CURRENT_CODE_CHECKSUM, false)
-        .map_err(|e| format!("failed to purge stale code records: {e}"))?;
-
-    // 2. Discover all .flac files strictly read-only, recording any unreadable subtrees (H5).
+    // 2. Discover .flac files strictly read-only (either from `--file-list` or recursive walk).
+    // M20: Do NOT purge stale code before discovery/analysis; stale rows on disk re-analyze in place,
+    // and leftover stale rows are purged only after a full non-cancelled scan finishes.
     let exclude_upper: Vec<String> = opts
         .exclude_dirs
         .iter()
@@ -489,7 +584,70 @@ pub fn scan_folder(
         .collect();
     let mut discovered: Vec<(PathBuf, String)> = Vec::new();
     let mut failed_prefixes: Vec<String> = Vec::new();
-    collect_flac_files(folder, folder, &exclude_upper, &mut discovered, &mut failed_prefixes);
+    let mut protected_prefixes: Vec<String> = Vec::new();
+    if let Some(list_path) = &opts.file_list {
+        let raw = std::fs::read_to_string(list_path).map_err(|e| {
+            format!("failed to read --file-list '{}': {e}", list_path.display())
+        })?;
+        let canon_root = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        let canon_root_norm = canon_root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        let canon_root_cmp = if cfg!(windows) {
+            canon_root_norm.to_ascii_lowercase()
+        } else {
+            canon_root_norm.clone()
+        };
+        let mut seen_rel: HashSet<String> = HashSet::new();
+        for line in raw.lines() {
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            let abs = if p.is_absolute() { p } else { folder.join(p) };
+            let is_flac = abs
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
+            if !is_flac {
+                continue;
+            }
+            if !abs.is_file() {
+                eprintln!("warning: --file-list path not found: '{}'", abs.display());
+                continue;
+            }
+            let canon_abs = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            let abs_norm = canon_abs.to_string_lossy().replace('\\', "/");
+            let abs_cmp = if cfg!(windows) {
+                abs_norm.to_ascii_lowercase()
+            } else {
+                abs_norm.clone()
+            };
+            let prefix_slash = format!("{canon_root_cmp}/");
+            let rel = if abs_cmp.starts_with(&prefix_slash) {
+                normalize_rel_path(&abs_norm[canon_root_norm.len() + 1..])
+            } else {
+                normalize_rel_path(
+                    &abs.strip_prefix(folder).unwrap_or(&abs).to_string_lossy(),
+                )
+            };
+            if seen_rel.insert(rel.clone()) {
+                discovered.push((abs, rel));
+            }
+        }
+    } else {
+        collect_flac_files(
+            folder,
+            folder,
+            &exclude_upper,
+            &mut discovered,
+            &mut failed_prefixes,
+            &mut protected_prefixes,
+        );
+    }
     discovered.sort_by(|a, b| a.1.cmp(&b.1));
     let total_discovered = discovered.len();
     let present_rel: HashSet<String> = discovered.iter().map(|(_, r)| r.clone()).collect();
@@ -520,7 +678,9 @@ pub fn scan_folder(
         sampled_count = Some(discovered.len());
     }
 
-    let mode = if opts.sample.is_some() {
+    let mode = if opts.file_list.is_some() {
+        "file-list"
+    } else if opts.sample.is_some() {
         "pilot-sample"
     } else {
         "full"
@@ -541,7 +701,7 @@ pub fn scan_folder(
         discovered: total_discovered,
         sampled: sampled_count,
         sample_seed: used_seed,
-        stale_code_purged: stale_report.stale_code_files,
+        stale_code_purged: 0,
         failed_dirs: failed_prefixes.len(),
         ..Default::default()
     };
@@ -554,7 +714,7 @@ pub fn scan_folder(
         opts,
         discovered,
         &present_rel,
-        &failed_prefixes,
+        &protected_prefixes,
         &mut summary,
     );
 
@@ -580,7 +740,7 @@ fn run_scan_body(
     opts: &ScanOptions,
     discovered: Vec<(PathBuf, String)>,
     present_rel: &HashSet<String>,
-    failed_prefixes: &[String],
+    protected_prefixes: &[String],
     summary: &mut ScanSummary,
 ) -> Result<(), String> {
     // M5: Load active weights persisted in DB (defaults to ScoringWeights::default()).
@@ -751,19 +911,27 @@ fn run_scan_body(
                     duration_s,
                     tags,
                 } => {
-                    let rekeyed = db
-                        .try_rekey_moved_or_retagged_file(
-                            root_id,
-                            &rel_path,
-                            &identity,
-                            streaminfo_md5.as_deref(),
-                            duration_s,
-                            tags.as_deref(),
-                            DETECTOR_VERSION,
-                            CURRENT_CODE_CHECKSUM,
-                            present_rel,
-                        )
-                        .map_err(|e| format!("DB move/retag re-key failed: {e}"))?;
+                    // H1: Never abort the scan or drop pending_batch on a re-key DB error;
+                    // log a warning and seamlessly fall back to full analysis.
+                    let rekeyed = match db.try_rekey_moved_or_retagged_file(
+                        root_id,
+                        &rel_path,
+                        &identity,
+                        streaminfo_md5.as_deref(),
+                        duration_s,
+                        tags.as_deref(),
+                        DETECTOR_VERSION,
+                        CURRENT_CODE_CHECKSUM,
+                        present_rel,
+                    ) {
+                        Ok(id_opt) => id_opt,
+                        Err(e) => {
+                            eprintln!(
+                                "warning: move/retag re-key failed for '{rel_path}': {e}; falling back to full analysis"
+                            );
+                            None
+                        }
+                    };
                     if rekeyed.is_some() {
                         summary.rekeyed_moved += 1;
                     } else {
@@ -843,8 +1011,8 @@ fn run_scan_body(
             }
         }
 
-        // Flush remaining items in final batch even on cancellation
-        if write_err.is_none() && !pending_batch.is_empty() {
+        // Flush remaining items in final batch even on cancellation or prior non-batch error (H1)
+        if !pending_batch.is_empty() {
             if let Err(e) = db.upsert_track_batch(
                 root_id,
                 Some(run_id),
@@ -852,7 +1020,9 @@ fn run_scan_body(
                 CURRENT_CODE_CHECKSUM,
                 &pending_batch,
             ) {
-                write_err = Some(format!("failed to commit final analysis batch: {e}"));
+                if write_err.is_none() {
+                    write_err = Some(format!("failed to commit final analysis batch: {e}"));
+                }
             }
         }
 
@@ -869,13 +1039,32 @@ fn run_scan_body(
         }
     }
 
-    // 5. H5: Safely purge DB records for files deleted from disk under this root
-    // (skipped if scan was cancelled, and skips any subtree that failed `read_dir`).
-    if !summary.cancelled {
+    // 5. M1 + M20: Purge leftover stale-code rows ONLY after a full, non-cancelled scan finishes
+    // (never during `--sample`, `--file-list`, cancelled runs, or empty/unmounted roots).
+    if !summary.cancelled
+        && opts.sample.is_none()
+        && opts.file_list.is_none()
+        && (!present_rel.is_empty() || opts.force)
+    {
+        let stale_report = db
+            .purge_stale_code_in_root_protected(
+                root_id,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+                protected_prefixes,
+                false,
+            )
+            .map_err(|e| format!("failed to purge stale code records: {e}"))?;
+        summary.stale_code_purged = stale_report.stale_code_files;
+    }
+
+    // 6. H2 + H5 + M12: Safely purge DB records for files deleted from disk under this root
+    // (skipped if scan was cancelled, targeted `--file-list`, or subtrees were protected/unreadable).
+    if !summary.cancelled && opts.file_list.is_none() {
         summary.missing_purged = db.purge_missing_in_root_safe(
             root_id,
             present_rel,
-            failed_prefixes,
+            protected_prefixes,
             opts.force,
             false,
         )?;

@@ -48,6 +48,7 @@ pub struct CompareSummary {
     pub partial_album_recommendations: usize,
 }
 
+#[derive(Clone)]
 struct PreparedTrack {
     view: FullFileView,
     mbid: Option<String>,
@@ -110,6 +111,67 @@ impl<'a> AlternativeIndex<'a> {
 
 fn duration_bucket(duration_s: f64) -> i64 {
     (duration_s / 5.0).floor() as i64
+}
+
+/// M22: Return true when a folder name represents a multi-disc subfolder (`Disc 1`, `CD 2`,
+/// `CD01`, `Disk 1 of 2`, etc.) so multi-disc albums are evaluated as a single album unit.
+fn is_disc_subfolder(segment: &str) -> bool {
+    let lower = segment.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    let is_disc_num = |s: &str| !s.is_empty() && s.len() <= 3 && s.chars().all(|c| c.is_ascii_digit());
+    match tokens.as_slice() {
+        [single] => {
+            for prefix in ["disc", "disk", "cd"] {
+                if let Some(rest) = single.strip_prefix(prefix) {
+                    if is_disc_num(rest) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        [prefix, num] => matches!(prefix.as_str(), "disc" | "disk" | "cd") && is_disc_num(num),
+        [prefix, num, of, total] => {
+            matches!(prefix.as_str(), "disc" | "disk" | "cd")
+                && is_disc_num(num)
+                && of == "of"
+                && is_disc_num(total)
+        }
+        _ => false,
+    }
+}
+
+/// M22: Normalize an album directory key from a relative file path, collapsing trailing
+/// multi-disc subfolders (`Artist/Album/Disc 1/01.flac` -> `Artist/Album`).
+fn normalize_album_dir(rel_path: &str) -> String {
+    let parent = Path::new(rel_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let trimmed = parent.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.rsplit_once('/') {
+        Some((head, last)) if is_disc_subfolder(last) => head.to_string(),
+        None if is_disc_subfolder(trimmed) => String::new(),
+        _ => trimmed.to_string(),
+    }
 }
 
 fn canonical_root_key(raw: &str) -> String {
@@ -181,10 +243,7 @@ pub fn run_comparison(
                 .map_err(|e| format!("failed to load file view: {e}"))?;
             let (mbid, isrc, norm_artist, norm_title, _norm_album) =
                 extract_identity_tags(&full_view.tags, &full_view.file.rel_path);
-            let album_dir = Path::new(&full_view.file.rel_path)
-                .parent()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
+            let album_dir = normalize_album_dir(&full_view.file.rel_path);
             let fp_u32 = full_view
                 .fingerprint
                 .as_ref()
@@ -208,7 +267,7 @@ pub fn run_comparison(
     let alt_index = AlternativeIndex::build(&alternatives);
 
     // M10: Parallelize primary-vs-alternative matching across CPU cores with deterministic ordering.
-    let match_results: Vec<Option<(usize, &'static str, f64, isize)>> = primaries
+    let match_results: Vec<Option<MatchResult>> = primaries
         .par_iter()
         .map(|pri| find_best_match(pri, &alt_index, opts))
         .collect();
@@ -218,20 +277,8 @@ pub fn run_comparison(
     let mut recording_writes: Vec<ComparisonWriteRecord> = Vec::new();
     let mut rec_writes: Vec<RecommendationWriteItem> = Vec::new();
 
-    // M11: Key album stats by `(root_id, album_dir)` so different roots with identical folder names don't merge.
-    struct ImprovedTrack {
-        pri_id: i64,
-        cand_id: i64,
-        cand_album_key: (i64, String),
-        delta: f64,
-        same_master: Option<bool>,
-    }
-    #[derive(Default)]
-    struct AlbumAcc {
-        total: usize,
-        matched: usize,
-        improved: Vec<ImprovedTrack>,
-    }
+    // M11 + M22: Key album stats by `(root_id, normalized_album_dir)` so different roots with
+    // identical folder names don't merge, while Disc 1 / CD 2 subfolders of the same album do.
     let mut album_stats: BTreeMap<(i64, String), AlbumAcc> = BTreeMap::new();
 
     for (pri, match_opt) in primaries.iter().zip(match_results.into_iter()) {
@@ -239,14 +286,13 @@ pub fn run_comparison(
         let entry = album_stats.entry(album_key).or_default();
         entry.total += 1;
 
-        let Some((cand_idx, method, conf, shift_frames)) = match_opt else {
+        let Some(matched) = match_opt else {
             continue;
         };
-        let cand = &alternatives[cand_idx];
+        let cand = &alternatives[matched.cand_idx];
         matched_pairs += 1;
-        entry.matched += 1;
 
-        let same_master = is_same_master(&pri.view, &cand.view, shift_frames);
+        let same_master = is_same_master(&pri.view, &cand.view, matched.shift_frames);
         let master_group = match same_master {
             Some(true) => 0,
             Some(false) => 1,
@@ -260,21 +306,63 @@ pub fn run_comparison(
             norm_title: pri.norm_title.clone(),
             primary_file_id: pri.view.file.id,
             candidate_file_id: cand.view.file.id,
-            match_method: method.to_string(),
-            match_confidence: conf,
+            match_method: matched.method.to_string(),
+            match_confidence: matched.confidence,
             master_group,
         });
 
-        if let Some((delta, reason)) =
-            evaluate_replacement(&pri.view, &cand.view, same_master, opts.margin)
-        {
-            entry.improved.push(ImprovedTrack {
-                pri_id: pri.view.file.id,
-                cand_id: cand.view.file.id,
-                cand_album_key: (cand.view.file.root_id, cand.album_dir.clone()),
-                delta,
-                same_master,
-            });
+        // H3: Weak tag-id-only matches (ISRC/MBID whose audio or duration disagreed) are recorded
+        // for visibility but MUST NOT generate replacement recommendations or album swaps.
+        if !matched.can_recommend {
+            continue;
+        }
+
+        let eval = evaluate_replacement(&pri.view, &cand.view, same_master, opts.margin);
+        let raw_delta = match (&pri.view.score, &cand.view.score) {
+            (Some(ps), Some(cs)) => cs.score - ps.score,
+            _ => 0.0,
+        };
+        let dr_delta = if pri.view.file.status == "ok" {
+            match (pri.view.metrics.get("dr"), cand.view.metrics.get("dr")) {
+                (Some(&dp), Some(&dc)) if dp.is_finite() && dc.is_finite() => Some(dc - dp),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let auth_delta = match (&pri.view.score, &cand.view.score) {
+            (Some(ps), Some(cs)) => {
+                Some(cs.dims.source_authenticity - ps.dims.source_authenticity)
+            }
+            _ => None,
+        };
+        let cand_has_hard_gate = cand
+            .view
+            .score
+            .as_ref()
+            .is_some_and(|s| s.hard_gate.is_some());
+        let pri_has_non_auth_gate = pri
+            .view
+            .score
+            .as_ref()
+            .and_then(|s| s.hard_gate.as_deref())
+            .is_some_and(has_non_auth_hard_gate);
+
+        let improved_delta = eval.as_ref().map(|(d, _)| *d);
+        entry.matched_tracks.push(MatchedAlbumTrack {
+            pri_id: pri.view.file.id,
+            cand_id: cand.view.file.id,
+            cand_album_key: (cand.view.file.root_id, cand.album_dir.clone()),
+            raw_delta,
+            improved_delta,
+            dr_delta,
+            auth_delta,
+            cand_has_hard_gate,
+            pri_has_non_auth_gate,
+            same_master,
+        });
+
+        if let Some((delta, reason)) = eval {
             rec_writes.push(RecommendationWriteItem {
                 current_file_id: pri.view.file.id,
                 candidate_file_id: cand.view.file.id,
@@ -288,39 +376,141 @@ pub fn run_comparison(
         }
     }
 
-    // M11: Album-level recommendations requiring consistent alternative album + full coverage check.
+    // M11 + M22: Album-level recommendations requiring consistent single alternative album,
+    // zero regressions on non-improved matched tracks, and full/partial coverage checks.
+    let (album_recs, partial_album_recs) =
+        build_album_recommendations(album_stats, &mut rec_writes);
+
+    db.replace_comparisons_atomic(RANKING_VERSION, &recording_writes, &rec_writes)
+        .map_err(|e| format!("failed to persist comparison results: {e}"))?;
+
+    Ok(CompareSummary {
+        primary_files: primaries.len(),
+        alternative_files: alternatives.len(),
+        matched_pairs,
+        track_recommendations: track_recs,
+        album_recommendations: album_recs,
+        partial_album_recommendations: partial_album_recs,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct MatchResult {
+    cand_idx: usize,
+    method: &'static str,
+    confidence: f64,
+    shift_frames: isize,
+    can_recommend: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MatchedAlbumTrack {
+    pri_id: i64,
+    cand_id: i64,
+    cand_album_key: (i64, String),
+    raw_delta: f64,
+    improved_delta: Option<f64>,
+    dr_delta: Option<f64>,
+    auth_delta: Option<f64>,
+    cand_has_hard_gate: bool,
+    pri_has_non_auth_gate: bool,
+    same_master: Option<bool>,
+}
+
+#[derive(Default)]
+struct AlbumAcc {
+    total: usize,
+    matched_tracks: Vec<MatchedAlbumTrack>,
+}
+
+/// M22: Evaluate album-level replacement recommendations strictly per dominant alternative album,
+/// refusing to mix unrelated albums or hide regressions on non-improved matched tracks.
+fn build_album_recommendations(
+    album_stats: BTreeMap<(i64, String), AlbumAcc>,
+    rec_writes: &mut Vec<RecommendationWriteItem>,
+) -> (usize, usize) {
     let mut album_recs = 0usize;
     let mut partial_album_recs = 0usize;
+
     for ((_root_id, album_dir), acc) in album_stats {
-        if acc.improved.len() < 2 {
-            continue;
-        }
-        // Check whether improved candidates come consistently from one alternative album
-        let mut alt_album_counts: BTreeMap<&(i64, String), usize> = BTreeMap::new();
-        for item in &acc.improved {
-            *alt_album_counts.entry(&item.cand_album_key).or_insert(0) += 1;
-        }
-        let dominant_count = alt_album_counts.values().copied().max().unwrap_or(0);
-        if dominant_count * 2 < acc.improved.len() {
-            // Candidates scatter across unrelated folders/compilations; skip album-level replacement
+        if acc.matched_tracks.is_empty() {
             continue;
         }
 
-        // Full album replacement: >= 50% of ALL tracks improve AND >= 80% of tracks matched
-        let full_album = acc.improved.len() * 2 >= acc.total && acc.matched * 5 >= acc.total * 4;
-        // Partial album replacement: >= 50% of matched tracks improve, but album coverage is incomplete
-        let partial_album = !full_album && acc.improved.len() * 2 >= acc.matched.max(1);
+        // Count (improved_count, matched_count) per candidate album key.
+        let mut alt_album_counts: BTreeMap<&(i64, String), (usize, usize)> = BTreeMap::new();
+        for item in &acc.matched_tracks {
+            let counts = alt_album_counts.entry(&item.cand_album_key).or_insert((0, 0));
+            if item.improved_delta.is_some() {
+                counts.0 += 1;
+            }
+            counts.1 += 1;
+        }
+
+        let Some((&dominant_key, &(dom_improved_count, dom_matched_count))) = alt_album_counts
+            .iter()
+            .max_by_key(|(_, counts)| **counts)
+        else {
+            continue;
+        };
+
+        if dom_improved_count < 2 {
+            continue;
+        }
+
+        // M22: Require >= 80% of all matched tracks in this primary album to come from the single
+        // dominant alternative album so scattered compilations never trigger an album swap.
+        if dom_matched_count * 5 < acc.matched_tracks.len() * 4 {
+            continue;
+        }
+
+        // Restrict all metrics strictly to tracks belonging to the dominant alternative album.
+        let dom_tracks: Vec<&MatchedAlbumTrack> = acc
+            .matched_tracks
+            .iter()
+            .filter(|t| &t.cand_album_key == dominant_key)
+            .collect();
+        let dom_improved: Vec<&MatchedAlbumTrack> = dom_tracks
+            .iter()
+            .copied()
+            .filter(|t| t.improved_delta.is_some())
+            .collect();
+
+        // M22: Inspect non-improved matched tracks from the dominant alternative album for
+        // regressions (hard gate, >3 pt score drop, >1 dB DR drop, or authenticity drop).
+        let has_regression = dom_tracks.iter().any(|t| {
+            t.improved_delta.is_none()
+                && (t.cand_has_hard_gate
+                    || t.raw_delta < -3.0
+                    || t.dr_delta.is_some_and(|d| d < -1.0)
+                    || (!t.pri_has_non_auth_gate && t.auth_delta.is_some_and(|d| d < -0.1)))
+        });
+        if has_regression {
+            // Individual improved tracks already have track-level recommendations; do not emit an
+            // album-level recommendation that would hide regressions on sibling tracks.
+            continue;
+        }
+
+        // Full album replacement: >= 50% of ALL tracks improve AND >= 80% of tracks matched from
+        // the dominant alternative album, with zero regressions.
+        let full_album = dom_improved.len() * 2 >= acc.total && dom_tracks.len() * 5 >= acc.total * 4;
+        // Partial album replacement: >= 50% of matched tracks from the dominant alternative album
+        // improve, zero regressions, when full album coverage is incomplete.
+        let partial_album = !full_album && dom_improved.len() * 2 >= dom_tracks.len().max(1);
 
         if !full_album && !partial_album {
             continue;
         }
 
-        if let Some(first) = acc.improved.first() {
-            let avg_delta =
-                acc.improved.iter().map(|x| x.delta).sum::<f64>() / (acc.improved.len() as f64);
-            let album_same_master = if acc.improved.iter().all(|x| x.same_master == Some(true)) {
+        if let Some(first) = dom_improved.first() {
+            let avg_delta = dom_improved
+                .iter()
+                .filter_map(|x| x.improved_delta)
+                .sum::<f64>()
+                / (dom_improved.len() as f64);
+            let album_same_master = if dom_improved.iter().all(|x| x.same_master == Some(true)) {
                 Some(true)
-            } else if acc.improved.iter().any(|x| x.same_master == Some(false)) {
+            } else if dom_improved.iter().any(|x| x.same_master == Some(false)) {
                 Some(false)
             } else {
                 None
@@ -338,9 +528,9 @@ pub fn run_comparison(
             let reason = format!(
                 "{prefix} '{}': {}/{} tracks improve (matched {}/{}, avg +{:.1} pts, {master_label})",
                 if album_dir.is_empty() { "." } else { &album_dir },
-                acc.improved.len(),
+                dom_improved.len(),
                 acc.total,
-                acc.matched,
+                dom_tracks.len(),
                 acc.total,
                 avg_delta,
             );
@@ -361,17 +551,7 @@ pub fn run_comparison(
         }
     }
 
-    db.replace_comparisons_atomic(RANKING_VERSION, &recording_writes, &rec_writes)
-        .map_err(|e| format!("failed to persist comparison results: {e}"))?;
-
-    Ok(CompareSummary {
-        primary_files: primaries.len(),
-        alternative_files: alternatives.len(),
-        matched_pairs,
-        track_recommendations: track_recs,
-        album_recommendations: album_recs,
-        partial_album_recommendations: partial_album_recs,
-    })
+    (album_recs, partial_album_recs)
 }
 
 /// Score key used to pick the highest-quality candidate among multiple matching alternatives (M9).
@@ -379,50 +559,172 @@ fn candidate_quality_key(t: &PreparedTrack) -> (u8, i64, i64) {
     match &t.view.score {
         Some(s) => {
             let no_gate = u8::from(s.hard_gate.is_none());
-            let score_tenths = (s.score * 100.0).round() as i64;
-            (no_gate, score_tenths, -t.view.file.id)
+            let score_hundredths = (s.score * 100.0).round() as i64;
+            (no_gate, score_hundredths, -t.view.file.id)
         }
         None => (0, -1, -t.view.file.id),
     }
 }
 
-fn pick_best_candidate_idx(indices: &[usize], alts: &[PreparedTrack]) -> Option<usize> {
-    indices
+/// H4 + M21: Select the best candidate from a verified candidate pool `(cand_idx, fp_sim, shift)`.
+/// 1. (H4) When fingerprint similarities are present, keep only candidates within 0.03 of the
+///    highest similarity (or >= 0.90), so a high-scoring remix/live version with weak similarity
+///    cannot beat the true recording.
+/// 2. (M21) Prioritize candidates that actually pass `evaluate_replacement` (DR, authenticity,
+///    hard-gate, and score-margin guards) so a higher-scoring but guard-failing candidate never
+///    hides a passing second-best alternative.
+/// 3. Within the winning tier, pick by quality score, breaking ties by fingerprint similarity.
+fn select_best_candidate(
+    pri: &PreparedTrack,
+    candidates: &[(usize, Option<f64>, isize)],
+    alts: &[PreparedTrack],
+    opts: &CompareOptions,
+) -> Option<(usize, Option<f64>, isize)> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let best_sim = candidates
+        .iter()
+        .filter_map(|c| c.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sim_floor = if best_sim.is_finite() {
+        Some((best_sim - 0.03).max(opts.min_fp_similarity))
+    } else {
+        None
+    };
+
+    let filtered: Vec<(usize, Option<f64>, isize)> = candidates
         .iter()
         .copied()
-        .max_by_key(|&i| candidate_quality_key(&alts[i]))
+        .filter(|&(_, sim_opt, _)| match (sim_opt, sim_floor) {
+            (Some(sim), Some(floor)) => sim >= floor || sim >= 0.90,
+            _ => true,
+        })
+        .collect();
+
+    filtered.into_iter().max_by(|a, b| {
+        let same_a = is_same_master(&pri.view, &alts[a.0].view, a.2);
+        let same_b = is_same_master(&pri.view, &alts[b.0].view, b.2);
+        let pass_a = evaluate_replacement(&pri.view, &alts[a.0].view, same_a, opts.margin).is_some();
+        let pass_b = evaluate_replacement(&pri.view, &alts[b.0].view, same_b, opts.margin).is_some();
+        pass_a
+            .cmp(&pass_b)
+            .then_with(|| candidate_quality_key(&alts[a.0]).cmp(&candidate_quality_key(&alts[b.0])))
+            .then_with(|| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0)))
+    })
 }
 
-/// Returns `(alt_index, match_method, confidence, fp_shift_frames)`.
+/// H3: Verify MBID/ISRC candidates against duration (<= 10 s) and Chromaprint similarity (when
+/// both fingerprints exist). Returns `(verified, demoted_tag_only)`.
+fn partition_id_candidates(
+    pri: &PreparedTrack,
+    cands: &[usize],
+    alts: &[PreparedTrack],
+    opts: &CompareOptions,
+) -> (Vec<(usize, Option<f64>, isize)>, Vec<(usize, Option<f64>, isize)>) {
+    let mut verified = Vec::new();
+    let mut demoted = Vec::new();
+    for &idx in cands {
+        let cand = &alts[idx];
+        let dur_ok = (pri.view.file.duration_s - cand.view.file.duration_s).abs() <= 10.0;
+        if pri.fp_u32.len() >= 8 && cand.fp_u32.len() >= 8 {
+            let (sim, shift) = chromaprint_similarity_with_shift(&pri.fp_u32, &cand.fp_u32);
+            if dur_ok && sim >= opts.min_fp_similarity {
+                verified.push((idx, Some(sim), shift));
+            } else {
+                demoted.push((idx, Some(sim), shift));
+            }
+        } else if dur_ok {
+            verified.push((idx, None, 0));
+        } else {
+            demoted.push((idx, None, 0));
+        }
+    }
+    (verified, demoted)
+}
+
+fn pick_best_demoted(
+    demoted: &[(usize, Option<f64>, isize)],
+    alts: &[PreparedTrack],
+) -> Option<(usize, Option<f64>, isize)> {
+    demoted.iter().copied().max_by(|a, b| {
+        a.1.unwrap_or(0.0)
+            .total_cmp(&b.1.unwrap_or(0.0))
+            .then_with(|| candidate_quality_key(&alts[a.0]).cmp(&candidate_quality_key(&alts[b.0])))
+    })
+}
+
+/// Find the best matching alternative track for `pri`.
 fn find_best_match(
     pri: &PreparedTrack,
     index: &AlternativeIndex<'_>,
     opts: &CompareOptions,
-) -> Option<(usize, &'static str, f64, isize)> {
-    // 1. Exact MusicBrainz Recording ID match (M9: pick highest-scoring among all matching alts)
+) -> Option<MatchResult> {
+    let mut weak_tag_id_fallback: Option<MatchResult> = None;
+
+    // 1. Exact MusicBrainz Recording ID match, verified against audio & duration (H3 + H4 + M21)
     if let Some(mbid) = pri.mbid.as_deref() {
         if let Some(cands) = index.by_mbid.get(mbid) {
-            if let Some(best_idx) = pick_best_candidate_idx(cands, index.alts) {
-                let shift = compute_fp_shift_if_available(pri, &index.alts[best_idx]);
-                return Some((best_idx, "mbid", 1.0, shift));
+            let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
+            if let Some((best_idx, _sim, shift)) =
+                select_best_candidate(pri, &verified, index.alts, opts)
+            {
+                return Some(MatchResult {
+                    cand_idx: best_idx,
+                    method: "mbid",
+                    confidence: 1.0,
+                    shift_frames: shift,
+                    can_recommend: true,
+                });
+            }
+            if weak_tag_id_fallback.is_none() {
+                if let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts) {
+                    weak_tag_id_fallback = Some(MatchResult {
+                        cand_idx: idx,
+                        method: "mbid_tag_only",
+                        confidence: 0.40,
+                        shift_frames: shift,
+                        can_recommend: false,
+                    });
+                }
             }
         }
     }
 
-    // 2. Exact ISRC match (M9: pick highest-scoring among all matching alts)
+    // 2. Exact ISRC match, verified against audio & duration (H3 + H4 + M21)
     if let Some(isrc) = pri.isrc.as_deref() {
         if let Some(cands) = index.by_isrc.get(isrc) {
-            if let Some(best_idx) = pick_best_candidate_idx(cands, index.alts) {
-                let shift = compute_fp_shift_if_available(pri, &index.alts[best_idx]);
-                return Some((best_idx, "isrc", 0.98, shift));
+            let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
+            if let Some((best_idx, _sim, shift)) =
+                select_best_candidate(pri, &verified, index.alts, opts)
+            {
+                return Some(MatchResult {
+                    cand_idx: best_idx,
+                    method: "isrc",
+                    confidence: 0.98,
+                    shift_frames: shift,
+                    can_recommend: true,
+                });
+            }
+            if weak_tag_id_fallback.is_none() {
+                if let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts) {
+                    weak_tag_id_fallback = Some(MatchResult {
+                        cand_idx: idx,
+                        method: "isrc_tag_only",
+                        confidence: 0.40,
+                        shift_frames: shift,
+                        can_recommend: false,
+                    });
+                }
             }
         }
     }
 
-    // 3. Chromaprint audio fingerprint match (duration-bucketed ±10 s; M9 + M10)
+    // 3. Chromaprint audio fingerprint match (duration-bucketed ±10 s; H4 + M10 + M21)
     if pri.fp_u32.len() >= 8 {
         let base_bucket = duration_bucket(pri.view.file.duration_s);
-        let mut matched_cands: Vec<(usize, f64, isize)> = Vec::new();
+        let mut matched_cands: Vec<(usize, Option<f64>, isize)> = Vec::new();
         for b in (base_bucket - 2)..=(base_bucket + 2) {
             let Some(bucket_indices) = index.by_dur_bucket.get(&b) else {
                 continue;
@@ -434,27 +736,28 @@ fn find_best_match(
                 }
                 let (sim, shift) = chromaprint_similarity_with_shift(&pri.fp_u32, &cand.fp_u32);
                 if sim >= opts.min_fp_similarity {
-                    matched_cands.push((idx, sim, shift));
+                    matched_cands.push((idx, Some(sim), shift));
                 }
             }
         }
-        if !matched_cands.is_empty() {
-            // Pick highest-scoring matched candidate (so a clean PCM alt wins over an MQA alt of the same track!)
-            let best = matched_cands.into_iter().max_by(|a, b| {
-                candidate_quality_key(&index.alts[a.0])
-                    .cmp(&candidate_quality_key(&index.alts[b.0]))
-                    .then_with(|| a.1.total_cmp(&b.1))
+        if let Some((idx, sim_opt, shift)) =
+            select_best_candidate(pri, &matched_cands, index.alts, opts)
+        {
+            return Some(MatchResult {
+                cand_idx: idx,
+                method: "chromaprint",
+                confidence: sim_opt.unwrap_or(opts.min_fp_similarity),
+                shift_frames: shift,
+                can_recommend: true,
             });
-            if let Some((idx, sim, shift)) = best {
-                return Some((idx, "chromaprint", sim, shift));
-            }
         }
     }
 
-    // 4. H4: Normalized artist + title + duration ±2.0 s fallback ONLY when at least one track lacks a usable fingerprint.
+    // 4. Normalized artist + title + duration ±2.0 s fallback ONLY when at least one track lacks
+    // a usable fingerprint (M21: still guard-aware).
     if !pri.norm_title.is_empty() && !pri.norm_artist.is_empty() {
         if let Some(cands) = index.by_norm_title.get(pri.norm_title.as_str()) {
-            let eligible: Vec<usize> = cands
+            let eligible: Vec<(usize, Option<f64>, isize)> = cands
                 .iter()
                 .copied()
                 .filter(|&idx| {
@@ -467,22 +770,39 @@ fn find_best_match(
                     let artist_ok = pri.norm_artist == cand.norm_artist;
                     dur_ok && artist_ok
                 })
+                .map(|idx| (idx, None, 0))
                 .collect();
-            if let Some(best_idx) = pick_best_candidate_idx(&eligible, index.alts) {
-                return Some((best_idx, "normalized_tags", 0.80, 0));
+            if let Some((best_idx, _, _)) = select_best_candidate(pri, &eligible, index.alts, opts)
+            {
+                return Some(MatchResult {
+                    cand_idx: best_idx,
+                    method: "normalized_tags",
+                    confidence: 0.80,
+                    shift_frames: 0,
+                    can_recommend: true,
+                });
             }
         }
     }
 
-    None
+    // 5. H3: If only a disagreeing MBID/ISRC tag match existed and no audio match was found,
+    // return the demoted tag-only match (can_recommend = false).
+    weak_tag_id_fallback
 }
 
-fn compute_fp_shift_if_available(pri: &PreparedTrack, cand: &PreparedTrack) -> isize {
-    if pri.fp_u32.len() >= 8 && cand.fp_u32.len() >= 8 {
-        chromaprint_similarity_with_shift(&pri.fp_u32, &cand.fp_u32).1
-    } else {
-        0
-    }
+/// H5: Returns true when `hard_gate` contains a broken-audio/playback gate that does not set
+/// `source_authenticity` to 0 (corrupt file, DTS/IEC noise in PCM, polarity inversion, silent channel).
+fn has_non_auth_hard_gate(hard_gate: &str) -> bool {
+    hard_gate.split(',').map(str::trim).any(|g| {
+        matches!(
+            g,
+            "integrity_error"
+                | "dts_bitstream"
+                | "iec61937_bitstream"
+                | "polarity_inverted"
+                | "silent_channel"
+        )
+    })
 }
 
 /// M12: Same master vs different master/remaster classification.
@@ -519,11 +839,12 @@ fn is_same_master(a: &FullFileView, b: &FullFileView, fp_shift_frames: isize) ->
     }
 }
 
-/// H3: Better-replacement rule:
+/// Better-replacement rule:
 /// - Candidate has NO hard-gate hits
 /// - `score(candidate) >= score(current) + margin` (or current hits a hard gate and `delta > 0.0`)
 /// - Candidate is ALWAYS checked for DR protection: not worse in DR by > 1.0 dB (when current decoded cleanly)
-/// - Candidate is ALWAYS checked for Source Authenticity protection: not worse than current
+/// - Candidate is checked for Source Authenticity protection unless current is hard-gated by a
+///   non-authenticity playback/integrity defect (H5: corrupt, DTS/IEC, polarity-inverted, silent channel)
 fn evaluate_replacement(
     current: &FullFileView,
     candidate: &FullFileView,
@@ -548,20 +869,29 @@ fn evaluate_replacement(
         return None;
     }
 
-    // H3: Always protect dynamics — never let a brickwalled loud remaster beat a dynamic track,
+    // Always protect dynamics — never let a brickwalled loud remaster beat a dynamic track,
     // even when rescuing an MQA or lossy hard-gated file.
     if current.file.status == "ok" {
         if let (Some(&dr_cur), Some(&dr_cand)) =
             (current.metrics.get("dr"), candidate.metrics.get("dr"))
         {
-            if dr_cand < dr_cur - 1.0 {
+            if dr_cur.is_finite() && dr_cand.is_finite() && dr_cand < dr_cur - 1.0 {
                 return None;
             }
         }
     }
 
-    // H3: Always protect source authenticity (hard-gated tracks already have authenticity == 0.0).
-    if cand_score.dims.source_authenticity + 0.1 < cur_score.dims.source_authenticity {
+    // H5: Protect source authenticity on normal replacements (and authenticity-gated tracks, whose
+    // source_authenticity is 0.0), while allowing non-gated alternatives with minor authenticity
+    // deductions (e.g. mqa_tag_only, fake_24bit, lossy_inconclusive) to rescue hard-gated broken
+    // primaries (integrity_error, dts_bitstream, iec61937_bitstream, polarity_inverted, silent_channel).
+    let broken_playback_gate = cur_score
+        .hard_gate
+        .as_deref()
+        .is_some_and(has_non_auth_hard_gate);
+    if !broken_playback_gate
+        && cand_score.dims.source_authenticity + 0.1 < cur_score.dims.source_authenticity
+    {
         return None;
     }
 
@@ -705,5 +1035,232 @@ mod tests {
         let rec = evaluate_replacement(&mqa_dr12, &clean_dr12, Some(true), 8.0)
             .expect("clean DR12 PCM should replace DR12 MQA");
         assert!(rec.0 > 40.0);
+    }
+
+    fn make_prepared(
+        id: i64,
+        score: f64,
+        hard_gate: Option<&str>,
+        dr: f64,
+        auth: f64,
+        duration_s: f64,
+        isrc: Option<&str>,
+        fp_u32: Vec<u32>,
+    ) -> PreparedTrack {
+        let mut view = make_view(id, score, hard_gate, dr, auth);
+        view.file.duration_s = duration_s;
+        PreparedTrack {
+            view,
+            mbid: None,
+            isrc: isrc.map(str::to_string),
+            norm_artist: "artist".into(),
+            norm_title: "title".into(),
+            album_dir: "Artist/Album".into(),
+            fp_u32,
+        }
+    }
+
+    /// Build a deterministic fingerprint of `len` words, flipping `flip_bits_per_word` bits from `base`.
+    fn make_fp_with_bit_diff(base: &[u32], flip_bits_per_word: u32) -> Vec<u32> {
+        let mask = if flip_bits_per_word == 0 {
+            0
+        } else if flip_bits_per_word >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << flip_bits_per_word) - 1
+        };
+        base.iter().map(|&w| w ^ mask).collect()
+    }
+
+    #[test]
+    fn h3_reused_isrc_disagreeing_audio_demotes_and_cannot_recommend() {
+        let base_fp: Vec<u32> = (0..32u32).map(|i| 0xA5A5_1234u32.wrapping_mul(i + 1)).collect();
+        let diff_fp: Vec<u32> = base_fp.iter().map(|&w| w ^ 0xFFFF_0000).collect(); // 0.50 sim
+
+        let pri = make_prepared(1, 60.0, None, 10.0, 30.0, 200.0, Some("USABC2000001"), base_fp.clone());
+        // Different live recording reusing the same ISRC, higher score
+        let alt_wrong_isrc = make_prepared(2, 95.0, None, 12.0, 30.0, 200.0, Some("USABC2000001"), diff_fp.clone());
+        let alts = vec![alt_wrong_isrc.clone()];
+        let idx = AlternativeIndex::build(&alts);
+        let opts = CompareOptions::default();
+
+        let m = find_best_match(&pri, &idx, &opts).expect("weak tag-id match should be recorded");
+        assert_eq!(m.method, "isrc_tag_only");
+        assert!(!m.can_recommend, "H3: disagreeing ISRC match must NOT be allowed to recommend");
+
+        // Also check duration mismatch (>10 s) without fingerprints
+        let pri_nofp = make_prepared(3, 60.0, None, 10.0, 30.0, 180.0, Some("USABC2000002"), vec![]);
+        let alt_long = make_prepared(4, 95.0, None, 12.0, 30.0, 310.0, Some("USABC2000002"), vec![]);
+        let alts2 = vec![alt_long];
+        let idx2 = AlternativeIndex::build(&alts2);
+        let m2 = find_best_match(&pri_nofp, &idx2, &opts).unwrap();
+        assert_eq!(m2.method, "isrc_tag_only");
+        assert!(!m2.can_recommend, "H3: >10s duration mismatch must demote ISRC match");
+
+        // When a real audio match exists alongside a mis-tagged ISRC, Chromaprint must find the real match!
+        let alt_real_audio = make_prepared(5, 85.0, None, 12.0, 30.0, 200.0, None, base_fp);
+        let alts3 = vec![alt_wrong_isrc, alt_real_audio];
+        let idx3 = AlternativeIndex::build(&alts3);
+        let m3 = find_best_match(&pri, &idx3, &opts).unwrap();
+        assert_eq!(m3.cand_idx, 1);
+        assert_eq!(m3.method, "chromaprint");
+        assert!(m3.can_recommend);
+    }
+
+    #[test]
+    fn h4_and_m21_similarity_band_beats_remix_and_guard_passing_second_best_wins() {
+        let base_fp: Vec<u32> = (0..32u32).map(|i| 0x1357_9BDFu32.wrapping_mul(i + 3)).collect();
+        let fp_sim_97 = make_fp_with_bit_diff(&base_fp, 1); // 31/32 = 0.96875
+        let fp_sim_94 = make_fp_with_bit_diff(&base_fp, 2); // 30/32 = 0.9375
+        let fp_sim_84 = make_fp_with_bit_diff(&base_fp, 5); // 27/32 = 0.84375
+
+        let opts = CompareOptions::default();
+
+        // H4: True match (sim 0.97, score 70) MUST beat remix (sim 0.84, score 92).
+        let pri = make_prepared(1, 55.0, None, 10.0, 30.0, 200.0, None, base_fp.clone());
+        let alt_true = make_prepared(2, 70.0, None, 10.0, 30.0, 200.0, None, fp_sim_97.clone());
+        let alt_remix = make_prepared(3, 92.0, None, 12.0, 30.0, 200.0, None, fp_sim_84);
+        let alts = vec![alt_true, alt_remix];
+        let idx = AlternativeIndex::build(&alts);
+        let m = find_best_match(&pri, &idx, &opts).unwrap();
+        assert_eq!(
+            m.cand_idx, 0,
+            "H4: true match (sim 0.97) must not lose to lower-similarity remix (sim 0.84)"
+        );
+
+        // M21: Both candidates are inside similarity band (>= 0.90), but candidate 0 (score 92, DR 6)
+        // fails the DR guard against DR 12 primary, while candidate 1 (score 85, DR 12) passes!
+        let pri_dyn = make_prepared(10, 65.0, None, 12.0, 30.0, 200.0, None, base_fp);
+        let alt_crushed = make_prepared(11, 92.0, None, 6.0, 30.0, 200.0, None, fp_sim_97);
+        let alt_dynamic = make_prepared(12, 85.0, None, 12.0, 30.0, 200.0, None, fp_sim_94);
+        let alts_m21 = vec![alt_crushed, alt_dynamic];
+        let idx_m21 = AlternativeIndex::build(&alts_m21);
+        let m21 = find_best_match(&pri_dyn, &idx_m21, &opts).unwrap();
+        assert_eq!(
+            m21.cand_idx, 1,
+            "M21: failing higher-score candidate must not hide guard-passing second-best"
+        );
+    }
+
+    #[test]
+    fn h5_broken_hard_gated_primaries_can_be_rescued_despite_minor_auth_deduction() {
+        for gate in [
+            "integrity_error",
+            "dts_bitstream",
+            "iec61937_bitstream",
+            "polarity_inverted",
+            "silent_channel",
+        ] {
+            let broken = make_view(1, 39.9, Some(gate), 11.0, 30.0);
+            // Clean alternative with fake_24bit (auth 24) or mqa_tag_only (auth 27) or lossy_inconclusive (auth 20)
+            let alt_fake24 = make_view(2, 82.0, None, 11.0, 24.0);
+            let alt_mqa_tag = make_view(3, 86.0, None, 11.0, 27.0);
+            assert!(
+                evaluate_replacement(&broken, &alt_fake24, Some(true), 8.0).is_some(),
+                "H5: {gate} primary must be rescuable by clean fake_24bit alternative"
+            );
+            assert!(
+                evaluate_replacement(&broken, &alt_mqa_tag, Some(true), 8.0).is_some(),
+                "H5: {gate} primary must be rescuable by clean mqa_tag_only alternative"
+            );
+        }
+
+        // Non-gated healthy primary (auth 30) MUST STILL reject lower-authenticity candidate (auth 24).
+        let healthy = make_view(10, 70.0, None, 11.0, 30.0);
+        let alt_fake24 = make_view(11, 85.0, None, 11.0, 24.0);
+        assert!(
+            evaluate_replacement(&healthy, &alt_fake24, Some(true), 8.0).is_none(),
+            "H5: non-gated primary must still enforce source_authenticity non-regression"
+        );
+    }
+
+    #[test]
+    fn m22_disc_subfolder_normalization_album_consistency_and_regression_guard() {
+        // Disc subfolders collapse to one album key, while distinct volumes do not.
+        assert_eq!(
+            normalize_album_dir("Artist/The Wall/Disc 1/01.flac"),
+            "Artist/The Wall"
+        );
+        assert_eq!(
+            normalize_album_dir("Artist/The Wall/CD 02/05.flac"),
+            "Artist/The Wall"
+        );
+        assert_eq!(
+            normalize_album_dir("Artist/The Wall/Disk 1 of 2/01.flac"),
+            "Artist/The Wall"
+        );
+        assert_eq!(
+            normalize_album_dir("Artist/Greatest Hits Vol 1/01.flac"),
+            "Artist/Greatest Hits Vol 1"
+        );
+
+        let mk_track = |pri_id: i64, cand_album: &str, raw_delta: f64, imp: Option<f64>, dr_delta: Option<f64>| {
+            MatchedAlbumTrack {
+                pri_id,
+                cand_id: pri_id + 100,
+                cand_album_key: (2, cand_album.to_string()),
+                raw_delta,
+                improved_delta: imp,
+                dr_delta,
+                auth_delta: Some(0.0),
+                cand_has_hard_gate: false,
+                pri_has_non_auth_gate: false,
+                same_master: Some(true),
+            }
+        };
+
+        // Case 1: 3 tracks improve, 1 non-improved matched track regresses by -6 pts -> NO album rec!
+        let mut stats_reg = BTreeMap::new();
+        stats_reg.insert(
+            (1, "Artist/Album".to_string()),
+            AlbumAcc {
+                total: 4,
+                matched_tracks: vec![
+                    mk_track(1, "Alt/Album", 15.0, Some(15.0), Some(0.0)),
+                    mk_track(2, "Alt/Album", 12.0, Some(12.0), Some(0.0)),
+                    mk_track(3, "Alt/Album", 10.0, Some(10.0), Some(0.0)),
+                    mk_track(4, "Alt/Album", -6.0, None, Some(-2.0)),
+                ],
+            },
+        );
+        let mut recs = Vec::new();
+        let (full, partial) = build_album_recommendations(stats_reg, &mut recs);
+        assert_eq!((full, partial), (0, 0), "M22: regressed track must block album swap");
+
+        // Case 2: Mixed alternative albums (2 from AltA, 2 from AltB -> 50% < 80%) -> NO album rec!
+        let mut stats_mix = BTreeMap::new();
+        stats_mix.insert(
+            (1, "Artist/Album".to_string()),
+            AlbumAcc {
+                total: 4,
+                matched_tracks: vec![
+                    mk_track(1, "Alt/AlbumA", 15.0, Some(15.0), Some(0.0)),
+                    mk_track(2, "Alt/AlbumA", 12.0, Some(12.0), Some(0.0)),
+                    mk_track(3, "Alt/CompB", 11.0, Some(11.0), Some(0.0)),
+                    mk_track(4, "Alt/CompB", 10.0, Some(10.0), Some(0.0)),
+                ],
+            },
+        );
+        let (full2, partial2) = build_album_recommendations(stats_mix, &mut recs);
+        assert_eq!((full2, partial2), (0, 0), "M22: mixed alternative albums must not merge into album rec");
+
+        // Case 3: Clean consistent album (4/4 matched from Alt/Album, 3 improve, 1 neutral, 0 regress) -> full album rec!
+        let mut stats_ok = BTreeMap::new();
+        stats_ok.insert(
+            (1, "Artist/Album".to_string()),
+            AlbumAcc {
+                total: 4,
+                matched_tracks: vec![
+                    mk_track(1, "Alt/Album", 15.0, Some(15.0), Some(0.0)),
+                    mk_track(2, "Alt/Album", 12.0, Some(12.0), Some(0.0)),
+                    mk_track(3, "Alt/Album", 10.0, Some(10.0), Some(0.0)),
+                    mk_track(4, "Alt/Album", 0.0, None, Some(0.0)),
+                ],
+            },
+        );
+        let (full3, partial3) = build_album_recommendations(stats_ok, &mut recs);
+        assert_eq!((full3, partial3), (1, 0), "M22: consistent regression-free album must emit full album rec");
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].album_level && !recs[0].partial_album);
     }
 }

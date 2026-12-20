@@ -255,7 +255,7 @@ pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
         "PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 15000;",
     )
     .map_err(|e| format!("failed to configure SQLite PRAGMAs: {e}"))?;
 

@@ -81,6 +81,28 @@ pub struct FullFileView {
     pub fingerprint: Option<StoredFingerprint>,
 }
 
+/// Lightweight report row loaded in bulk without tags, detection JSON blobs, or fingerprints (M19).
+#[derive(Debug, Clone)]
+pub struct ReportFileEntry {
+    pub id: i64,
+    pub root_role: RootRole,
+    pub root_path: String,
+    pub rel_path: String,
+    pub status: String,
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+    pub dr: Option<f64>,
+    pub lufs_i: Option<f64>,
+    pub score: Option<f64>,
+    pub grade: Option<QualityGrade>,
+    pub flags: Vec<String>,
+    pub explanation: String,
+    pub analyzed_at: String,
+    pub file_sha256: String,
+    pub code_checksum: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredScore {
     pub file_id: i64,

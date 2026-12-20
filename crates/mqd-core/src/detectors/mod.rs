@@ -16,7 +16,7 @@ pub mod spectral;
 pub mod stereo;
 
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::path::Path;
 
 use serde_json::json;
@@ -65,8 +65,16 @@ impl LowpassBiquad {
     #[inline]
     fn process(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.s1;
-        self.s1 = self.b1 * x - self.a1 * y + self.s2;
-        self.s2 = self.b2 * x - self.a2 * y;
+        let s1 = self.b1 * x - self.a1 * y + self.s2;
+        let s2 = self.b2 * x - self.a2 * y;
+        // M8: Flush both states together when below 1e-30 during digital silence.
+        if s1.abs() < 1e-30 && s2.abs() < 1e-30 {
+            self.s1 = 0.0;
+            self.s2 = 0.0;
+        } else {
+            self.s1 = s1;
+            self.s2 = s2;
+        }
         y
     }
 }
@@ -105,13 +113,17 @@ impl MonoDownsampler11k {
         }
     }
 
-    fn push_stereo(&mut self, left: &[f64], right: &[f64]) {
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.out.len() >= self.max_samples
+    }
+
+    fn push_mono(&mut self, mono: &[f64]) {
         if self.out.len() >= self.max_samples {
             return;
         }
-        let n = left.len().min(right.len());
-        for i in 0..n {
-            let mut cur = 0.5 * (left[i] + right[i]);
+        for &raw in mono {
+            let mut cur = raw;
             if self.filter_active {
                 cur = self.lp2.process(self.lp1.process(cur));
             }
@@ -138,6 +150,149 @@ impl MonoDownsampler11k {
     }
 }
 
+/// M25: Polarity-safe and multichannel-aware mono downmixer for Chromaprint fingerprinting.
+/// - For 2-ch stereo, tracks both `(L + R) / 2` and `(L - R) / 2` over the first 120 s and selects
+///   `(L - R) / 2` if the file is polarity-inverted (`L ≈ -R`), preventing cancellation to silence.
+/// - For multichannel (`>= 3` ch), includes Front Center (weighted by `1/sqrt(2)`) and non-LFE
+///   surround channels per ITU-R BS.775 / RFC 9639 channel ordering so center-heavy 5.1 mixes
+///   still match their stereo counterparts.
+struct ChromaprintDownmixer {
+    channels: usize,
+    fc_idx: Option<usize>,
+    lfe_idx: Option<usize>,
+    sum: MonoDownsampler11k,
+    diff: Option<MonoDownsampler11k>,
+    sum_energy: f64,
+    diff_energy: f64,
+    mono_scratch: Vec<f64>,
+    diff_scratch: Vec<f64>,
+}
+
+impl ChromaprintDownmixer {
+    fn new(input_rate: u32, channels: u8, channel_mask: u32) -> Self {
+        let ch = usize::from(channels);
+        let (fc_idx, lfe_idx) = if ch >= 3 {
+            if channel_mask != 0 {
+                let fc = if (channel_mask & 0x04) != 0 {
+                    let idx = (channel_mask & 0x03).count_ones() as usize;
+                    (idx >= 2 && idx < ch).then_some(idx)
+                } else {
+                    None
+                };
+                let lfe = if (channel_mask & 0x08) != 0 {
+                    let idx = (channel_mask & 0x07).count_ones() as usize;
+                    (idx >= 2 && idx < ch).then_some(idx)
+                } else {
+                    None
+                };
+                (fc, lfe)
+            } else {
+                // Standard RFC 9639 / FLAC channel order:
+                // 3ch: L R C; 4ch: FL FR BL BR; 5ch: FL FR FC BL BR; 6+ch: FL FR FC LFE ...
+                let fc = if ch == 3 || ch >= 5 { Some(2) } else { None };
+                let lfe = if ch >= 6 { Some(3) } else { None };
+                (fc, lfe)
+            }
+        } else {
+            (None, None)
+        };
+
+        Self {
+            channels: ch,
+            fc_idx,
+            lfe_idx,
+            sum: MonoDownsampler11k::new(input_rate),
+            diff: (ch == 2).then(|| MonoDownsampler11k::new(input_rate)),
+            sum_energy: 0.0,
+            diff_energy: 0.0,
+            mono_scratch: Vec::with_capacity(4096),
+            diff_scratch: Vec::with_capacity(if ch == 2 { 4096 } else { 0 }),
+        }
+    }
+
+    fn push_frame(&mut self, interleaved: &[i32], scale: f64, left: &[f64], right: &[f64]) {
+        if self.sum.is_full() {
+            return;
+        }
+        match self.channels {
+            0 => {}
+            1 => {
+                self.sum.push_mono(left);
+            }
+            2 => {
+                let n = left.len().min(right.len());
+                self.mono_scratch.clear();
+                self.diff_scratch.clear();
+                self.mono_scratch.reserve(n);
+                self.diff_scratch.reserve(n);
+                for i in 0..n {
+                    let m = 0.5 * (left[i] + right[i]);
+                    let d = 0.5 * (left[i] - right[i]);
+                    self.sum_energy += m * m;
+                    self.diff_energy += d * d;
+                    self.mono_scratch.push(m);
+                    self.diff_scratch.push(d);
+                }
+                self.sum.push_mono(&self.mono_scratch);
+                if let Some(diff) = &mut self.diff {
+                    diff.push_mono(&self.diff_scratch);
+                }
+            }
+            ch => {
+                let frame_count = interleaved.len() / ch;
+                self.mono_scratch.clear();
+                self.mono_scratch.reserve(frame_count);
+
+                let surround_count = (2..ch)
+                    .filter(|&i| Some(i) != self.fc_idx && Some(i) != self.lfe_idx)
+                    .count();
+                let mut weight_sum = 1.0_f64;
+                if self.fc_idx.is_some() {
+                    weight_sum += FRAC_1_SQRT_2;
+                }
+                if surround_count > 0 {
+                    weight_sum += 0.5;
+                }
+                let inv_weight = 1.0 / weight_sum;
+                let surround_gain = if surround_count > 0 {
+                    0.5 / (surround_count as f64)
+                } else {
+                    0.0
+                };
+
+                for frame in interleaved.chunks_exact(ch) {
+                    let mut acc = 0.5 * ((frame[0] as f64) + (frame[1] as f64));
+                    if let Some(ci) = self.fc_idx {
+                        acc += FRAC_1_SQRT_2 * (frame[ci] as f64);
+                    }
+                    if surround_count > 0 {
+                        let mut sur = 0.0;
+                        for (idx, &sample) in frame.iter().enumerate().skip(2) {
+                            if Some(idx) != self.fc_idx && Some(idx) != self.lfe_idx {
+                                sur += sample as f64;
+                            }
+                        }
+                        acc += surround_gain * sur;
+                    }
+                    self.mono_scratch.push(acc * scale * inv_weight);
+                }
+                self.sum.push_mono(&self.mono_scratch);
+            }
+        }
+    }
+
+    fn finalize(self, polarity_inverted: bool) -> Vec<i16> {
+        if let Some(diff) = self.diff {
+            if polarity_inverted
+                || (self.sum_energy < 0.25 * self.diff_energy && self.diff_energy > 1e-10)
+            {
+                return diff.out;
+            }
+        }
+        self.sum.out
+    }
+}
+
 /// Analyze a FLAC file in a single streaming decode pass (strictly read-only).
 pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
     let mut reader = FlacStreamReader::open(path)?;
@@ -154,7 +309,7 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
     let mut dynamics_det = DynamicsAnalyzer::new(sr, bps, ch == 1);
     let mut spectral_det = SpectralAnalyzer::new(sr, ch == 1);
     let mut hdcd_det = BitDepthAndHdcdDetector::new(sr, bps);
-    let mut downsampler = MonoDownsampler11k::new(sr);
+    let mut downsampler = ChromaprintDownmixer::new(sr, header.channels, header.channel_mask);
 
     let mut left_f64 = Vec::with_capacity(4096);
     let mut right_f64 = Vec::with_capacity(4096);
@@ -208,7 +363,7 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
                 stereo_det.push_stereo(&left_f64, &right_f64, raw_lr_slice);
                 dynamics_det.push_stereo(&left_f64, &right_f64);
                 spectral_det.push_stereo(&left_f64, &right_f64);
-                downsampler.push_stereo(&left_f64, &right_f64);
+                downsampler.push_frame(interleaved, scale, &left_f64, &right_f64);
             }
             Ok(None) => break,
             Err(e) => {
@@ -257,15 +412,25 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
         }),
     ));
 
-    // Finalize stereo FIRST so we know whether the track is dual_mono for M17 spectral guard.
+    // Finalize stereo FIRST so we know whether the track is dual_mono for M17 spectral guard
+    // and whether polarity is inverted for M25 Chromaprint downmix selection.
     stereo_det.finalize(&header, &mut metrics, &mut detections);
     let is_dual_mono = detections
         .iter()
         .any(|d| d.detector == "dual_mono" && d.verdict == DetectorVerdict::Positive);
+    let is_polarity_inverted = detections
+        .iter()
+        .any(|d| d.detector == "polarity_inverted" && d.verdict == DetectorVerdict::Positive);
 
-    let (lra, loudness_envelope_db) = dynamics_det.finalize(&mut metrics, &mut detections);
+    let effective_bits = hdcd_det.effective_bits();
+    let (lra, loudness_envelope_db) = dynamics_det.finalize_with_effective_bits(
+        (effective_bits > 0).then_some(effective_bits),
+        &mut metrics,
+        &mut detections,
+    );
     let spectral_mqa_hint = spectral_det.finalize(
         &header,
+        decoded_frames,
         duration_s,
         lra,
         is_dual_mono,
@@ -304,6 +469,12 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
         detections.push(mqa_tag);
     }
 
+    // M3: When decoding stopped early due to a frame error, never grade non-integrity detectors
+    // on partial audio at full confidence — downgrade them to Inconclusive and scale confidence.
+    if decode_error.is_some() {
+        apply_partial_decode_downgrade(&mut detections, decoded_frames, header.total_samples);
+    }
+
     Ok(TrackAnalysis {
         header,
         decoded_frames,
@@ -314,6 +485,151 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
         metrics,
         detections,
         loudness_envelope_db,
-        chromaprint_pcm_11025: downsampler.out,
+        chromaprint_pcm_11025: downsampler.finalize(is_polarity_inverted),
     })
+}
+
+/// M3: Downgrade every non-integrity detector to `Inconclusive` with confidence scaled by the
+/// decoded fraction whenever a FLAC stream aborts early on a frame decode error.
+fn apply_partial_decode_downgrade(
+    detections: &mut [DetectionRecord],
+    decoded_frames: u64,
+    expected_frames: Option<u64>,
+) {
+    let decoded_fraction = expected_frames
+        .filter(|&exp| exp > 0)
+        .map(|exp| (decoded_frames as f64 / exp as f64).clamp(0.0, 1.0));
+    let scale = decoded_fraction.unwrap_or(0.5).clamp(0.05, 0.50);
+
+    for det in detections.iter_mut() {
+        if det.detector == "integrity_error" {
+            continue;
+        }
+        let orig_verdict = det.verdict.as_str().to_string();
+        det.verdict = DetectorVerdict::Inconclusive;
+        det.confidence = (det.confidence * scale).clamp(0.05, 0.50);
+        if let Some(obj) = det.detail.as_object_mut() {
+            obj.insert("partial_decode".into(), json!(true));
+            obj.insert("decoded_fraction".into(), json!(decoded_fraction));
+            obj.insert("original_verdict".into(), json!(orig_verdict));
+        } else {
+            det.detail = json!({
+                "partial_decode": true,
+                "decoded_fraction": decoded_fraction,
+                "original_verdict": orig_verdict,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m25_downmixer_preserves_polarity_inverted_stereo_and_multichannel_center() {
+        let sr = 44_100u32;
+        let n = sr as usize * 2;
+        let scale = 1.0 / 32768.0;
+
+        let mut left = Vec::with_capacity(n);
+        let mut right_clean = Vec::with_capacity(n);
+        let mut right_inv = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let l = 0.5 * (2.0 * PI * 440.0 * t).sin() + 0.25 * (2.0 * PI * 660.0 * t).sin();
+            let r = 0.45 * (2.0 * PI * 440.0 * t).sin() + 0.20 * (2.0 * PI * 880.0 * t).sin();
+            left.push(l);
+            right_clean.push(r);
+            right_inv.push(-r);
+        }
+
+        let mut dm_clean = ChromaprintDownmixer::new(sr, 2, 0x03);
+        dm_clean.push_frame(&[], scale, &left, &right_clean);
+        let pcm_clean = dm_clean.finalize(false);
+
+        let mut dm_inv = ChromaprintDownmixer::new(sr, 2, 0x03);
+        dm_inv.push_frame(&[], scale, &left, &right_inv);
+        let pcm_inv = dm_inv.finalize(true);
+
+        assert_eq!(pcm_clean.len(), pcm_inv.len());
+        // (L - (-R))/2 == (L + R)/2, so polarity-inverted stereo matches clean stereo downmix!
+        assert_eq!(pcm_clean, pcm_inv);
+        let peak_inv = pcm_inv.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            peak_inv > 10_000,
+            "polarity-inverted downmix must not cancel to silence (peak={peak_inv})"
+        );
+
+        // 5.1 multichannel stream with signal ONLY in Front Center (channel index 2):
+        let mut interleaved_51 = vec![0i32; n * 6];
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let center_sample = (0.7 * (2.0 * PI * 523.25 * t).sin() * 32767.0).round() as i32;
+            interleaved_51[i * 6 + 2] = center_sample;
+        }
+        let zeros = vec![0.0; n];
+        let mut dm_51 = ChromaprintDownmixer::new(sr, 6, 0x3F);
+        dm_51.push_frame(&interleaved_51, scale, &zeros, &zeros);
+        let pcm_51 = dm_51.finalize(false);
+        let peak_51 = pcm_51.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            peak_51 > 5_000,
+            "5.1 downmix must include Front Center channel (peak={peak_51})"
+        );
+    }
+
+    #[test]
+    fn m3_partial_decode_downgrades_non_integrity_detectors_and_avoids_false_lossy_deduction() {
+        let mut dets = vec![
+            DetectionRecord::new("integrity_error", DetectorVerdict::Positive, 1.0, json!({"decode_error": "bad CRC"})),
+            DetectionRecord::new("mqa_signal", DetectorVerdict::Negative, 0.99, json!({"sync_hits": 0})),
+            DetectionRecord::new("lossy_origin", DetectorVerdict::Negative, 0.90, json!({})),
+            DetectionRecord::new("clipping", DetectorVerdict::Positive, 0.96, json!({"clipped_runs": 12})),
+        ];
+        // Only 5 s decoded out of 200 s
+        apply_partial_decode_downgrade(&mut dets, 5 * 44_100, Some(200 * 44_100));
+
+        let integ = dets.iter().find(|d| d.detector == "integrity_error").unwrap();
+        assert_eq!(integ.verdict, DetectorVerdict::Positive);
+        assert_eq!(integ.confidence, 1.0);
+
+        for name in ["mqa_signal", "lossy_origin", "clipping"] {
+            let rec = dets.iter().find(|d| d.detector == name).unwrap();
+            assert_eq!(rec.verdict, DetectorVerdict::Inconclusive, "{name} should be Inconclusive");
+            assert!(rec.confidence <= 0.50, "{name} confidence should be scaled down");
+            assert_eq!(rec.detail["partial_decode"], true);
+        }
+
+        // Scoring should hard-gate on integrity_error without adding a false "lossy suspected" penalty
+        let mut metrics = BTreeMap::new();
+        metrics.insert("dr".into(), 12.0);
+        let input = crate::scoring::ScoringInput {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            metrics,
+            detections: dets,
+        };
+        let score = crate::scoring::score_track(&input, &crate::scoring::ScoringWeights::default());
+        assert_eq!(score.grade, crate::types::QualityGrade::F);
+        assert_eq!(score.hard_gate.as_deref(), Some("integrity_error"));
+        assert!(
+            !score.deductions.iter().any(|d| d.label.contains("lossy")),
+            "partial-decode inconclusive lossy_origin must not emit a false lossy deduction"
+        );
+    }
+
+    #[test]
+    fn m8_downsampler_lowpass_flushes_subnormals_to_zero() {
+        let mut lp = LowpassBiquad::new(96_000.0, 4_600.0, 0.541_196_1);
+        let _ = lp.process(1.0);
+        for _ in 0..100_000 {
+            let y = lp.process(0.0);
+            assert!(!y.is_subnormal());
+            assert!(!lp.s1.is_subnormal() && !lp.s2.is_subnormal());
+        }
+        assert_eq!(lp.s1, 0.0);
+        assert_eq!(lp.s2, 0.0);
+    }
 }

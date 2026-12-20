@@ -11,189 +11,99 @@ use serde_json::json;
 
 use crate::types::{DetectionRecord, DetectorVerdict};
 
-/// Official ITU-R BS.1770-4 Annex 2 4× oversampling 48-tap polyphase FIR coefficients
-/// (4 phases × 12 taps/phase; accurate true-peak response up to 0.45·fs).
-const BS1770_4X_COEFFS: [[f64; 12]; 4] = [
-    [
-        0.001_708_984_375_0,
-        -0.029_174_804_687_5,
-        -0.018_920_898_437_5,
-        -0.008_300_781_250_0,
-        0.010_986_328_125_0,
-        0.029_296_875_000_0,
-        0.033_081_054_687_5,
-        0.014_892_578_125_0,
-        -0.019_653_320_312_5,
-        -0.051_757_812_500_0,
-        -0.058_227_539_062_5,
-        -0.026_611_328_125_0,
-    ],
-    [
-        0.037_353_515_625_0,
-        0.114_990_234_375_0,
-        0.184_814_453_125_0,
-        0.213_012_695_312_5,
-        0.184_814_453_125_0,
-        0.114_990_234_375_0,
-        0.037_353_515_625_0,
-        -0.026_611_328_125_0,
-        -0.058_227_539_062_5,
-        -0.051_757_812_500_0,
-        -0.019_653_320_312_5,
-        0.014_892_578_125_0,
-    ],
-    [
-        0.033_081_054_687_5,
-        0.029_296_875_000_0,
-        0.010_986_328_125_0,
-        -0.008_300_781_250_0,
-        -0.018_920_898_437_5,
-        -0.029_174_804_687_5,
-        0.001_708_984_375_0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-    ],
-    [
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-    ],
-];
-
-/// Full 48-tap ITU-R BS.1770-4 Annex 2 prototype coefficients (symmetric 48 taps, scaled by 4 for
-/// polyphase unity DC gain; each of the 4 phases has 12 taps).
-const BS1770_48TAP: [f64; 48] = [
-    0.001_708_984_375_0,
-    -0.029_174_804_687_5,
-    -0.018_920_898_437_5,
-    -0.008_300_781_250_0,
-    0.010_986_328_125_0,
-    0.029_296_875_000_0,
-    0.033_081_054_687_5,
-    0.014_892_578_125_0,
-    -0.019_653_320_312_5,
-    -0.051_757_812_500_0,
-    -0.058_227_539_062_5,
-    -0.026_611_328_125_0,
-    0.037_353_515_625_0,
-    0.114_990_234_375_0,
-    0.184_814_453_125_0,
-    0.213_012_695_312_5,
-    0.184_814_453_125_0,
-    0.114_990_234_375_0,
-    0.037_353_515_625_0,
-    -0.026_611_328_125_0,
-    -0.058_227_539_062_5,
-    -0.051_757_812_500_0,
-    -0.019_653_320_312_5,
-    0.014_892_578_125_0,
-    0.033_081_054_687_5,
-    0.029_296_875_000_0,
-    0.010_986_328_125_0,
-    -0.008_300_781_250_0,
-    -0.018_920_898_437_5,
-    -0.029_174_804_687_5,
-    0.001_708_984_375_0,
-    // Keep exact ITU-R BS.1770-4 Table 4 (48-tap 4x polyphase filter) layout below
-    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-];
-
-/// ITU-R BS.1770-4 Annex 2 exact 4× oversampling 48-tap polyphase FIR true-peak meter.
+/// Official ITU-R BS.1770-4 Annex 2 Table 4 4× oversampling 48-tap polyphase FIR coefficients
+/// (4 phases × 12 taps/phase), ordered chronologically across each input sample interval
+/// (sub-sample fractional offsets +0.125, +0.375, +0.625, +0.875) so rising-edge inter-sample
+/// over counting never splits a single excursion across a sample boundary.
 ///
-/// The 4 polyphase branches (12 taps each) are constructed from ITU-R BS.1770-4 Table 4
-/// (columns 0..3 of the official Annex 2 coefficient table), yielding < 0.2 dB error up to
-/// 0.45·fs.
+/// Used unmodified as published (passband response is −1.26 dB at 0.45·fs; phases are NOT
+/// individually DC-renormalized, avoiding the +0.24 to +0.41 dBTP overshoot bias).
+const BS1770_4X_POLYPHASE: [[f64; 12]; 4] = [
+    // Chronological sub-sample 0 (Table 4 column 3: +0.125)
+    [
+        -0.008_300_781_250_0,
+        0.014_892_578_125_0,
+        -0.026_611_328_125_0,
+        0.047_607_421_875_0,
+        -0.102_294_921_875_0,
+        0.972_167_968_750_0,
+        0.137_329_101_562_5,
+        -0.059_448_242_187_5,
+        0.033_203_125_000_0,
+        -0.019_653_320_312_5,
+        0.010_986_328_125_0,
+        0.001_708_984_375_0,
+    ],
+    // Chronological sub-sample 1 (Table 4 column 2: +0.375)
+    [
+        -0.018_920_898_437_5,
+        0.033_081_054_687_5,
+        -0.058_227_539_062_5,
+        0.101_562_500_000_0,
+        -0.200_317_382_812_5,
+        0.779_785_156_250_0,
+        0.465_087_890_625_0,
+        -0.166_503_906_250_0,
+        0.089_111_328_125_0,
+        -0.051_757_812_500_0,
+        0.029_296_875_000_0,
+        -0.029_174_804_687_5,
+    ],
+    // Chronological sub-sample 2 (Table 4 column 1: +0.625)
+    [
+        -0.029_174_804_687_5,
+        0.029_296_875_000_0,
+        -0.051_757_812_500_0,
+        0.089_111_328_125_0,
+        -0.166_503_906_250_0,
+        0.465_087_890_625_0,
+        0.779_785_156_250_0,
+        -0.200_317_382_812_5,
+        0.101_562_500_000_0,
+        -0.058_227_539_062_5,
+        0.033_081_054_687_5,
+        -0.018_920_898_437_5,
+    ],
+    // Chronological sub-sample 3 (Table 4 column 0: +0.875)
+    [
+        0.001_708_984_375_0,
+        0.010_986_328_125_0,
+        -0.019_653_320_312_5,
+        0.033_203_125_000_0,
+        -0.059_448_242_187_5,
+        0.137_329_101_562_5,
+        0.972_167_968_750_0,
+        -0.102_294_921_875_0,
+        0.047_607_421_875_0,
+        -0.026_611_328_125_0,
+        0.014_892_578_125_0,
+        -0.008_300_781_250_0,
+    ],
+];
+
+/// ITU-R BS.1770-4 Annex 2 4× oversampling 48-tap polyphase FIR true-peak meter.
+///
+/// Uses the official Table 4 coefficients unmodified (response −1.26 dB at 0.45·fs)
+/// and counts inter-sample overs as rising-edge excursion events rather than raw oversampled points.
 struct TruePeakMeter4x {
-    bank: [[f64; 12]; 4],
     hist_l: [f64; 12],
     hist_r: [f64; 12],
     pos: usize,
     peak: f64,
+    in_over_l: bool,
+    in_over_r: bool,
     intersample_overs: u64,
 }
 
 impl TruePeakMeter4x {
     fn new() -> Self {
-        let _ = (&BS1770_4X_COEFFS, &BS1770_48TAP);
-        // Official ITU-R BS.1770-4 Annex 2 Table 4 (4 polyphase branches × 12 taps, unity DC gain):
-        let mut bank: [[f64; 12]; 4] = [
-            // Phase 0
-            [
-                0.001_708_984_375_0,
-                0.010_986_328_125_0,
-                -0.019_653_320_312_5,
-                0.033_203_125_000_0,
-                -0.059_448_242_187_5,
-                0.137_329_101_562_5,
-                0.972_167_968_750_0,
-                -0.102_294_921_875_0,
-                0.047_607_421_875_0,
-                -0.026_611_328_125_0,
-                0.014_892_578_125_0,
-                -0.008_300_781_250_0,
-            ],
-            // Phase 1
-            [
-                -0.029_174_804_687_5,
-                0.029_296_875_000_0,
-                -0.051_757_812_500_0,
-                0.089_111_328_125_0,
-                -0.166_503_906_250_0,
-                0.465_087_890_625_0,
-                0.779_785_156_250_0,
-                -0.200_317_382_812_5,
-                0.101_562_500_000_0,
-                -0.058_227_539_062_5,
-                0.033_081_054_687_5,
-                -0.018_920_898_437_5,
-            ],
-            // Phase 2
-            [
-                -0.018_920_898_437_5,
-                0.033_081_054_687_5,
-                -0.058_227_539_062_5,
-                0.101_562_500_000_0,
-                -0.200_317_382_812_5,
-                0.779_785_156_250_0,
-                0.465_087_890_625_0,
-                -0.166_503_906_250_0,
-                0.089_111_328_125_0,
-                -0.051_757_812_500_0,
-                0.029_296_875_000_0,
-                -0.029_174_804_687_5,
-            ],
-            // Phase 3
-            [
-                -0.008_300_781_250_0,
-                0.014_892_578_125_0,
-                -0.026_611_328_125_0,
-                0.047_607_421_875_0,
-                -0.102_294_921_875_0,
-                0.972_167_968_750_0,
-                0.137_329_101_562_5,
-                -0.059_448_242_187_5,
-                0.033_203_125_000_0,
-                -0.019_653_320_312_5,
-                0.010_986_328_125_0,
-                0.001_708_984_375_0,
-            ],
-        ];
-        // Normalize each phase to exact unity DC gain
-        for coeffs in &mut bank {
-            let sum: f64 = coeffs.iter().sum();
-            if sum.abs() > 1e-12 {
-                for c in coeffs.iter_mut() {
-                    *c /= sum;
-                }
-            }
-        }
         Self {
-            bank,
             hist_l: [0.0; 12],
             hist_r: [0.0; 12],
             pos: 0,
             peak: 0.0,
+            in_over_l: false,
+            in_over_r: false,
             intersample_overs: 0,
         }
     }
@@ -208,7 +118,7 @@ impl TruePeakMeter4x {
         self.hist_r[self.pos] = r;
         self.pos = (self.pos + 1) % 12;
 
-        for coeffs in &self.bank {
+        for coeffs in &BS1770_4X_POLYPHASE {
             let mut acc_l = 0.0;
             let mut acc_r = 0.0;
             let mut idx = self.pos;
@@ -224,13 +134,23 @@ impl TruePeakMeter4x {
             }
             let al = acc_l.abs();
             if al > 1.0 {
-                self.intersample_overs += 1;
+                if !self.in_over_l {
+                    self.intersample_overs += 1;
+                    self.in_over_l = true;
+                }
+            } else {
+                self.in_over_l = false;
             }
             self.peak = self.peak.max(al);
             if !is_mono {
                 let ar = acc_r.abs();
                 if ar > 1.0 {
-                    self.intersample_overs += 1;
+                    if !self.in_over_r {
+                        self.intersample_overs += 1;
+                        self.in_over_r = true;
+                    }
+                } else {
+                    self.in_over_r = false;
                 }
                 self.peak = self.peak.max(ar);
             }
@@ -290,8 +210,17 @@ impl BiquadF64 {
     #[inline]
     fn process(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.s1;
-        self.s1 = self.b1 * x - self.a1 * y + self.s2;
-        self.s2 = self.b2 * x - self.a2 * y;
+        let s1 = self.b1 * x - self.a1 * y + self.s2;
+        let s2 = self.b2 * x - self.a2 * y;
+        // M8: Flush both states together when below 1e-30 so digital silence settles cleanly
+        // to exact 0.0 without subnormal slowdowns or single-state cancellation bounce.
+        if s1.abs() < 1e-30 && s2.abs() < 1e-30 {
+            self.s1 = 0.0;
+            self.s2 = 0.0;
+        } else {
+            self.s1 = s1;
+            self.s2 = s2;
+        }
         y
     }
 }
@@ -299,9 +228,94 @@ impl BiquadF64 {
 /// Number of 0.1 dB amplitude histogram bins from 0 dBFS down to -40 dBFS (400 bins).
 const HIST_BINS: usize = 400;
 
+/// Number of 0.05 dB ceiling flat-run bins covering 0.00 dBFS down to -3.00 dBFS (60 bins).
+const FLAT_CEIL_BINS: usize = 60;
+/// Minimum linear amplitude (-3.0 dBFS) eligible for flat-top ceiling clipping tracking.
+const FLAT_CEIL_MIN_LINEAR: f64 = 0.707_945_784_384_137_9;
+
+/// Per-channel flat-top run tracker (M7) that records `>= 3` consecutive flat samples at
+/// high amplitudes (`>= -3 dBFS`) bucketed in 0.05 dB bins so clipping at 16-in-24 positive
+/// full scale (`0x7FFF00`) or brickwall ceilings (e.g. -0.1 / -0.3 dBFS) is detected cleanly
+/// once the channel's observed peak is known at finalize().
+#[derive(Debug, Clone)]
+struct ChannelFlatRunTracker {
+    tol: f64,
+    anchor: f64,
+    run_len: u32,
+    runs_by_bin: [u32; FLAT_CEIL_BINS],
+    samples_by_bin: [u64; FLAT_CEIL_BINS],
+}
+
+impl ChannelFlatRunTracker {
+    fn new(tol: f64) -> Self {
+        Self {
+            tol,
+            anchor: 0.0,
+            run_len: 0,
+            runs_by_bin: [0; FLAT_CEIL_BINS],
+            samples_by_bin: [0; FLAT_CEIL_BINS],
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, x: f64) {
+        let ax = x.abs();
+        if ax >= FLAT_CEIL_MIN_LINEAR {
+            if self.run_len > 0
+                && (x.is_sign_positive() == self.anchor.is_sign_positive())
+                && (x - self.anchor).abs() <= self.tol
+            {
+                self.run_len += 1;
+                return;
+            }
+            self.flush();
+            self.anchor = x;
+            self.run_len = 1;
+        } else if self.run_len > 0 {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.run_len >= 3 {
+            let db = 20.0 * self.anchor.abs().min(1.0).log10(); // <= 0.0
+            let bin = ((-db) * 20.0).floor() as isize;
+            if bin >= 0 && (bin as usize) < FLAT_CEIL_BINS {
+                let b = bin as usize;
+                self.runs_by_bin[b] = self.runs_by_bin[b].saturating_add(1);
+                self.samples_by_bin[b] = self.samples_by_bin[b].saturating_add(u64::from(self.run_len));
+            }
+        }
+        self.run_len = 0;
+        self.anchor = 0.0;
+    }
+
+    /// Count flat runs within `<= 0.10 dB` of this channel's observed sample peak.
+    fn counts_near_peak(&self, channel_peak_linear: f64) -> (u32, u64) {
+        if channel_peak_linear < FLAT_CEIL_MIN_LINEAR {
+            return (0, 0);
+        }
+        let peak_db = 20.0 * channel_peak_linear.min(1.0).log10();
+        let peak_bin = ((-peak_db) * 20.0)
+            .floor()
+            .clamp(0.0, (FLAT_CEIL_BINS - 1) as f64) as usize;
+        let lo = peak_bin.saturating_sub(1);
+        let hi = (peak_bin + 1).min(FLAT_CEIL_BINS - 1);
+        let mut runs = 0u32;
+        let mut samples = 0u64;
+        for b in lo..=hi {
+            runs = runs.saturating_add(self.runs_by_bin[b]);
+            samples = samples.saturating_add(self.samples_by_bin[b]);
+        }
+        (runs, samples)
+    }
+}
+
 /// Streaming dynamics, loudness, limiter, and clipping analyzer.
 pub struct DynamicsAnalyzer {
     sample_rate: u32,
+    container_bits: u16,
     is_mono: bool,
     total_frames: u64,
 
@@ -342,6 +356,8 @@ pub struct DynamicsAnalyzer {
     blocks_3s: Vec<f64>,
 
     // True peak, sample peak, clipping & limiter histogram
+    sample_peak_l: f64,
+    sample_peak_r: f64,
     sample_peak_linear: f64,
     true_peak_meter: TruePeakMeter4x,
     clip_thresh: f64,
@@ -349,6 +365,16 @@ pub struct DynamicsAnalyzer {
     clip_run_r: u32,
     clipped_runs: u32,
     clipped_run_samples: u64,
+    // Secondary 16-bit full-scale & flat-top trackers for 16-in-24 padded masters (M7)
+    clip_thresh_16: f64,
+    clip_run_l_16: u32,
+    clip_run_r_16: u32,
+    clipped_runs_16: u32,
+    clipped_run_samples_16: u64,
+    flat_l: ChannelFlatRunTracker,
+    flat_r: ChannelFlatRunTracker,
+    flat_l_16: Option<ChannelFlatRunTracker>,
+    flat_r_16: Option<ChannelFlatRunTracker>,
     active_samples: u64,
     amp_hist: [u64; HIST_BINS],
 }
@@ -359,9 +385,13 @@ impl DynamicsAnalyzer {
         let bits = container_bits.clamp(8, 32);
         let lsb = 1.0 / ((1_u64 << (bits - 1)) as f64);
         let clip_thresh = (1.0 - 2.5 * lsb).max(0.99);
+        let lsb_16 = 1.0 / 32_768.0;
+        let clip_thresh_16 = 1.0 - 2.5 * lsb_16;
+        let track_16_secondary = bits > 16;
 
         Self {
             sample_rate: sample_rate.max(8_000),
+            container_bits: bits,
             is_mono,
             total_frames: 0,
             dr_block_frames: (sample_rate.max(8_000) as usize) * 3,
@@ -394,6 +424,8 @@ impl DynamicsAnalyzer {
             recent_hops_30_filled: 0,
             blocks_400ms: Vec::new(),
             blocks_3s: Vec::new(),
+            sample_peak_l: 0.0,
+            sample_peak_r: 0.0,
             sample_peak_linear: 0.0,
             true_peak_meter: TruePeakMeter4x::new(),
             clip_thresh,
@@ -401,6 +433,15 @@ impl DynamicsAnalyzer {
             clip_run_r: 0,
             clipped_runs: 0,
             clipped_run_samples: 0,
+            clip_thresh_16,
+            clip_run_l_16: 0,
+            clip_run_r_16: 0,
+            clipped_runs_16: 0,
+            clipped_run_samples_16: 0,
+            flat_l: ChannelFlatRunTracker::new(2.5 * lsb),
+            flat_r: ChannelFlatRunTracker::new(2.5 * lsb),
+            flat_l_16: track_16_secondary.then(|| ChannelFlatRunTracker::new(2.5 * lsb_16)),
+            flat_r_16: track_16_secondary.then(|| ChannelFlatRunTracker::new(2.5 * lsb_16)),
             active_samples: 0,
             amp_hist: [0u64; HIST_BINS],
         }
@@ -417,8 +458,10 @@ impl DynamicsAnalyzer {
             self.total_frames += 1;
 
             // Sample peak & 4x true peak
+            self.sample_peak_l = self.sample_peak_l.max(al);
             self.sample_peak_linear = self.sample_peak_linear.max(al);
             if !is_mono {
+                self.sample_peak_r = self.sample_peak_r.max(ar);
                 self.sample_peak_linear = self.sample_peak_linear.max(ar);
             }
             self.true_peak_meter.push_sample(l, r, is_mono);
@@ -439,7 +482,7 @@ impl DynamicsAnalyzer {
                 push_hist(ar);
             }
 
-            // Clipping runs (>= 3 consecutive full-scale samples; single channel for mono — M16/Low)
+            // Clipping runs (>= 3 consecutive full-scale samples; single channel for mono)
             if al >= self.clip_thresh {
                 self.clip_run_l += 1;
                 if self.clip_run_l == 3 {
@@ -462,6 +505,44 @@ impl DynamicsAnalyzer {
                     }
                 } else {
                     self.clip_run_r = 0;
+                }
+            }
+
+            // M7: 16-bit full-scale fallback for 16-in-24 padded files + flat-top ceiling trackers
+            self.flat_l.push(l);
+            if !is_mono {
+                self.flat_r.push(r);
+            }
+            if self.container_bits > 16 {
+                if al >= self.clip_thresh_16 {
+                    self.clip_run_l_16 += 1;
+                    if self.clip_run_l_16 == 3 {
+                        self.clipped_runs_16 += 1;
+                        self.clipped_run_samples_16 += 3;
+                    } else if self.clip_run_l_16 > 3 {
+                        self.clipped_run_samples_16 += 1;
+                    }
+                } else {
+                    self.clip_run_l_16 = 0;
+                }
+                if let Some(f16) = &mut self.flat_l_16 {
+                    f16.push(l);
+                }
+                if !is_mono {
+                    if ar >= self.clip_thresh_16 {
+                        self.clip_run_r_16 += 1;
+                        if self.clip_run_r_16 == 3 {
+                            self.clipped_runs_16 += 1;
+                            self.clipped_run_samples_16 += 3;
+                        } else if self.clip_run_r_16 > 3 {
+                            self.clipped_run_samples_16 += 1;
+                        }
+                    } else {
+                        self.clip_run_r_16 = 0;
+                    }
+                    if let Some(f16) = &mut self.flat_r_16 {
+                        f16.push(r);
+                    }
                 }
             }
 
@@ -564,7 +645,16 @@ impl DynamicsAnalyzer {
     }
 
     pub fn finalize(
+        self,
+        metrics: &mut BTreeMap<String, f64>,
+        detections: &mut Vec<DetectionRecord>,
+    ) -> (Option<f64>, Vec<f32>) {
+        self.finalize_with_effective_bits(None, metrics, detections)
+    }
+
+    pub fn finalize_with_effective_bits(
         mut self,
+        effective_bits: Option<u16>,
         metrics: &mut BTreeMap<String, f64>,
         detections: &mut Vec<DetectionRecord>,
     ) -> (Option<f64>, Vec<f32>) {
@@ -575,6 +665,52 @@ impl DynamicsAnalyzer {
         {
             self.flush_1s_block();
         }
+        self.flat_l.flush();
+        if !self.is_mono {
+            self.flat_r.flush();
+        }
+        if let Some(f16) = &mut self.flat_l_16 {
+            f16.flush();
+        }
+        if let Some(f16) = &mut self.flat_r_16 {
+            f16.flush();
+        }
+
+        // M7: Derive clipping runs from effective_bits (catching 16-in-24 padded 0x7FFF00 peaks)
+        // and from flat-top runs at each channel's observed ceiling (catching -0.1 / -0.3 dBFS
+        // brickwall-clipped masters at any bit depth).
+        let use_16bit_lsb =
+            self.container_bits > 16 && effective_bits.is_some_and(|eb| eb > 0 && eb <= 16);
+        let (fs_runs, fs_samples) = if use_16bit_lsb {
+            (self.clipped_runs_16, self.clipped_run_samples_16)
+        } else {
+            (self.clipped_runs, self.clipped_run_samples)
+        };
+        let (flat_runs_l, flat_samples_l) = if use_16bit_lsb {
+            self.flat_l_16
+                .as_ref()
+                .map_or((0, 0), |f| f.counts_near_peak(self.sample_peak_l))
+        } else {
+            self.flat_l.counts_near_peak(self.sample_peak_l)
+        };
+        let (flat_runs_r, flat_samples_r) = if self.is_mono {
+            (0, 0)
+        } else if use_16bit_lsb {
+            self.flat_r_16
+                .as_ref()
+                .map_or((0, 0), |f| f.counts_near_peak(self.sample_peak_r))
+        } else {
+            self.flat_r.counts_near_peak(self.sample_peak_r)
+        };
+        let ceiling_flat_runs = flat_runs_l.saturating_add(flat_runs_r);
+        let ceiling_flat_samples = flat_samples_l.saturating_add(flat_samples_r);
+        let (clipped_runs, clipped_run_samples) = if ceiling_flat_runs > fs_runs
+            || (ceiling_flat_runs == fs_runs && ceiling_flat_samples > fs_samples)
+        {
+            (ceiling_flat_runs, ceiling_flat_samples)
+        } else {
+            (fs_runs, fs_samples)
+        };
 
         let duration_s = (self.total_frames as f64) / (self.sample_rate as f64);
 
@@ -631,7 +767,7 @@ impl DynamicsAnalyzer {
         } else {
             (self.total_frames * 2).max(1) as f64
         };
-        let clipped_pct = 100.0 * (self.clipped_run_samples as f64) / total_samples_counted;
+        let clipped_pct = 100.0 * (clipped_run_samples as f64) / total_samples_counted;
 
         if let Some(v) = dr {
             metrics.insert("dr".into(), v);
@@ -656,8 +792,8 @@ impl DynamicsAnalyzer {
         }
         metrics.insert("sample_peak_dbfs".into(), sample_peak_dbfs);
         metrics.insert("true_peak_dbtp".into(), true_peak_dbtp);
-        metrics.insert("clipped_runs".into(), f64::from(self.clipped_runs));
-        metrics.insert("clipped_samples".into(), self.clipped_run_samples as f64);
+        metrics.insert("clipped_runs".into(), f64::from(clipped_runs));
+        metrics.insert("clipped_samples".into(), clipped_run_samples as f64);
         metrics.insert("clipped_pct".into(), clipped_pct);
         metrics.insert(
             "intersample_overs".into(),
@@ -671,7 +807,7 @@ impl DynamicsAnalyzer {
         } else {
             let dr_v = dr.unwrap();
             let plr_v = plr.unwrap_or(dr_v + 2.0);
-            if dr_v <= 5.0 || (clipped_pct >= 0.5 && self.clipped_runs >= 10) {
+            if dr_v <= 5.0 || (clipped_pct >= 0.5 && clipped_runs >= 10) {
                 ("destroyed", DetectorVerdict::Positive, 0.95)
             } else if dr_v <= 7.0 && (plr_v <= 9.5 || limiter_pct_01db >= 0.1) {
                 ("loudness_war", DetectorVerdict::Positive, 0.88)
@@ -700,14 +836,13 @@ impl DynamicsAnalyzer {
         ));
 
         let clips_per_min = if duration_s > 1.0 {
-            f64::from(self.clipped_runs) / (duration_s / 60.0)
+            f64::from(clipped_runs) / (duration_s / 60.0)
         } else {
             0.0
         };
-        let clip_verdict = if clipped_pct >= 0.02 || (self.clipped_runs >= 10 && clips_per_min >= 5.0)
-        {
+        let clip_verdict = if clipped_pct >= 0.02 || (clipped_runs >= 10 && clips_per_min >= 5.0) {
             DetectorVerdict::Positive
-        } else if self.clipped_runs >= 3 || clipped_pct >= 0.002 {
+        } else if clipped_runs >= 3 || clipped_pct >= 0.002 {
             DetectorVerdict::Inconclusive
         } else {
             DetectorVerdict::Negative
@@ -715,10 +850,10 @@ impl DynamicsAnalyzer {
         detections.push(DetectionRecord::new(
             "clipping",
             clip_verdict,
-            if self.clipped_runs >= 5 { 0.96 } else { 0.85 },
+            if clipped_runs >= 5 { 0.96 } else { 0.85 },
             json!({
-                "clipped_runs": self.clipped_runs,
-                "clipped_samples": self.clipped_run_samples,
+                "clipped_runs": clipped_runs,
+                "clipped_samples": clipped_run_samples,
                 "clipped_pct": clipped_pct,
                 "clips_per_min": clips_per_min,
             }),
@@ -936,5 +1071,133 @@ mod tests {
             "expected 0 dBFS mono 997 Hz sine ~ -3.01 LUFS, got {}",
             mm["lufs_i"]
         );
+    }
+
+    #[test]
+    fn m1_true_peak_meter_is_unbiased_on_0dbfs_sine_and_counts_rising_edges() {
+        let fs = 48_000u32;
+        let n = fs as usize;
+        // 0.1*fs (4.8 kHz) and 0.25*fs (12 kHz) exact 0 dBFS sines must NOT read +0.32..+0.41 dBTP
+        // or falsely trigger Positive intersample_overs (> 0.3 dBTP).
+        for &(freq, max_expected_dbtp) in &[(0.1 * fs as f64, 0.20), (0.25 * fs as f64, 0.10)] {
+            let sine: Vec<f64> = (0..n)
+                .map(|i| (2.0 * PI * freq * (i as f64) / (fs as f64) + PI / 4.0).sin())
+                .collect();
+            let mut a = DynamicsAnalyzer::new(fs, 24, true);
+            a.push_stereo(&sine, &sine);
+            let mut m = BTreeMap::new();
+            let mut d = Vec::new();
+            a.finalize(&mut m, &mut d);
+            let tp = m["true_peak_dbtp"];
+            assert!(
+                tp <= max_expected_dbtp && tp >= -0.25,
+                "0 dBFS sine at {freq} Hz should read within BS.1770-4 tolerance (<= {max_expected_dbtp} dBTP), got {tp:.4} dBTP"
+            );
+            assert_ne!(
+                d.iter().find(|x| x.detector == "intersample_overs").unwrap().verdict,
+                DetectorVerdict::Positive,
+                "pure 0 dBFS sine at {freq} Hz must not falsely trigger Positive intersample_overs"
+            );
+        }
+
+        // Single isolated inter-sample over (2 consecutive +1.0 samples producing a >1.0 peak
+        // across multiple 4x sub-samples) must count as ONE rising-edge event, not 3+ raw points.
+        let mut pulse = vec![0.0; 256];
+        pulse[100] = 0.5;
+        pulse[101] = 1.0;
+        pulse[102] = 1.0;
+        pulse[103] = 0.5;
+        let mut meter = TruePeakMeter4x::new();
+        for &s in &pulse {
+            meter.push_sample(s, s, true);
+        }
+        assert!(
+            meter.peak > 1.05,
+            "isolated [+1, +1] step should produce real inter-sample over (>1.05), got {}",
+            meter.peak
+        );
+        assert_eq!(
+            meter.intersample_overs, 1,
+            "single excursion spanning multiple 4x sub-samples must count as 1 rising-edge event"
+        );
+    }
+
+    #[test]
+    fn m7_clipping_detects_padded_16_in_24_and_minus_03_dbfs_flat_ceiling() {
+        let fs = 44_100u32;
+        let n = fs as usize * 3;
+        let scale24 = 1.0 / ((1u64 << 23) as f64);
+
+        // 1) 16-bit master padded into 24-bit hitting positive full scale 0x7FFF00 (0.9999695):
+        let padded_pos_clip: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs as f64;
+                let raw16 = ((2.0 * PI * 300.0 * t).sin() * 2.5 * 32767.0)
+                    .round()
+                    .clamp(0.0, 32767.0) as i32; // positive-only clips at +32767 << 8
+                ((raw16 << 8) as f64) * scale24
+            })
+            .collect();
+        let mut a1 = DynamicsAnalyzer::new(fs, 24, true);
+        a1.push_stereo(&padded_pos_clip, &padded_pos_clip);
+        let mut m1 = BTreeMap::new();
+        let mut d1 = Vec::new();
+        a1.finalize_with_effective_bits(Some(16), &mut m1, &mut d1);
+        assert_eq!(
+            d1.iter().find(|x| x.detector == "clipping").unwrap().verdict,
+            DetectorVerdict::Positive,
+            "16-in-24 positive full-scale clipping (0x7FFF00) must be detected"
+        );
+
+        // 2) Native 24-bit master hard-clipped at -0.3 dBFS (0.96605):
+        let ceil = 10.0_f64.powf(-0.3 / 20.0);
+        let limited_03: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs as f64;
+                ((2.0 * PI * 300.0 * t).sin() * 2.5).clamp(-ceil, ceil)
+            })
+            .collect();
+        let mut a2 = DynamicsAnalyzer::new(fs, 24, true);
+        a2.push_stereo(&limited_03, &limited_03);
+        let mut m2 = BTreeMap::new();
+        let mut d2 = Vec::new();
+        a2.finalize_with_effective_bits(Some(24), &mut m2, &mut d2);
+        assert_eq!(
+            d2.iter().find(|x| x.detector == "clipping").unwrap().verdict,
+            DetectorVerdict::Positive,
+            "hard-clipped -0.3 dBFS flat-top ceiling must be detected"
+        );
+
+        // 3) Clean unclipped -0.3 dBFS 440 Hz sine must NOT trigger clipping:
+        let clean_sine: Vec<f64> = (0..n)
+            .map(|i| ceil * (2.0 * PI * 440.0 * (i as f64) / (fs as f64)).sin())
+            .collect();
+        let mut a3 = DynamicsAnalyzer::new(fs, 24, true);
+        a3.push_stereo(&clean_sine, &clean_sine);
+        let mut m3 = BTreeMap::new();
+        let mut d3 = Vec::new();
+        a3.finalize_with_effective_bits(Some(24), &mut m3, &mut d3);
+        assert_eq!(
+            d3.iter().find(|x| x.detector == "clipping").unwrap().verdict,
+            DetectorVerdict::Negative
+        );
+        assert_eq!(m3["clipped_runs"], 0.0);
+    }
+
+    #[test]
+    fn m8_biquad_flushes_subnormals_to_zero_during_silence() {
+        let mut shelf = BiquadF64::bs1770_shelf(48_000.0);
+        let mut hp = BiquadF64::bs1770_rlb_hp(48_000.0);
+        let _ = hp.process(shelf.process(1.0));
+        for _ in 0..100_000 {
+            let y = hp.process(shelf.process(0.0));
+            assert!(!y.is_subnormal(), "output must never be subnormal: {y:e}");
+            assert!(!shelf.s1.is_subnormal() && !shelf.s2.is_subnormal());
+            assert!(!hp.s1.is_subnormal() && !hp.s2.is_subnormal());
+        }
+        assert_eq!(shelf.s1, 0.0);
+        assert_eq!(shelf.s2, 0.0);
+        assert_eq!(hp.s1, 0.0);
+        assert_eq!(hp.s2, 0.0);
     }
 }

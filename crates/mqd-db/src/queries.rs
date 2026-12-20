@@ -4,29 +4,96 @@
 //! Database queries, batched transactional upserts, incremental freshness checks,
 //! STREAMINFO MD5 move/retag re-keying, safe stale-record purging, and paged search.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mqd_core::scoring::{DimensionScores, ScoreResult, ScoringInput, ScoringWeights};
 use mqd_core::types::{DetectionRecord, DetectorVerdict, FileIdentity, QualityGrade, TrackAnalysis};
 use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION, RANKING_VERSION};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 
 use crate::Database;
 use crate::models::{
-    DbStatus, FileFreshness, FileRecord, FullFileView, PurgeReport, RecommendationRow, RootRole,
-    RootRow, StoredFingerprint, StoredScore, TrackSearchFilter,
+    DbStatus, FileFreshness, FileRecord, FullFileView, PurgeReport, RecommendationRow,
+    ReportFileEntry, RootRole, RootRow, StoredFingerprint, StoredScore, TrackSearchFilter,
 };
 use crate::schema::DB_SCHEMA_VERSION;
 
 /// Filesystem mtime tolerance (seconds) for incremental skip checks (matches FAT/SMB/NTFS rounding).
 const MTIME_TOLERANCE_SECS: i64 = 2;
 
-/// Safety threshold (H5): refuse automatic missing-file purge if more than 20% of a root's
-/// tracked files disappeared (when >= 10 tracked files) unless `--force` is passed.
+/// Safety threshold (H2 / H5): refuse automatic missing-file purge if more than 20% of a root's
+/// tracked files disappeared (when >= 10 tracked files), or if 100% of tracked files disappeared
+/// (e.g., an empty mountpoint), unless `--force` is passed.
 const MAX_AUTO_PURGE_FRACTION: f64 = 0.20;
 const MIN_FILES_FOR_PURGE_GUARD: usize = 10;
+
+/// Retry delays for transient SQLite `SQLITE_BUSY` / `SQLITE_LOCKED` write contention (M14).
+const BUSY_RETRY_DELAYS_MS: &[u64] = &[100, 250, 500, 1_000, 2_000, 4_000];
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn retry_on_busy<T, F>(mut op: F) -> rusqlite::Result<T>
+where
+    F: FnMut() -> rusqlite::Result<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_sqlite_busy(&err) && attempt < BUSY_RETRY_DELAYS_MS.len() => {
+                std::thread::sleep(Duration::from_millis(BUSY_RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn rel_under_any_prefix(rel: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|pref| {
+        let p_norm = normalize_rel_path(pref);
+        if p_norm.is_empty() {
+            return true;
+        }
+        rel == p_norm || rel.starts_with(&format!("{p_norm}/"))
+    })
+}
+
+/// Shared safety guard for both `scan` auto-purge and `purge --missing` (H2).
+fn check_missing_purge_guard(
+    root_label: &str,
+    missing_count: usize,
+    total_tracked: usize,
+    force: bool,
+) -> Result<(), String> {
+    if force || missing_count == 0 || total_tracked == 0 {
+        return Ok(());
+    }
+    if missing_count == total_tracked {
+        return Err(format!(
+            "refusing to purge all {missing_count}/{total_tracked} tracked files in '{root_label}' \
+(root appears empty or unmounted); verify drive is mounted or re-run with --force"
+        ));
+    }
+    if total_tracked >= MIN_FILES_FOR_PURGE_GUARD
+        && (missing_count as f64) / (total_tracked as f64) > MAX_AUTO_PURGE_FRACTION
+    {
+        return Err(format!(
+            "refusing to purge {missing_count}/{total_tracked} files ({:.1}%) in '{root_label}' \
+(>20% safety guard); verify drive is mounted or re-run with --force",
+            100.0 * (missing_count as f64) / (total_tracked as f64)
+        ));
+    }
+    Ok(())
+}
 
 /// Format a Unix epoch second timestamp as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
 /// Uses Howard Hinnant's exact civil-from-days algorithm (zero external dependencies).
@@ -281,6 +348,8 @@ impl Database {
     }
 
     /// Check whether `(root_id, rel_path)` is already up to date with the current code checksum.
+    /// M16: Rows with `status != 'ok'` (e.g. transient I/O errors) always return `StaleOrMissing`
+    /// so they are automatically retried on the next scan instead of sticking as permanent errors.
     pub fn check_file_freshness(
         &self,
         root_id: i64,
@@ -291,10 +360,10 @@ impl Database {
         code_checksum: &str,
     ) -> rusqlite::Result<FileFreshness> {
         let rel = normalize_rel_path(rel_path);
-        let row: Option<(i64, i64, i64, String, u32, String)> = self
+        let row: Option<(i64, i64, i64, String, u32, String, String)> = self
             .conn
             .query_row(
-                "SELECT id, size, mtime, file_sha256, detector_version, code_checksum
+                "SELECT id, size, mtime, file_sha256, detector_version, code_checksum, status
                  FROM files WHERE root_id = ?1 AND rel_path = ?2",
                 params![root_id, rel],
                 |r| {
@@ -305,16 +374,19 @@ impl Database {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((id, stored_size, stored_mtime, stored_sha, stored_ver, stored_code)) = row else {
+        let Some((id, stored_size, stored_mtime, stored_sha, stored_ver, stored_code, status)) =
+            row
+        else {
             return Ok(FileFreshness::StaleOrMissing);
         };
 
-        if stored_ver != detector_version || stored_code != code_checksum {
+        if status != "ok" || stored_ver != detector_version || stored_code != code_checksum {
             return Ok(FileFreshness::StaleOrMissing);
         }
 
@@ -335,11 +407,13 @@ impl Database {
 
     /// Fast path when a file's mtime changed (or it was touched) but `file_sha256` is identical.
     pub fn update_file_stat(&self, file_id: i64, size: u64, mtime: i64) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "UPDATE files SET size = ?1, mtime = ?2 WHERE id = ?3",
-            params![size as i64, mtime, file_id],
-        )?;
-        Ok(())
+        retry_on_busy(|| {
+            self.conn.execute(
+                "UPDATE files SET size = ?1, mtime = ?2 WHERE id = ?3",
+                params![size as i64, mtime, file_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// Preload the sets of existing fresh `file_sha256` and `streaminfo_md5` values under `root_id`
@@ -384,7 +458,7 @@ impl Database {
         let mut set = HashSet::new();
         let mut stmt = self.conn.prepare(
             "SELECT rel_path FROM files
-             WHERE root_id = ?1 AND detector_version = ?2 AND code_checksum = ?3",
+             WHERE root_id = ?1 AND detector_version = ?2 AND code_checksum = ?3 AND status = 'ok'",
         )?;
         let rows = stmt.query_map(params![root_id, detector_version, code_checksum], |r| {
             r.get::<_, String>(0)
@@ -395,7 +469,7 @@ impl Database {
         Ok(set)
     }
 
-    /// M8: Retag/move fast path.
+    /// M8 + H1: Retag/move fast path (atomic with collision cleanup and `SQLITE_BUSY` retry).
     /// 1. Matches an unmodified moved file by exact `file_sha256`.
     /// 2. Matches a retagged (or retagged + moved) file by unique non-empty `streaminfo_md5` +
     ///    matching duration (`±0.2 s`), refreshing `rel_path`, `size`, `mtime`, `file_sha256`,
@@ -417,22 +491,25 @@ impl Database {
 
         // 1. Exact file_sha256 move match
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, rel_path FROM files
-                 WHERE root_id = ?1 AND file_sha256 = ?2
-                   AND detector_version = ?3 AND code_checksum = ?4",
-            )?;
-            let candidates: Vec<(i64, String)> = stmt
-                .query_map(
-                    params![
-                        root_id,
-                        identity.file_sha256,
-                        detector_version,
-                        code_checksum
-                    ],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let candidates: Vec<(i64, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, rel_path FROM files
+                     WHERE root_id = ?1 AND file_sha256 = ?2
+                       AND detector_version = ?3 AND code_checksum = ?4",
+                )?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            root_id,
+                            identity.file_sha256,
+                            detector_version,
+                            code_checksum
+                        ],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
 
             let unreferenced: Vec<(i64, String)> = candidates
                 .into_iter()
@@ -441,10 +518,23 @@ impl Database {
 
             if unreferenced.len() == 1 {
                 let id = unreferenced[0].0;
-                self.conn.execute(
-                    "UPDATE files SET rel_path = ?1, size = ?2, mtime = ?3 WHERE id = ?4",
-                    params![new_rel, identity.size as i64, identity.mtime, id],
-                )?;
+                retry_on_busy(|| {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    // H1: If another row already occupies `(root_id, new_rel)` (e.g. overwritten file),
+                    // delete that superseded target row inside the same transaction before renaming.
+                    tx.execute(
+                        "DELETE FROM files WHERE root_id = ?1 AND rel_path = ?2 AND id != ?3",
+                        params![root_id, new_rel, id],
+                    )?;
+                    tx.execute(
+                        "UPDATE files SET rel_path = ?1, size = ?2, mtime = ?3 WHERE id = ?4",
+                        params![new_rel, identity.size as i64, identity.mtime, id],
+                    )?;
+                    tx.commit()?;
+                    Ok(())
+                })?;
                 return Ok(Some(id));
             }
         }
@@ -480,31 +570,40 @@ impl Database {
 
                 if matching.len() == 1 {
                     let id = matching[0];
-                    let tx = self
-                        .conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    tx.execute(
-                        "UPDATE files
-                         SET rel_path = ?1, size = ?2, mtime = ?3, file_sha256 = ?4, head_hash = ?5
-                         WHERE id = ?6",
-                        params![
-                            new_rel,
-                            identity.size as i64,
-                            identity.mtime,
-                            identity.file_sha256,
-                            identity.head_hash,
-                            id
-                        ],
-                    )?;
-                    if let Some(tags) = refreshed_tags {
-                        tx.execute("DELETE FROM tags WHERE file_id = ?1", params![id])?;
-                        let mut ins =
-                            tx.prepare("INSERT INTO tags (file_id, key, value) VALUES (?1, ?2, ?3)")?;
-                        for (k, v) in tags {
-                            ins.execute(params![id, k, v])?;
+                    retry_on_busy(|| {
+                        let tx = self
+                            .conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        // H1: Delete any superseded row at `(root_id, new_rel)` so UPDATE never hits UNIQUE conflict.
+                        tx.execute(
+                            "DELETE FROM files WHERE root_id = ?1 AND rel_path = ?2 AND id != ?3",
+                            params![root_id, new_rel, id],
+                        )?;
+                        tx.execute(
+                            "UPDATE files
+                             SET rel_path = ?1, size = ?2, mtime = ?3, file_sha256 = ?4, head_hash = ?5
+                             WHERE id = ?6",
+                            params![
+                                new_rel,
+                                identity.size as i64,
+                                identity.mtime,
+                                identity.file_sha256,
+                                identity.head_hash,
+                                id
+                            ],
+                        )?;
+                        if let Some(tags) = refreshed_tags {
+                            tx.execute("DELETE FROM tags WHERE file_id = ?1", params![id])?;
+                            let mut ins = tx.prepare(
+                                "INSERT INTO tags (file_id, key, value) VALUES (?1, ?2, ?3)",
+                            )?;
+                            for (k, v) in tags {
+                                ins.execute(params![id, k, v])?;
+                            }
                         }
-                    }
-                    tx.commit()?;
+                        tx.commit()?;
+                        Ok(())
+                    })?;
                     return Ok(Some(id));
                 }
             }
@@ -513,7 +612,7 @@ impl Database {
         Ok(None)
     }
 
-    /// Store a batch of analyzed/failed files inside a single `BEGIN IMMEDIATE` transaction (H1).
+    /// Store a batch of analyzed/failed files inside a single `BEGIN IMMEDIATE` transaction (H1 + M14).
     pub fn upsert_track_batch(
         &mut self,
         root_id: i64,
@@ -526,69 +625,71 @@ impl Database {
             return Ok(Vec::new());
         }
         let (analyzed_at, analyzed_at_epoch) = now_utc_rfc3339_and_epoch();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut ids = Vec::with_capacity(items.len());
+        retry_on_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut ids = Vec::with_capacity(items.len());
 
-        for item in items {
-            match item {
-                BatchWriteItem::Analyzed {
-                    rel_path,
-                    identity,
-                    analysis,
-                    fingerprint,
-                    score,
-                } => {
-                    let fp_ref = fingerprint
-                        .as_ref()
-                        .map(|(algo, data)| (algo.as_str(), data.as_slice()));
-                    let file_id = insert_analyzed_in_tx(
-                        &tx,
-                        root_id,
+            for item in items {
+                match item {
+                    BatchWriteItem::Analyzed {
                         rel_path,
                         identity,
                         analysis,
-                        fp_ref,
-                        run_id,
-                        detector_version,
-                        code_checksum,
-                        &analyzed_at,
-                        analyzed_at_epoch,
-                    )?;
-                    if let Some((rank_ver, w_hash, sc)) = score {
-                        insert_score_in_tx(&tx, file_id, *rank_ver, w_hash, sc, &analyzed_at)?;
+                        fingerprint,
+                        score,
+                    } => {
+                        let fp_ref = fingerprint
+                            .as_ref()
+                            .map(|(algo, data)| (algo.as_str(), data.as_slice()));
+                        let file_id = insert_analyzed_in_tx(
+                            &tx,
+                            root_id,
+                            rel_path,
+                            identity,
+                            analysis,
+                            fp_ref,
+                            run_id,
+                            detector_version,
+                            code_checksum,
+                            &analyzed_at,
+                            analyzed_at_epoch,
+                        )?;
+                        if let Some((rank_ver, w_hash, sc)) = score {
+                            insert_score_in_tx(&tx, file_id, *rank_ver, w_hash, sc, &analyzed_at)?;
+                        }
+                        ids.push(file_id);
                     }
-                    ids.push(file_id);
-                }
-                BatchWriteItem::Failed {
-                    rel_path,
-                    identity,
-                    error_message,
-                    score,
-                } => {
-                    let file_id = insert_failed_in_tx(
-                        &tx,
-                        root_id,
+                    BatchWriteItem::Failed {
                         rel_path,
                         identity,
                         error_message,
-                        run_id,
-                        detector_version,
-                        code_checksum,
-                        &analyzed_at,
-                        analyzed_at_epoch,
-                    )?;
-                    if let Some((rank_ver, w_hash, sc)) = score {
-                        insert_score_in_tx(&tx, file_id, *rank_ver, w_hash, sc, &analyzed_at)?;
+                        score,
+                    } => {
+                        let file_id = insert_failed_in_tx(
+                            &tx,
+                            root_id,
+                            rel_path,
+                            identity,
+                            error_message,
+                            run_id,
+                            detector_version,
+                            code_checksum,
+                            &analyzed_at,
+                            analyzed_at_epoch,
+                        )?;
+                        if let Some((rank_ver, w_hash, sc)) = score {
+                            insert_score_in_tx(&tx, file_id, *rank_ver, w_hash, sc, &analyzed_at)?;
+                        }
+                        ids.push(file_id);
                     }
-                    ids.push(file_id);
                 }
             }
-        }
 
-        tx.commit()?;
-        Ok(ids)
+            tx.commit()?;
+            Ok(ids)
+        })
     }
 
     /// Store a single track analysis atomically (convenience wrapper).
@@ -657,20 +758,42 @@ impl Database {
         Ok(file_id)
     }
 
-    /// M1: Purge stale-code records ONLY within `root_id` (used automatically during `scan`).
-    pub fn purge_stale_code_in_root(
+    /// M1 + M20: Purge stale-code records ONLY within `root_id`, preserving any rows under
+    /// `protected_prefixes` (unreadable, excluded, or symlinked subtrees).
+    pub fn purge_stale_code_in_root_protected(
         &mut self,
         root_id: i64,
         detector_version: u32,
         code_checksum: &str,
+        protected_prefixes: &[String],
         dry_run: bool,
     ) -> rusqlite::Result<PurgeReport> {
-        let stale_code_files: usize = self.conn.query_row(
-            "SELECT COUNT(*) FROM files
-             WHERE root_id = ?1 AND (detector_version != ?2 OR code_checksum != ?3)",
-            params![root_id, detector_version, code_checksum],
-            |r| r.get::<_, i64>(0),
-        )? as usize;
+        if protected_prefixes.iter().any(|p| p.is_empty()) {
+            return Ok(PurgeReport {
+                dry_run,
+                ..Default::default()
+            });
+        }
+
+        let stale_rows: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, rel_path FROM files
+                 WHERE root_id = ?1 AND (detector_version != ?2 OR code_checksum != ?3)",
+            )?;
+            let rows = stmt
+                .query_map(params![root_id, detector_version, code_checksum], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let stale_ids: Vec<i64> = stale_rows
+            .into_iter()
+            .filter(|(_, rel)| !rel_under_any_prefix(rel, protected_prefixes))
+            .map(|(id, _)| id)
+            .collect();
+        let stale_code_files = stale_ids.len();
 
         let stale_scores: usize = self.conn.query_row(
             "SELECT COUNT(*) FROM scores
@@ -688,36 +811,35 @@ impl Database {
 
         let mut orphaned_recordings = 0usize;
         if !dry_run && (stale_code_files > 0 || stale_scores > 0 || stale_recs > 0) {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if stale_code_files > 0 {
-                tx.execute(
-                    "DELETE FROM files
-                     WHERE root_id = ?1 AND (detector_version != ?2 OR code_checksum != ?3)",
-                    params![root_id, detector_version, code_checksum],
+            retry_on_busy(|| {
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for id in &stale_ids {
+                    tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
+                }
+                if stale_scores > 0 {
+                    tx.execute(
+                        "DELETE FROM scores
+                         WHERE ranking_version != ?1
+                           AND file_id IN (SELECT id FROM files WHERE root_id = ?2)",
+                        params![RANKING_VERSION, root_id],
+                    )?;
+                }
+                if stale_recs > 0 {
+                    tx.execute(
+                        "DELETE FROM recommendations WHERE ranking_version != ?1",
+                        params![RANKING_VERSION],
+                    )?;
+                }
+                orphaned_recordings = tx.execute(
+                    "DELETE FROM recordings
+                     WHERE id NOT IN (SELECT DISTINCT recording_id FROM recording_members)",
+                    [],
                 )?;
-            }
-            if stale_scores > 0 {
-                tx.execute(
-                    "DELETE FROM scores
-                     WHERE ranking_version != ?1
-                       AND file_id IN (SELECT id FROM files WHERE root_id = ?2)",
-                    params![RANKING_VERSION, root_id],
-                )?;
-            }
-            if stale_recs > 0 {
-                tx.execute(
-                    "DELETE FROM recommendations WHERE ranking_version != ?1",
-                    params![RANKING_VERSION],
-                )?;
-            }
-            orphaned_recordings = tx.execute(
-                "DELETE FROM recordings
-                 WHERE id NOT IN (SELECT DISTINCT recording_id FROM recording_members)",
-                [],
-            )?;
-            tx.commit()?;
+                tx.commit()?;
+                Ok(())
+            })?;
         }
 
         Ok(PurgeReport {
@@ -731,6 +853,23 @@ impl Database {
             total_files_removed: stale_code_files,
             skipped_roots: Vec::new(),
         })
+    }
+
+    /// M1: Purge stale-code records ONLY within `root_id`.
+    pub fn purge_stale_code_in_root(
+        &mut self,
+        root_id: i64,
+        detector_version: u32,
+        code_checksum: &str,
+        dry_run: bool,
+    ) -> rusqlite::Result<PurgeReport> {
+        self.purge_stale_code_in_root_protected(
+            root_id,
+            detector_version,
+            code_checksum,
+            &[],
+            dry_run,
+        )
     }
 
     /// Global stale-code purge across all roots (used by explicit `mqa-detector purge --stale-code`).
@@ -802,21 +941,22 @@ impl Database {
         })
     }
 
-    /// H5: Safely purge DB rows under `root_id` absent from `present_rel_paths`:
-    /// - Skips any file under a directory prefix that failed `read_dir` (`failed_prefixes`).
-    /// - Refuses to purge if `> 20%` of tracked files (when `>= 10` tracked) would be deleted
-    ///   unless `force == true`.
-    /// - Executes deletions inside one `TransactionBehavior::Immediate` transaction.
+    /// H2 + H5 + M12: Safely purge DB rows under `root_id` absent from `present_rel_paths`:
+    /// - Skips any file under a directory prefix that failed I/O, was excluded via `--exclude-dir`,
+    ///   or was a skipped symlink (`protected_prefixes`).
+    /// - Refuses to purge if 100% of tracked files disappeared (empty/unmounted root) OR if `> 20%`
+    ///   of tracked files (when `>= 10` tracked) would be deleted, unless `force == true`.
+    /// - Executes deletions inside one `TransactionBehavior::Immediate` transaction with BUSY retry.
     pub fn purge_missing_in_root_safe(
         &mut self,
         root_id: i64,
         present_rel_paths: &HashSet<String>,
-        failed_prefixes: &[String],
+        protected_prefixes: &[String],
         force: bool,
         dry_run: bool,
     ) -> Result<usize, String> {
-        // If the root directory itself failed to list (`""` in failed_prefixes), skip purge entirely.
-        if failed_prefixes.iter().any(|p| p.is_empty()) {
+        // If the root directory itself failed to list (`""` in protected_prefixes), skip purge entirely.
+        if protected_prefixes.iter().any(|p| p.is_empty()) {
             return Ok(0);
         }
 
@@ -837,54 +977,42 @@ impl Database {
         let missing_ids: Vec<i64> = rows
             .into_iter()
             .filter(|(_, rel)| {
-                if present_rel_paths.contains(rel) {
-                    return false;
-                }
-                // Protect any file living under a subtree that had a read_dir error
-                !failed_prefixes.iter().any(|pref| {
-                    let p_norm = normalize_rel_path(pref);
-                    !p_norm.is_empty()
-                        && (rel == &p_norm || rel.starts_with(&format!("{p_norm}/")))
-                })
+                !present_rel_paths.contains(rel) && !rel_under_any_prefix(rel, protected_prefixes)
             })
             .map(|(id, _)| id)
             .collect();
 
-        if !force
-            && total_tracked >= MIN_FILES_FOR_PURGE_GUARD
-            && (missing_ids.len() as f64) / (total_tracked as f64) > MAX_AUTO_PURGE_FRACTION
-        {
-            return Err(format!(
-                "refusing to auto-purge {}/{} files ({:.1}%) in root_id={root_id} (>20% safety guard); verify drive is mounted or re-run with --force",
-                missing_ids.len(),
-                total_tracked,
-                100.0 * (missing_ids.len() as f64) / (total_tracked as f64)
-            ));
-        }
+        check_missing_purge_guard(
+            &format!("root_id={root_id}"),
+            missing_ids.len(),
+            total_tracked,
+            force,
+        )?;
 
         if !dry_run && !missing_ids.is_empty() {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| format!("{e}"))?;
-            for id in &missing_ids {
-                tx.execute("DELETE FROM files WHERE id = ?1", params![id])
-                    .map_err(|e| format!("{e}"))?;
-            }
-            tx.execute(
-                "DELETE FROM recordings
-                 WHERE id NOT IN (SELECT DISTINCT recording_id FROM recording_members)",
-                [],
-            )
+            retry_on_busy(|| {
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for id in &missing_ids {
+                    tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
+                }
+                tx.execute(
+                    "DELETE FROM recordings
+                     WHERE id NOT IN (SELECT DISTINCT recording_id FROM recording_members)",
+                    [],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
             .map_err(|e| format!("{e}"))?;
-            tx.commit().map_err(|e| format!("{e}"))?;
         }
         Ok(missing_ids.len())
     }
 
-    /// H6: Check tracked files against disk using `try_exists()`, skipping any root whose own
-    /// directory is unmounted or inaccessible (never wiping an unplugged external drive!).
-    pub fn purge_missing_on_disk(&mut self, dry_run: bool) -> Result<(usize, Vec<String>), String> {
+    /// Shared helper collecting missing file IDs across all accessible roots while applying the H2
+    /// empty-mountpoint and >20% safety guard.
+    fn collect_missing_ids_on_disk(&self, force: bool) -> Result<(Vec<i64>, Vec<String>), String> {
         let roots = self.list_roots().map_err(|e| format!("{e}"))?;
         let mut skipped_roots = Vec::new();
         let mut missing_ids = Vec::new();
@@ -897,6 +1025,11 @@ impl Database {
                     skipped_roots.push(root.path);
                     continue;
                 }
+            }
+            // If `read_dir` itself fails (e.g., permission denied / stale NFS mount), skip cleanly.
+            if std::fs::read_dir(root_path).is_err() {
+                skipped_roots.push(root.path);
+                continue;
             }
 
             let rows: Vec<(i64, String)> = {
@@ -912,33 +1045,160 @@ impl Database {
                     .map_err(|e| format!("{e}"))?
             };
 
+            let total_tracked = rows.len();
+            let mut root_missing = Vec::new();
             for (id, rel) in rows {
                 let full = root_path.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
                 if matches!(full.try_exists(), Ok(false)) {
-                    missing_ids.push(id);
+                    root_missing.push(id);
                 }
             }
+
+            // H2: Share the exact empty-mountpoint (100% missing) and >20% missing safety guard.
+            check_missing_purge_guard(&root.path, root_missing.len(), total_tracked, force)?;
+            missing_ids.extend(root_missing);
         }
 
+        Ok((missing_ids, skipped_roots))
+    }
+
+    /// H2 + H6: Check tracked files against disk using `try_exists()`, skipping any root whose own
+    /// directory is unmounted or unreadable, and applying the shared empty-mountpoint & >20% guard
+    /// unless `force == true`.
+    pub fn purge_missing_on_disk(
+        &mut self,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<(usize, Vec<String>), String> {
+        let (missing_ids, skipped_roots) = self.collect_missing_ids_on_disk(force)?;
+
         if !dry_run && !missing_ids.is_empty() {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| format!("{e}"))?;
-            for id in &missing_ids {
-                tx.execute("DELETE FROM files WHERE id = ?1", params![id])
-                    .map_err(|e| format!("{e}"))?;
-            }
-            tx.execute(
-                "DELETE FROM recordings
-                 WHERE id NOT IN (SELECT DISTINCT recording_id FROM recording_members)",
-                [],
-            )
+            retry_on_busy(|| {
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for id in &missing_ids {
+                    tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
+                }
+                tx.execute(
+                    "DELETE FROM recordings
+                     WHERE id NOT IN (SELECT DISTINCT recording_id FROM recording_members)",
+                    [],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
             .map_err(|e| format!("{e}"))?;
-            tx.commit().map_err(|e| format!("{e}"))?;
         }
 
         Ok((missing_ids.len(), skipped_roots))
+    }
+
+    /// Combined multi-criterion purge that deduplicates `total_files_removed` during `--dry-run`
+    /// so files matching multiple criteria (e.g., both stale-code and expired) are never double-counted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn purge_combined(
+        &mut self,
+        stale_code: bool,
+        missing: bool,
+        older_than_secs: Option<i64>,
+        detector_version: u32,
+        code_checksum: &str,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<PurgeReport, String> {
+        let mut report = PurgeReport {
+            dry_run,
+            ..Default::default()
+        };
+
+        if dry_run {
+            let mut union_ids: HashSet<i64> = HashSet::new();
+            if stale_code {
+                let stale_ids: Vec<i64> = {
+                    let mut stmt = self
+                        .conn
+                        .prepare(
+                            "SELECT id FROM files WHERE detector_version != ?1 OR code_checksum != ?2",
+                        )
+                        .map_err(|e| format!("purge stale code failed: {e}"))?;
+                    let rows = stmt
+                        .query_map(params![detector_version, code_checksum], |r| r.get(0))
+                        .map_err(|e| format!("purge stale code failed: {e}"))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| format!("purge stale code failed: {e}"))?
+                };
+                report.stale_code_files = stale_ids.len();
+                union_ids.extend(stale_ids);
+
+                report.stale_scores = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM scores WHERE ranking_version != ?1",
+                        params![RANKING_VERSION],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| format!("purge stale code failed: {e}"))?
+                    as usize;
+                report.stale_recommendations = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM recommendations WHERE ranking_version != ?1",
+                        params![RANKING_VERSION],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| format!("purge stale code failed: {e}"))?
+                    as usize;
+            }
+            if missing {
+                let (missing_ids, skipped_roots) = self.collect_missing_ids_on_disk(force)?;
+                report.missing_files = missing_ids.len();
+                report.skipped_roots = skipped_roots;
+                union_ids.extend(missing_ids);
+            }
+            if let Some(secs) = older_than_secs {
+                let (_, now_epoch) = now_utc_rfc3339_and_epoch();
+                let cutoff = now_epoch - secs.max(0);
+                let expired_ids: Vec<i64> = {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id FROM files WHERE analyzed_at_epoch < ?1")
+                        .map_err(|e| format!("purge older-than failed: {e}"))?;
+                    let rows = stmt
+                        .query_map(params![cutoff], |r| r.get(0))
+                        .map_err(|e| format!("purge older-than failed: {e}"))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| format!("purge older-than failed: {e}"))?
+                };
+                report.expired_files = expired_ids.len();
+                union_ids.extend(expired_ids);
+            }
+            report.total_files_removed = union_ids.len();
+            return Ok(report);
+        }
+
+        if stale_code {
+            let r = self
+                .purge_stale_code_records(detector_version, code_checksum, false)
+                .map_err(|e| format!("purge stale code failed: {e}"))?;
+            report.stale_code_files = r.stale_code_files;
+            report.stale_scores = r.stale_scores;
+            report.stale_recommendations = r.stale_recommendations;
+            report.orphaned_recordings += r.orphaned_recordings;
+        }
+        if missing {
+            let (removed_missing, skipped_roots) = self.purge_missing_on_disk(force, false)?;
+            report.missing_files = removed_missing;
+            report.skipped_roots = skipped_roots;
+        }
+        if let Some(secs) = older_than_secs {
+            report.expired_files = self
+                .purge_older_than(secs, false)
+                .map_err(|e| format!("purge older-than failed: {e}"))?;
+        }
+        report.total_files_removed =
+            report.stale_code_files + report.missing_files + report.expired_files;
+        Ok(report)
     }
 
     /// Purge all file records analyzed more than `max_age_secs` seconds ago.
@@ -1282,7 +1542,174 @@ impl Database {
         }
     }
 
-    /// Paginated filtered track search for `mqd-mcp` and CLI queries.
+    /// M19: Batch-hydrate `tags`, `metrics`, `detections`, and `scores` for `files` in 4 chunked
+    /// SQL `IN (...)` queries per chunk (never loading `fingerprints` blobs).
+    pub fn load_light_views_for_files(
+        &self,
+        files: Vec<FileRecord>,
+        ranking_version: u32,
+    ) -> rusqlite::Result<Vec<FullFileView>> {
+        const CHUNK_SIZE: usize = 400;
+
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let n = files.len();
+        let mut idx_by_id: HashMap<i64, usize> = HashMap::with_capacity(n);
+        for (i, f) in files.iter().enumerate() {
+            idx_by_id.insert(f.id, i);
+        }
+
+        let mut tags_vec: Vec<Vec<(String, String)>> = vec![Vec::new(); n];
+        let mut metrics_vec: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); n];
+        let mut detections_vec: Vec<Vec<DetectionRecord>> = vec![Vec::new(); n];
+        let mut scores_vec: Vec<Option<StoredScore>> = vec![None; n];
+
+        let all_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+        for chunk in all_ids.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            // 1. tags
+            {
+                let sql = format!(
+                    "SELECT file_id, key, value FROM tags WHERE file_id IN ({placeholders}) ORDER BY file_id, rowid"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (fid, k, v) = row?;
+                    if let Some(&idx) = idx_by_id.get(&fid) {
+                        tags_vec[idx].push((k, v));
+                    }
+                }
+            }
+
+            // 2. metrics
+            {
+                let sql = format!(
+                    "SELECT file_id, name, value FROM metrics WHERE file_id IN ({placeholders})"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (fid, name, val) = row?;
+                    if let Some(&idx) = idx_by_id.get(&fid) {
+                        metrics_vec[idx].insert(name, val);
+                    }
+                }
+            }
+
+            // 3. detections
+            {
+                let sql = format!(
+                    "SELECT file_id, detector, verdict, confidence, detail_json
+                     FROM detections WHERE file_id IN ({placeholders}) ORDER BY file_id, detector"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+                    let fid: i64 = r.get(0)?;
+                    let det: String = r.get(1)?;
+                    let verd: String = r.get(2)?;
+                    let conf: f64 = r.get(3)?;
+                    let detail_str: String = r.get(4)?;
+                    let detail =
+                        serde_json::from_str(&detail_str).unwrap_or(serde_json::Value::Null);
+                    Ok((
+                        fid,
+                        DetectionRecord {
+                            detector: det,
+                            verdict: DetectorVerdict::from_str_lossy(&verd),
+                            confidence: conf,
+                            detail,
+                        },
+                    ))
+                })?;
+                for row in rows {
+                    let (fid, rec) = row?;
+                    if let Some(&idx) = idx_by_id.get(&fid) {
+                        detections_vec[idx].push(rec);
+                    }
+                }
+            }
+
+            // 4. scores
+            {
+                let sql = format!(
+                    "SELECT file_id, ranking_version, weights_hash, score, grade, hard_gate,
+                            dims_json, explanation, computed_at
+                     FROM scores WHERE ranking_version = ? AND file_id IN ({placeholders})"
+                );
+                let mut bind: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+                bind.push(SqlValue::Integer(i64::from(ranking_version)));
+                bind.extend(chunk.iter().copied().map(SqlValue::Integer));
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(bind), |r| {
+                    let grade_s: String = r.get(4)?;
+                    let dims_s: String = r.get(6)?;
+                    let dims: DimensionScores =
+                        serde_json::from_str(&dims_s).unwrap_or(DimensionScores {
+                            source_authenticity: 0.0,
+                            dynamics: 0.0,
+                            mastering_defects: 0.0,
+                            channel_authenticity: 0.0,
+                            resolution: 0.0,
+                        });
+                    Ok(StoredScore {
+                        file_id: r.get(0)?,
+                        ranking_version: r.get(1)?,
+                        weights_hash: r.get(2)?,
+                        score: r.get(3)?,
+                        grade: QualityGrade::from_str_lossy(&grade_s),
+                        hard_gate: r.get(5)?,
+                        dims,
+                        explanation: r.get(7)?,
+                        computed_at: r.get(8)?,
+                    })
+                })?;
+                for row in rows {
+                    let sc = row?;
+                    if let Some(&idx) = idx_by_id.get(&sc.file_id) {
+                        scores_vec[idx] = Some(sc);
+                    }
+                }
+            }
+        }
+
+        let views = files
+            .into_iter()
+            .zip(tags_vec)
+            .zip(metrics_vec)
+            .zip(detections_vec)
+            .zip(scores_vec)
+            .map(|((((file, tags), metrics), detections), score)| FullFileView {
+                file,
+                tags,
+                metrics,
+                detections,
+                score,
+                fingerprint: None,
+            })
+            .collect();
+        Ok(views)
+    }
+
+    /// M19: SQL-filtered, SQL-paginated track search for `mqd-mcp` and CLI queries.
+    /// Hydrates only the returned page via `load_light_views_for_files` (never loads fingerprints).
     pub fn search_tracks_paged(
         &self,
         filter: &TrackSearchFilter,
@@ -1290,102 +1717,301 @@ impl Database {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<FullFileView>, usize), String> {
-        let all = match filter.role {
-            Some(r) => self.list_files_by_role(r),
-            None => self.list_all_files(),
-        }
-        .map_err(|e| format!("{e}"))?;
+        let mut where_sql = String::from(
+            "FROM files f
+             JOIN roots r ON r.id = f.root_id
+             LEFT JOIN scores s ON s.file_id = f.id AND s.ranking_version = ?
+             WHERE 1=1",
+        );
+        let mut bind: Vec<SqlValue> = vec![SqlValue::Integer(i64::from(ranking_version))];
 
-        let mut matched: Vec<FullFileView> = Vec::new();
-        let path_sub = filter
+        if let Some(role) = filter.role {
+            where_sql.push_str(" AND r.role = ?");
+            bind.push(SqlValue::Text(role.as_str().to_string()));
+        }
+        if let Some(sub) = filter
             .path_contains
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        let text_q = filter
+            .filter(|s| !s.is_empty())
+        {
+            where_sql.push_str(" AND instr(lower(f.rel_path), ?) > 0");
+            bind.push(SqlValue::Text(sub));
+        }
+        if let Some(q) = filter
             .query
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        let grade_q = filter
+            .filter(|s| !s.is_empty())
+        {
+            where_sql.push_str(
+                " AND (instr(lower(f.rel_path), ?) > 0 OR EXISTS (
+                    SELECT 1 FROM tags t
+                    WHERE t.file_id = f.id
+                      AND t.key IN ('ARTIST', 'ALBUMARTIST', 'ALBUM', 'TITLE')
+                      AND instr(lower(t.value), ?) > 0
+                ))",
+            );
+            bind.push(SqlValue::Text(q.clone()));
+            bind.push(SqlValue::Text(q));
+        }
+        if let Some(g) = filter
             .grade
             .as_deref()
             .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty());
-        let det_q = filter
+            .filter(|s| !s.is_empty())
+        {
+            where_sql.push_str(" AND s.grade = ?");
+            bind.push(SqlValue::Text(g));
+        }
+        if let Some(min_s) = filter.min_score {
+            where_sql.push_str(" AND s.score >= ?");
+            bind.push(SqlValue::Real(min_s));
+        }
+        if let Some(max_s) = filter.max_score {
+            where_sql.push_str(" AND s.score <= ?");
+            bind.push(SqlValue::Real(max_s));
+        }
+        if let Some(det) = filter
             .detector
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        let verd_q = filter
-            .verdict
-            .as_deref()
-            .map(DetectorVerdict::from_str_lossy)
-            .unwrap_or(DetectorVerdict::Positive);
-
-        for f in all {
-            if let Some(sub) = &path_sub {
-                if !f.rel_path.to_ascii_lowercase().contains(sub) {
-                    continue;
-                }
-            }
-            let view = self
-                .load_full_view(f, ranking_version)
-                .map_err(|e| format!("{e}"))?;
-
-            if let Some(q) = &text_q {
-                let in_path = view.file.rel_path.to_ascii_lowercase().contains(q);
-                let in_tags = view.tags.iter().any(|(k, v)| {
-                    matches!(k.as_str(), "ARTIST" | "ALBUMARTIST" | "ALBUM" | "TITLE")
-                        && v.to_ascii_lowercase().contains(q)
-                });
-                if !in_path && !in_tags {
-                    continue;
-                }
-            }
-
-            if let Some(g) = &grade_q {
-                let cur = view
-                    .score
-                    .as_ref()
-                    .map(|s| s.grade.as_str())
-                    .unwrap_or("");
-                if cur != g {
-                    continue;
-                }
-            }
-
-            if let Some(min_s) = filter.min_score {
-                if view.score.as_ref().is_none_or(|s| s.score < min_s) {
-                    continue;
-                }
-            }
-            if let Some(max_s) = filter.max_score {
-                if view.score.as_ref().is_none_or(|s| s.score > max_s) {
-                    continue;
-                }
-            }
-
-            if let Some(det) = &det_q {
-                let hit = view
-                    .detections
-                    .iter()
-                    .any(|d| d.detector.eq_ignore_ascii_case(det) && d.verdict == verd_q);
-                if !hit {
-                    continue;
-                }
-            }
-
-            matched.push(view);
+            .filter(|s| !s.is_empty())
+        {
+            let verd = filter
+                .verdict
+                .as_deref()
+                .map(DetectorVerdict::from_str_lossy)
+                .unwrap_or(DetectorVerdict::Positive)
+                .as_str()
+                .to_string();
+            where_sql.push_str(
+                " AND EXISTS (
+                    SELECT 1 FROM detections d
+                    WHERE d.file_id = f.id AND lower(d.detector) = ? AND d.verdict = ?
+                )",
+            );
+            bind.push(SqlValue::Text(det));
+            bind.push(SqlValue::Text(verd));
         }
 
-        let total = matched.len();
-        let page = matched
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect();
-        Ok((page, total))
+        let count_sql = format!("SELECT COUNT(*) {where_sql}");
+        let total: usize = self
+            .conn
+            .query_row(&count_sql, params_from_iter(bind.iter().cloned()), |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(|e| format!("{e}"))? as usize;
+
+        if total == 0 || limit == 0 || offset >= total {
+            return Ok((Vec::new(), total));
+        }
+
+        let page_sql = format!(
+            "SELECT f.id, f.root_id, r.path, r.role, f.rel_path, f.size, f.mtime, f.file_created_at,
+                    f.file_sha256, f.streaminfo_md5, f.audio_md5, f.head_hash,
+                    f.channels, f.channel_mask, f.sample_rate, f.bits_per_sample,
+                    f.total_samples, f.duration_s, f.analyzed_at, f.analyzed_at_epoch,
+                    f.detector_version, f.code_checksum, f.status, f.error_message
+             {where_sql}
+             ORDER BY r.role ASC, f.rel_path ASC, f.id ASC
+             LIMIT ? OFFSET ?"
+        );
+        bind.push(SqlValue::Integer(limit as i64));
+        bind.push(SqlValue::Integer(offset as i64));
+
+        let page_files: Vec<FileRecord> = {
+            let mut stmt = self.conn.prepare(&page_sql).map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map(params_from_iter(bind), map_file_record)
+                .map_err(|e| format!("{e}"))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| format!("{e}"))?
+        };
+
+        let views = self
+            .load_light_views_for_files(page_files, ranking_version)
+            .map_err(|e| format!("{e}"))?;
+        Ok((views, total))
+    }
+
+    /// M19: SQL-filtered, SQL-paginated flagged/MQA track query for MCP `list_flagged`.
+    /// Hydrates only the returned page via `load_light_views_for_files` (never loads fingerprints).
+    pub fn list_flagged_paged(
+        &self,
+        only: &str,
+        role: Option<RootRole>,
+        ranking_version: u32,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<FullFileView>, usize), String> {
+        let mut where_sql = String::from(
+            "FROM files f
+             JOIN roots r ON r.id = f.root_id
+             LEFT JOIN scores s ON s.file_id = f.id AND s.ranking_version = ?
+             WHERE 1=1",
+        );
+        let mut bind: Vec<SqlValue> = vec![SqlValue::Integer(i64::from(ranking_version))];
+
+        if let Some(rf) = role {
+            where_sql.push_str(" AND r.role = ?");
+            bind.push(SqlValue::Text(rf.as_str().to_string()));
+        }
+
+        match only {
+            "flagged" => where_sql.push_str(
+                " AND (s.score < 70.0 OR EXISTS (
+                    SELECT 1 FROM detections d WHERE d.file_id = f.id AND d.verdict = 'positive'
+                ))",
+            ),
+            "mqa" => where_sql.push_str(
+                " AND EXISTS (
+                    SELECT 1 FROM detections d
+                    WHERE d.file_id = f.id
+                      AND d.detector IN ('mqa_signal', 'mqa_tag')
+                      AND d.verdict = 'positive'
+                )",
+            ),
+            "all" => {}
+            other => return Err(format!("invalid flagged filter '{other}'")),
+        }
+
+        let count_sql = format!("SELECT COUNT(*) {where_sql}");
+        let total: usize = self
+            .conn
+            .query_row(&count_sql, params_from_iter(bind.iter().cloned()), |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(|e| format!("{e}"))? as usize;
+
+        if total == 0 || limit == 0 || offset >= total {
+            return Ok((Vec::new(), total));
+        }
+
+        let page_sql = format!(
+            "SELECT f.id, f.root_id, r.path, r.role, f.rel_path, f.size, f.mtime, f.file_created_at,
+                    f.file_sha256, f.streaminfo_md5, f.audio_md5, f.head_hash,
+                    f.channels, f.channel_mask, f.sample_rate, f.bits_per_sample,
+                    f.total_samples, f.duration_s, f.analyzed_at, f.analyzed_at_epoch,
+                    f.detector_version, f.code_checksum, f.status, f.error_message
+             {where_sql}
+             ORDER BY r.role ASC, f.rel_path ASC, f.id ASC
+             LIMIT ? OFFSET ?"
+        );
+        bind.push(SqlValue::Integer(limit as i64));
+        bind.push(SqlValue::Integer(offset as i64));
+
+        let page_files: Vec<FileRecord> = {
+            let mut stmt = self.conn.prepare(&page_sql).map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map(params_from_iter(bind), map_file_record)
+                .map_err(|e| format!("{e}"))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| format!("{e}"))?
+        };
+
+        let views = self
+            .load_light_views_for_files(page_files, ranking_version)
+            .map_err(|e| format!("{e}"))?;
+        Ok((views, total))
+    }
+
+    /// M19: Bulk report entry loader (2 queries total, never loads tags, `detail_json`, or fingerprints).
+    pub fn load_report_entries(
+        &self,
+        only: &str,
+        ranking_version: u32,
+    ) -> Result<Vec<ReportFileEntry>, String> {
+        let filter_clause = match only {
+            "all" => "",
+            "flagged" => {
+                " WHERE (s.score < 70.0 OR EXISTS (
+                    SELECT 1 FROM detections d WHERE d.file_id = f.id AND d.verdict = 'positive'
+                ))"
+            }
+            "mqa" => {
+                " WHERE EXISTS (
+                    SELECT 1 FROM detections d
+                    WHERE d.file_id = f.id
+                      AND d.detector IN ('mqa_signal', 'mqa_tag')
+                      AND d.verdict = 'positive'
+                )"
+            }
+            other => return Err(format!("invalid report filter '{other}'")),
+        };
+
+        let sql = format!(
+            "SELECT f.id, r.role, r.path, f.rel_path, f.status,
+                    f.channels, f.sample_rate, f.bits_per_sample,
+                    m_dr.value, m_lufs.value,
+                    s.score, s.grade, s.explanation,
+                    f.analyzed_at, f.file_sha256, f.code_checksum
+             FROM files f
+             JOIN roots r ON r.id = f.root_id
+             LEFT JOIN scores s ON s.file_id = f.id AND s.ranking_version = ?1
+             LEFT JOIN metrics m_dr ON m_dr.file_id = f.id AND m_dr.name = 'dr'
+             LEFT JOIN metrics m_lufs ON m_lufs.file_id = f.id AND m_lufs.name = 'lufs_i'
+             {filter_clause}
+             ORDER BY r.role ASC, f.rel_path ASC, f.id ASC"
+        );
+
+        let mut entries: Vec<ReportFileEntry> = {
+            let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map(params![ranking_version], |r| {
+                    let role_str: String = r.get(1)?;
+                    let grade_opt: Option<String> = r.get(11)?;
+                    let exp_opt: Option<String> = r.get(12)?;
+                    Ok(ReportFileEntry {
+                        id: r.get(0)?,
+                        root_role: RootRole::parse(&role_str).unwrap_or(RootRole::Primary),
+                        root_path: r.get(2)?,
+                        rel_path: r.get(3)?,
+                        status: r.get(4)?,
+                        channels: r.get::<_, i64>(5)? as u8,
+                        sample_rate: r.get::<_, i64>(6)? as u32,
+                        bits_per_sample: r.get::<_, i64>(7)? as u16,
+                        dr: r.get(8)?,
+                        lufs_i: r.get(9)?,
+                        score: r.get(10)?,
+                        grade: grade_opt.as_deref().map(QualityGrade::from_str_lossy),
+                        flags: Vec::new(),
+                        explanation: exp_opt.unwrap_or_default(),
+                        analyzed_at: r.get(13)?,
+                        file_sha256: r.get(14)?,
+                        code_checksum: r.get(15)?,
+                    })
+                })
+                .map_err(|e| format!("{e}"))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| format!("{e}"))?
+        };
+
+        if !entries.is_empty() {
+            let mut idx_by_id: HashMap<i64, usize> = HashMap::with_capacity(entries.len());
+            for (i, e) in entries.iter().enumerate() {
+                idx_by_id.insert(e.id, i);
+            }
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT file_id, detector FROM detections
+                     WHERE verdict = 'positive'
+                     ORDER BY file_id, detector",
+                )
+                .map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("{e}"))?;
+            for row in rows {
+                let (fid, det) = row.map_err(|e| format!("{e}"))?;
+                if let Some(&idx) = idx_by_id.get(&fid) {
+                    entries[idx].flags.push(det);
+                }
+            }
+        }
+
+        Ok(entries)
     }
 
     /// Atomically replace all recordings & recommendations for `ranking_version` in one transaction.
@@ -1597,11 +2223,8 @@ fn insert_analyzed_in_tx(
         "ok"
     };
 
-    tx.execute(
-        "DELETE FROM files WHERE root_id = ?1 AND rel_path = ?2",
-        params![root_id, rel],
-    )?;
-
+    // M15: Upsert in place (`ON CONFLICT DO UPDATE`) so rescanning a changed file preserves its
+    // `files.id`, `recording_members`, and `recommendations` instead of cascading wipes.
     tx.execute(
         "INSERT INTO files (
             root_id, rel_path, size, mtime, file_created_at, file_sha256, streaminfo_md5, audio_md5, head_hash,
@@ -1613,7 +2236,28 @@ fn insert_analyzed_in_tx(
             ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20,
             ?21, ?22
-         )",
+         )
+         ON CONFLICT(root_id, rel_path) DO UPDATE SET
+            size = excluded.size,
+            mtime = excluded.mtime,
+            file_created_at = excluded.file_created_at,
+            file_sha256 = excluded.file_sha256,
+            streaminfo_md5 = excluded.streaminfo_md5,
+            audio_md5 = excluded.audio_md5,
+            head_hash = excluded.head_hash,
+            channels = excluded.channels,
+            channel_mask = excluded.channel_mask,
+            sample_rate = excluded.sample_rate,
+            bits_per_sample = excluded.bits_per_sample,
+            total_samples = excluded.total_samples,
+            duration_s = excluded.duration_s,
+            analyzed_at = excluded.analyzed_at,
+            analyzed_at_epoch = excluded.analyzed_at_epoch,
+            detector_version = excluded.detector_version,
+            code_checksum = excluded.code_checksum,
+            run_id = excluded.run_id,
+            status = excluded.status,
+            error_message = excluded.error_message",
         params![
             root_id,
             rel,
@@ -1639,7 +2283,18 @@ fn insert_analyzed_in_tx(
             analysis.decode_error,
         ],
     )?;
-    let file_id = tx.last_insert_rowid();
+    let file_id: i64 = tx.query_row(
+        "SELECT id FROM files WHERE root_id = ?1 AND rel_path = ?2",
+        params![root_id, rel],
+        |r| r.get(0),
+    )?;
+
+    // Clear only per-file analysis child tables (preserving `recording_members` & `recommendations`).
+    tx.execute("DELETE FROM tags WHERE file_id = ?1", params![file_id])?;
+    tx.execute("DELETE FROM metrics WHERE file_id = ?1", params![file_id])?;
+    tx.execute("DELETE FROM detections WHERE file_id = ?1", params![file_id])?;
+    tx.execute("DELETE FROM fingerprints WHERE file_id = ?1", params![file_id])?;
+    tx.execute("DELETE FROM scores WHERE file_id = ?1", params![file_id])?;
 
     {
         let mut stmt = tx.prepare("INSERT INTO tags (file_id, key, value) VALUES (?1, ?2, ?3)")?;
@@ -1702,10 +2357,8 @@ fn insert_failed_in_tx(
     analyzed_at_epoch: i64,
 ) -> rusqlite::Result<i64> {
     let rel = normalize_rel_path(rel_path);
-    tx.execute(
-        "DELETE FROM files WHERE root_id = ?1 AND rel_path = ?2",
-        params![root_id, rel],
-    )?;
+    // M15: Upsert in place (`ON CONFLICT DO UPDATE`) so a failed rescan preserves `files.id`
+    // and existing comparison links rather than cascading wipes.
     tx.execute(
         "INSERT INTO files (
             root_id, rel_path, size, mtime, file_created_at, file_sha256, streaminfo_md5, audio_md5, head_hash,
@@ -1717,7 +2370,28 @@ fn insert_failed_in_tx(
             0, 0, 0, 0, 0, 0.0,
             ?8, ?9, ?10, ?11, ?12,
             'error', ?13
-         )",
+         )
+         ON CONFLICT(root_id, rel_path) DO UPDATE SET
+            size = excluded.size,
+            mtime = excluded.mtime,
+            file_created_at = excluded.file_created_at,
+            file_sha256 = excluded.file_sha256,
+            streaminfo_md5 = NULL,
+            audio_md5 = NULL,
+            head_hash = excluded.head_hash,
+            channels = 0,
+            channel_mask = 0,
+            sample_rate = 0,
+            bits_per_sample = 0,
+            total_samples = 0,
+            duration_s = 0.0,
+            analyzed_at = excluded.analyzed_at,
+            analyzed_at_epoch = excluded.analyzed_at_epoch,
+            detector_version = excluded.detector_version,
+            code_checksum = excluded.code_checksum,
+            run_id = excluded.run_id,
+            status = 'error',
+            error_message = excluded.error_message",
         params![
             root_id,
             rel,
@@ -1734,7 +2408,16 @@ fn insert_failed_in_tx(
             error_message,
         ],
     )?;
-    let file_id = tx.last_insert_rowid();
+    let file_id: i64 = tx.query_row(
+        "SELECT id FROM files WHERE root_id = ?1 AND rel_path = ?2",
+        params![root_id, rel],
+        |r| r.get(0),
+    )?;
+    tx.execute("DELETE FROM tags WHERE file_id = ?1", params![file_id])?;
+    tx.execute("DELETE FROM metrics WHERE file_id = ?1", params![file_id])?;
+    tx.execute("DELETE FROM detections WHERE file_id = ?1", params![file_id])?;
+    tx.execute("DELETE FROM fingerprints WHERE file_id = ?1", params![file_id])?;
+    tx.execute("DELETE FROM scores WHERE file_id = ?1", params![file_id])?;
     let detail = serde_json::json!({ "decode_error": error_message }).to_string();
     tx.execute(
         "INSERT INTO detections (file_id, detector, verdict, confidence, detail_json)

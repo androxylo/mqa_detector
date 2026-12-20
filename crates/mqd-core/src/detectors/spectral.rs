@@ -34,7 +34,24 @@ pub struct SpectralAnalyzer {
     psd_mid_sum: Vec<f64>,
     psd_side_sum: Vec<f64>,
     psd_frames: u64,
+
+    // Per-1024-sample-frame MDCT HF zero-hole detector (catches 320 kbps AAC-LC / MP3 transcodes
+    // even when average spectrum has no 17 kHz brickwall cutoff).
+    r2c_1024: Option<Arc<dyn RealToComplex<f64>>>,
+    hann_1024: Vec<f64>,
+    aac_pending: Vec<f64>,
+    aac_time: Vec<f64>,
+    aac_spec: Vec<Complex<f64>>,
+    aac_scratch: Vec<Complex<f64>>,
+    aac_frames_analyzed: u64,
+    aac_active_frames: u64,
+    aac_dead_75: u64,
+    aac_dead_85: u64,
+    aac_hf_ratios_db: Vec<f32>,
 }
+
+const AAC_FRAME_LEN: usize = 1_024;
+const MAX_AAC_CHECK_FRAMES: u64 = 5_200; // ~120 seconds at 44.1 kHz
 
 impl SpectralAnalyzer {
     pub fn new(sample_rate: u32, is_mono: bool) -> Self {
@@ -53,6 +70,19 @@ impl SpectralAnalyzer {
             .collect();
         let hann_power_norm = hann.iter().map(|w| w * w).sum::<f64>() * (fft_len as f64);
 
+        let enable_aac = sr == 44_100 || sr == 48_000;
+        let (r2c_1024, hann_1024, aac_time, aac_spec, aac_scratch) = if enable_aac {
+            let plan = planner.plan_fft_forward(AAC_FRAME_LEN);
+            let h: Vec<f64> = (0..AAC_FRAME_LEN)
+                .map(|i| 0.5 * (1.0 - (2.0 * PI * (i as f64) / (AAC_FRAME_LEN as f64)).cos()))
+                .collect();
+            let spec = plan.make_output_vec();
+            let scr = plan.make_scratch_vec();
+            (Some(plan), h, vec![0.0; AAC_FRAME_LEN], spec, scr)
+        } else {
+            (None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
         let bins = fft_len / 2 + 1;
         Self {
             sample_rate: sr,
@@ -69,6 +99,17 @@ impl SpectralAnalyzer {
             psd_mid_sum: vec![0.0; bins],
             psd_side_sum: vec![0.0; if is_mono { 0 } else { bins }],
             psd_frames: 0,
+            r2c_1024,
+            hann_1024,
+            aac_pending: Vec::with_capacity(if enable_aac { AAC_FRAME_LEN * 2 } else { 0 }),
+            aac_time,
+            aac_spec,
+            aac_scratch,
+            aac_frames_analyzed: 0,
+            aac_active_frames: 0,
+            aac_dead_75: 0,
+            aac_dead_85: 0,
+            aac_hf_ratios_db: Vec::new(),
         }
     }
 
@@ -142,12 +183,88 @@ impl SpectralAnalyzer {
                 self.pending_side.drain(..off);
             }
         }
+
+        // Per-1024-sample-frame MDCT HF zero-hole scan (44.1 / 48 kHz, first ~120 s)
+        if self.r2c_1024.is_some() && self.aac_frames_analyzed < MAX_AAC_CHECK_FRAMES {
+            if self.is_mono {
+                self.aac_pending.extend_from_slice(&left[..n]);
+            } else {
+                self.aac_pending.reserve(n);
+                for i in 0..n {
+                    self.aac_pending.push(0.5 * (left[i] + right[i]));
+                }
+            }
+            let bin_hz = (self.sample_rate as f64) / (AAC_FRAME_LEN as f64);
+            let mid_lo = (1_000.0 / bin_hz).floor() as usize;
+            let mid_hi = ((8_000.0 / bin_hz).ceil() as usize).min(AAC_FRAME_LEN / 2);
+            let hf_lo = (18_000.0 / bin_hz).floor() as usize;
+            let hf_hi = (((self.sample_rate as f64 * 0.5 - 550.0).min(21_500.0) / bin_hz).ceil()
+                as usize)
+                .min(AAC_FRAME_LEN / 2);
+
+            let mut aoff = 0usize;
+            if let Some(plan) = self.r2c_1024.as_ref() {
+                while self.aac_pending.len() - aoff >= AAC_FRAME_LEN
+                    && self.aac_frames_analyzed < MAX_AAC_CHECK_FRAMES
+                {
+                    let seg = &self.aac_pending[aoff..aoff + AAC_FRAME_LEN];
+                    for j in 0..AAC_FRAME_LEN {
+                        self.aac_time[j] = seg[j] * self.hann_1024[j];
+                    }
+                    if plan
+                        .process_with_scratch(
+                            &mut self.aac_time,
+                            &mut self.aac_spec,
+                            &mut self.aac_scratch,
+                        )
+                        .is_ok()
+                    {
+                        let mut mid_sum = 0.0;
+                        let mid_cnt = (mid_hi - mid_lo + 1).max(1) as f64;
+                        for c in &self.aac_spec[mid_lo..=mid_hi] {
+                            mid_sum += c.re * c.re + c.im * c.im;
+                        }
+                        // Normalize roughly to match unscaled FFT magnitude squared -> active frame threshold
+                        let e_mid = (mid_sum / mid_cnt) / ((AAC_FRAME_LEN as f64) * (AAC_FRAME_LEN as f64));
+                        if e_mid >= 1e-11 && hf_hi > hf_lo {
+                            let mut hf_sum = 0.0;
+                            let hf_cnt = (hf_hi - hf_lo + 1) as f64;
+                            for c in &self.aac_spec[hf_lo..=hf_hi] {
+                                hf_sum += c.re * c.re + c.im * c.im;
+                            }
+                            let e_hf =
+                                (hf_sum / hf_cnt) / ((AAC_FRAME_LEN as f64) * (AAC_FRAME_LEN as f64));
+                            let ratio_db =
+                                10.0 * ((e_hf + 1e-30) / (e_mid + 1e-30)).log10();
+                            self.aac_active_frames += 1;
+                            if ratio_db < -75.0 {
+                                self.aac_dead_75 += 1;
+                            }
+                            if ratio_db < -85.0 {
+                                self.aac_dead_85 += 1;
+                            }
+                            self.aac_hf_ratios_db.push(ratio_db as f32);
+                        }
+                    }
+                    self.aac_frames_analyzed += 1;
+                    aoff += AAC_FRAME_LEN;
+                }
+            }
+            if aoff > 0 {
+                self.aac_pending.drain(..aoff);
+            }
+            if self.aac_frames_analyzed >= MAX_AAC_CHECK_FRAMES {
+                self.aac_pending.clear();
+            }
+        }
     }
 
     /// Finalize all spectral detectors; returns `spectral_mqa_hint` for the MQA detector.
+    #[allow(clippy::too_many_arguments)]
     pub fn finalize(
         &self,
         header: &FlacHeaderInfo,
+        decoded_frames: u64,
         duration_s: f64,
         lra: Option<f64>,
         is_dual_mono: bool,
@@ -359,8 +476,58 @@ impl SpectralAnalyzer {
             dsd_detail,
         ));
 
-        // 2. Lossy origin cutoff (M18 + M19: Nyquist-safe local adjacent-band cliff steepness)
-        let (lossy_verdict, lossy_conf, cutoff_est, max_steepness_db) = if self.sample_rate < 40_000 {
+        // 2. Lossy origin cutoff (M18 + M19 spectral cliff + per-frame 1024-sample AAC MDCT HF zero-hole detection)
+        let is_lavf_24bit = header.bits_per_sample >= 24
+            && (self.sample_rate == 44_100 || self.sample_rate == 48_000)
+            && header.tags.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("ENCODER")
+                    && v.trim().to_ascii_lowercase().starts_with("lavf")
+            });
+        let aac_frame_aligned = (self.sample_rate == 44_100 || self.sample_rate == 48_000)
+            && decoded_frames >= 44_100
+            && (decoded_frames % (AAC_FRAME_LEN as u64)) == 0;
+        let mp3_frame_aligned = (self.sample_rate == 44_100 || self.sample_rate == 48_000)
+            && decoded_frames >= 44_100
+            && (decoded_frames % 1_152) == 0;
+        let codec_frame_aligned = aac_frame_aligned || mp3_frame_aligned;
+
+        let (hf_dead_75_pct, hf_dead_85_pct, hf_mid_p05_db, hf_mid_p90_db) =
+            if self.aac_active_frames >= 20 {
+                let act = self.aac_active_frames as f64;
+                let d75 = 100.0 * (self.aac_dead_75 as f64) / act;
+                let d85 = 100.0 * (self.aac_dead_85 as f64) / act;
+                let mut sorted = self.aac_hf_ratios_db.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let p05_idx = ((sorted.len() - 1) as f64 * 0.05).round() as usize;
+                let p90_idx = ((sorted.len() - 1) as f64 * 0.90).round() as usize;
+                let p05 = f64::from(sorted[p05_idx]);
+                let p90 = f64::from(sorted[p90_idx]);
+                metrics.insert("mdct_hf_dead85_pct".into(), d85);
+                metrics.insert("mdct_hf_mid_p05_db".into(), p05);
+                metrics.insert("mdct_hf_mid_spread_db".into(), p90 - p05);
+                (d75, d85, p05, p90)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+
+        // Bimodal MDCT HF zero-holes on codec-frame-aligned audio (AAC 1024 / MP3 1152):
+        // active HF exists in loud frames (p90) yet drops by >= 40 dB into <-100 dB digital-zero
+        // scalefactor holes on >= 15% of frames.
+        let mdct_bimodal_lossy = codec_frame_aligned
+            && self.aac_active_frames >= 50
+            && hf_dead_85_pct >= 15.0
+            && hf_mid_p05_db <= -100.0
+            && (hf_mid_p90_db - hf_mid_p05_db) >= 40.0;
+        // Combined AAC-in-24-bit-FLAC transcode: FFmpeg Lavf 24-bit 44.1/48k with exact 1024-sample
+        // AAC frame alignment AND measurable per-frame MDCT HF dropouts.
+        let aac_lavf24_confirmed = aac_frame_aligned
+            && is_lavf_24bit
+            && self.aac_active_frames >= 50
+            && (hf_dead_85_pct >= 1.0 || hf_dead_75_pct >= 2.0);
+        let aac_lavf24_suspected = aac_frame_aligned && is_lavf_24bit;
+
+        let (lossy_verdict, lossy_conf, cutoff_est, max_steepness_db) = if self.sample_rate < 40_000
+        {
             // Low sample rate (<= 32 kHz): cannot evaluate 16–20 kHz lossy cutoffs against Nyquist
             (
                 if lossy_tag_hint.is_some() {
@@ -407,13 +574,21 @@ impl SpectralAnalyzer {
 
             if let Some((fc_hz, steep, floor_rel)) = best_cliff {
                 effective_bandwidth_hz = effective_bandwidth_hz.min(fc_hz);
+                // M2: Metadata tags must NEVER lower the spectral threshold to Positive (hard gate).
                 if (fc_hz <= 17_000 && steep >= 30.0 && floor_rel >= 54.0)
-                    || (lossy_tag_hint.is_some() && steep >= 24.0)
+                    || mdct_bimodal_lossy
+                    || aac_lavf24_confirmed
                 {
                     (DetectorVerdict::Positive, 0.92, Some(fc_hz), steep)
                 } else {
                     (DetectorVerdict::Inconclusive, 0.65, Some(fc_hz), steep)
                 }
+            } else if mdct_bimodal_lossy {
+                (DetectorVerdict::Positive, 0.90, None, 0.0)
+            } else if aac_lavf24_confirmed {
+                (DetectorVerdict::Positive, 0.88, None, 0.0)
+            } else if aac_lavf24_suspected {
+                (DetectorVerdict::Inconclusive, 0.65, None, 0.0)
             } else if lossy_tag_hint.is_some() {
                 (DetectorVerdict::Inconclusive, 0.55, None, 0.0)
             } else {
@@ -429,6 +604,12 @@ impl SpectralAnalyzer {
                 "cutoff_hz": cutoff_est,
                 "cliff_steepness_db": max_steepness_db,
                 "tag_hint": lossy_tag_hint,
+                "mdct_hf_dead85_pct": (hf_dead_85_pct * 10.0).round() / 10.0,
+                "mdct_hf_dead75_pct": (hf_dead_75_pct * 10.0).round() / 10.0,
+                "mdct_hf_mid_p05_db": (hf_mid_p05_db * 10.0).round() / 10.0,
+                "mdct_hf_mid_p90_db": (hf_mid_p90_db * 10.0).round() / 10.0,
+                "aac_frame_aligned": aac_frame_aligned,
+                "lavf_24bit": is_lavf_24bit,
             }),
         ));
 
@@ -578,27 +759,62 @@ impl SpectralAnalyzer {
     }
 }
 
+/// M2: Inspect only encoder provenance tags (`ENCODER`, `ENCODED_BY`, `ENCODEDBY`) for
+/// codec-specific encoder identifiers — never `COMMENT`, `DESCRIPTION`, or `SOURCE` where
+/// ordinary musical words ("Opus 28", "Flamenco", "Aachen") caused false positives.
 fn detect_lossy_tags(header: &FlacHeaderInfo) -> Option<String> {
     for (k, v) in &header.tags {
-        if matches!(k.as_str(), "ENCODER" | "COMMENT" | "DESCRIPTION" | "SOURCE") {
+        if matches!(
+            k.to_ascii_uppercase().as_str(),
+            "ENCODER" | "ENCODED_BY" | "ENCODEDBY"
+        ) {
             let vu = v.to_ascii_uppercase();
-            for pat in [
-                "LAME",
-                "MP3",
-                "AAC",
-                "FDK-AAC",
-                "OPUS",
-                "VORBIS",
-                "M4A",
-                "FRAUNHOFER",
-            ] {
-                if vu.contains(pat) {
-                    return Some(format!("{k}={v}"));
-                }
+            if matches_lossy_encoder_string(&vu) {
+                return Some(format!("{k}={v}"));
             }
         }
     }
     None
+}
+
+fn matches_lossy_encoder_string(vu: &str) -> bool {
+    // Prefix/versioned codec signatures safe against English/musical substrings
+    const SUBSTR_PATTERNS: &[&str] = &[
+        "LAME3.",
+        "LIBMP3LAME",
+        "LIBFDK_AAC",
+        "FDK-AAC",
+        "FDK AAC",
+        "NERO AAC",
+        "NEROAAC",
+        "FRAUNHOFER",
+        "LIBVORBIS",
+        "OGGENC",
+        "LIBOPUS",
+        "OPUSENC",
+    ];
+    if SUBSTR_PATTERNS.iter().any(|p| vu.contains(p)) {
+        return true;
+    }
+
+    // Check "LAME <digit>" (e.g. "LAME 3.99.5") without matching "Flamenco" / "Lament" / "Blame"
+    let tokens: Vec<&str> = vu
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, &tok) in tokens.iter().enumerate() {
+        if matches!(tok, "FDK" | "QAAC" | "FAAC" | "ITUNES") {
+            return true;
+        }
+        if tok == "LAME"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|next| next.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn detect_dsd_tags(header: &FlacHeaderInfo) -> bool {
@@ -632,7 +848,7 @@ mod tests {
         sa.push_stereo(&sig, &sig);
         let mut m = BTreeMap::new();
         let mut d = Vec::new();
-        sa.finalize(&FlacHeaderInfo::default(), 3.0, Some(3.0), false, &mut m, &mut d);
+        sa.finalize(&FlacHeaderInfo::default(), n as u64, 3.0, Some(3.0), false, &mut m, &mut d);
         let bc = d.iter().find(|x| x.detector == "broadcast_processed").unwrap();
         assert_eq!(bc.verdict, DetectorVerdict::Positive);
         assert_eq!(bc.detail["has_19k_pilot"], true);
@@ -654,7 +870,7 @@ mod tests {
         sa.push_stereo(&sig, &sig);
         let mut m = BTreeMap::new();
         let mut d = Vec::new();
-        sa.finalize(&FlacHeaderInfo::default(), 3.0, Some(8.0), false, &mut m, &mut d);
+        sa.finalize(&FlacHeaderInfo::default(), n as u64, 3.0, Some(8.0), false, &mut m, &mut d);
         let fh = d.iter().find(|x| x.detector == "fake_hires").unwrap();
         assert_eq!(fh.verdict, DetectorVerdict::Positive);
     }
@@ -673,7 +889,7 @@ mod tests {
         sa.push_stereo(&sig, &sig);
         let mut m = BTreeMap::new();
         let mut d = Vec::new();
-        sa.finalize(&FlacHeaderInfo::default(), 3.0, Some(3.0), false, &mut m, &mut d);
+        sa.finalize(&FlacHeaderInfo::default(), n as u64, 3.0, Some(3.0), false, &mut m, &mut d);
         assert_eq!(
             d.iter().find(|x| x.detector == "lossy_origin").unwrap().verdict,
             DetectorVerdict::Negative
@@ -682,5 +898,115 @@ mod tests {
             d.iter().find(|x| x.detector == "broadcast_processed").unwrap().verdict,
             DetectorVerdict::Negative
         );
+    }
+
+    #[test]
+    fn detects_320kbps_aac_mdct_hf_holes_without_17k_average_cliff() {
+        // Simulate a 320 kbps AAC-LC track decoded to 24/44.1k FLAC:
+        // 70% of 1024-sample frames have full 19.5 kHz HF energy (so average PSD has NO 17 kHz cliff!),
+        // while 30% of frames drop their HF band completely (MDCT zero-holes).
+        let fs = 44_100u32;
+        let n_frames_1024 = 120usize; // ~2.8 s, exact multiple of 1024
+        let n = n_frames_1024 * 1024;
+        let mut sig = vec![0.0; n];
+        for blk in 0..n_frames_1024 {
+            let drop_hf = blk % 3 == 0; // 33% MDCT HF zero-holes
+            for j in 0..1024 {
+                let i = blk * 1024 + j;
+                let t = i as f64 / fs as f64;
+                let mut v = 0.25 * (2.0 * PI * 2_200.0 * t).sin()
+                    + 0.15 * (2.0 * PI * 5_500.0 * t).sin();
+                if !drop_hf {
+                    v += 0.08 * (2.0 * PI * 19_500.0 * t).sin();
+                }
+                sig[i] = v;
+            }
+        }
+        let mut sa = SpectralAnalyzer::new(fs, false);
+        sa.push_stereo(&sig, &sig);
+        let hdr = FlacHeaderInfo {
+            channels: 2,
+            sample_rate: fs,
+            bits_per_sample: 24,
+            total_samples: Some(n as u64),
+            tags: vec![("ENCODER".into(), "Lavf62.8.102".into())],
+            ..Default::default()
+        };
+        let mut m = BTreeMap::new();
+        let mut d = Vec::new();
+        sa.finalize(&hdr, n as u64, (n as f64) / (fs as f64), Some(8.0), false, &mut m, &mut d);
+        let lossy = d.iter().find(|x| x.detector == "lossy_origin").unwrap();
+        assert_eq!(lossy.verdict, DetectorVerdict::Positive);
+        assert_eq!(lossy.detail["aac_frame_aligned"], true);
+        assert!(lossy.detail["mdct_hf_dead85_pct"].as_f64().unwrap() >= 20.0);
+    }
+
+    #[test]
+    fn m2_lossy_tags_ignore_musical_words_and_never_promote_to_positive_hard_gate() {
+        // Musical prose in COMMENT/DESCRIPTION/SOURCE must NEVER match lossy tags
+        let musical = FlacHeaderInfo {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            tags: vec![
+                ("COMMENT".into(), "Chopin Preludes Opus 28 live in Aachen".into()),
+                ("DESCRIPTION".into(), "Flamenco Lament — No Blame, recorded with LAME3.100 note".into()),
+                ("SOURCE".into(), "Analog master, not MP3 or AAC".into()),
+                ("ENCODER".into(), "reference libFLAC 1.4.3 20230623".into()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(detect_lossy_tags(&musical), None);
+
+        // Codec-specific tokens in ENCODER / ENCODED_BY DO match
+        for (k, v) in [
+            ("ENCODER", "LAME3.100"),
+            ("ENCODER", "LAME 3.99.5"),
+            ("ENCODED_BY", "libmp3lame"),
+            ("ENCODER", "Nero AAC codec 1.5.4"),
+            ("ENCODER", "FDK-AAC 2.0"),
+            ("ENCODED_BY", "iTunes 12.10"),
+        ] {
+            let hdr = FlacHeaderInfo {
+                tags: vec![(k.into(), v.into())],
+                ..Default::default()
+            };
+            assert!(
+                detect_lossy_tags(&hdr).is_some(),
+                "expected lossy encoder tag hit for {k}={v}"
+            );
+        }
+
+        // Even with a lossy ENCODER tag + a 19 kHz spectral cliff (above the 17 kHz Positive
+        // spectral threshold), the tag must NEVER escalate lossy_origin to Positive (hard gate).
+        let fs = 44_100u32;
+        let n = fs as usize * 3;
+        let sig: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs as f64;
+                0.20 * (2.0 * PI * 2_000.0 * t).sin()
+                    + 0.15 * (2.0 * PI * 12_000.0 * t).sin()
+                    + 0.10 * (2.0 * PI * 18_300.0 * t).sin()
+            })
+            .collect();
+        let mut sa = SpectralAnalyzer::new(fs, false);
+        sa.push_stereo(&sig, &sig);
+        let hdr = FlacHeaderInfo {
+            channels: 2,
+            sample_rate: fs,
+            bits_per_sample: 16,
+            tags: vec![("ENCODER".into(), "LAME3.100".into())],
+            ..Default::default()
+        };
+        let mut m = BTreeMap::new();
+        let mut d = Vec::new();
+        sa.finalize(&hdr, n as u64, 3.0, Some(8.0), false, &mut m, &mut d);
+        let lossy = d.iter().find(|x| x.detector == "lossy_origin").unwrap();
+        assert_eq!(
+            lossy.verdict,
+            DetectorVerdict::Inconclusive,
+            "lossy tag hint must never lower spectral threshold to Positive hard gate"
+        );
+        assert!(lossy.detail["tag_hint"].is_string());
     }
 }

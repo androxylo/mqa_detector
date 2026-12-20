@@ -116,7 +116,7 @@ pub struct BitDepthAndHdcdDetector {
 
 impl BitDepthAndHdcdDetector {
     pub fn new(sample_rate: u32, container_bits: u16) -> Self {
-        let bits = container_bits.clamp(8, 32);
+        let bits = container_bits.clamp(4, 32);
         Self {
             sample_rate,
             container_bits: bits,
@@ -163,32 +163,58 @@ impl BitDepthAndHdcdDetector {
         }
     }
 
+    /// Return the currently observed effective bit depth (0 if all samples are silent).
+    pub fn effective_bits(&self) -> u16 {
+        if self.bit_or_mask == 0 {
+            0
+        } else {
+            (32 - self.bit_or_mask.trailing_zeros()).min(u32::from(self.container_bits)) as u16
+        }
+    }
+
     pub fn finalize(
         &self,
         metrics: &mut BTreeMap<String, f64>,
         detections: &mut Vec<DetectionRecord>,
     ) {
-        let effective_bits: u16 = if self.bit_or_mask == 0 {
-            0
-        } else {
-            (32 - self.bit_or_mask.trailing_zeros()).min(u32::from(self.container_bits)) as u16
-        };
+        let effective_bits: u16 = self.effective_bits();
         metrics.insert("effective_bits".into(), f64::from(effective_bits));
 
-        // Fake 24-bit detection: 24/32-bit container with <= 16 effective bits
-        let is_fake_24 = self.container_bits >= 24 && effective_bits > 0 && effective_bits <= 16;
+        // Fake 24-bit detection: 24/32-bit container with <= 16 effective bits.
+        // An all-silent file (`effective_bits == 0`) carries no information to confirm or rule out
+        // padding, so report Inconclusive with 0.0 confidence rather than Negative at 1.0.
+        let (fake24_verdict, fake24_conf, fake24_detail) =
+            if self.container_bits >= 24 && effective_bits == 0 {
+                (
+                    DetectorVerdict::Inconclusive,
+                    0.0,
+                    json!({
+                        "container_bits": self.container_bits,
+                        "effective_bits": effective_bits,
+                        "reason": "all_samples_silent",
+                    }),
+                )
+            } else {
+                let is_fake_24 =
+                    self.container_bits >= 24 && effective_bits > 0 && effective_bits <= 16;
+                (
+                    if is_fake_24 {
+                        DetectorVerdict::Positive
+                    } else {
+                        DetectorVerdict::Negative
+                    },
+                    1.0,
+                    json!({
+                        "container_bits": self.container_bits,
+                        "effective_bits": effective_bits,
+                    }),
+                )
+            };
         detections.push(DetectionRecord::new(
             "fake_24bit",
-            if is_fake_24 {
-                DetectorVerdict::Positive
-            } else {
-                DetectorVerdict::Negative
-            },
-            1.0,
-            json!({
-                "container_bits": self.container_bits,
-                "effective_bits": effective_bits,
-            }),
+            fake24_verdict,
+            fake24_conf,
+            fake24_detail,
         ));
 
         // DC offset
@@ -357,5 +383,27 @@ mod tests {
             d.iter().find(|x| x.detector == "hdcd").unwrap().verdict,
             DetectorVerdict::Negative
         );
+    }
+
+    #[test]
+    fn silent_24bit_is_inconclusive_and_6bit_depth_is_aligned() {
+        let silent = vec![0i32; 512];
+        let zeros = vec![0.0f64; 256];
+        let mut det_silent = BitDepthAndHdcdDetector::new(48_000, 24);
+        det_silent.push(&silent, &zeros, &zeros, Some(&silent));
+        let mut m = BTreeMap::new();
+        let mut d = Vec::new();
+        det_silent.finalize(&mut m, &mut d);
+        let f24 = d.iter().find(|x| x.detector == "fake_24bit").unwrap();
+        assert_eq!(f24.verdict, DetectorVerdict::Inconclusive);
+        assert_eq!(f24.confidence, 0.0);
+        assert_eq!(f24.detail["reason"], "all_samples_silent");
+
+        // 6-bit sample values using full 6-bit dynamic range (LSB set -> effective_bits = 6).
+        let raw6: Vec<i32> = vec![1, 3, -5, 15, -31, 31];
+        let norm6: Vec<f64> = raw6.iter().map(|&s| (s as f64) / 32.0).collect();
+        let mut det6 = BitDepthAndHdcdDetector::new(44_100, 6);
+        det6.push(&raw6, &norm6[..3], &norm6[3..], None);
+        assert_eq!(det6.effective_bits(), 6);
     }
 }

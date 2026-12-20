@@ -35,17 +35,33 @@ try {
         }
     }
 
+    $prevSqlite3LibDir = $env:SQLITE3_LIB_DIR
     $env:SQLITE3_LIB_DIR = $impDir
 
-    if ($Test) {
-        cargo test --workspace --no-default-features --features system-sqlite
-    } elseif ($Release) {
-        cargo build --release --no-default-features --features system-sqlite
-    } else {
-        cargo build --no-default-features --features system-sqlite
-    }
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
+    try {
+        if ($Test) {
+            cargo test --workspace --no-default-features --features system-sqlite
+            if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+            }
+        }
+        if ($Release) {
+            cargo build --release --no-default-features --features system-sqlite
+            if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+            }
+        } elseif (-not $Test) {
+            cargo build --no-default-features --features system-sqlite
+            if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+            }
+        }
+    } finally {
+        if ($null -eq $prevSqlite3LibDir) {
+            Remove-Item Env:SQLITE3_LIB_DIR -ErrorAction SilentlyContinue
+        } else {
+            $env:SQLITE3_LIB_DIR = $prevSqlite3LibDir
+        }
     }
 } finally {
     Pop-Location

@@ -6,6 +6,7 @@ name = "mqd-mcp"
 description = "Read-only Model Context Protocol (MCP) stdio server for querying mqa-detector scan results"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
