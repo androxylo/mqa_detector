@@ -339,7 +339,8 @@ fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -
     let mut mqa_det = MqaSignalDetector::new(sr, bps);
     let mut bitstream_det = BitstreamDetector::new(sr, bps);
     let mut stereo_det = StereoDetector::new(header.channels, header.channel_mask, sr);
-    let mut dynamics_det = DynamicsAnalyzer::new(sr, bps, ch == 1);
+    let mut dynamics_det =
+        DynamicsAnalyzer::new_multichannel(sr, bps, header.channels, header.channel_mask);
     let mut spectral_det = SpectralAnalyzer::new(sr, ch == 1);
     let mut hdcd_det = BitDepthAndHdcdDetector::new(sr, bps);
     let mut glitch_det = GlitchDetector::new(sr, bps, header.channels);
@@ -406,7 +407,7 @@ fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -
                 );
 
                 stereo_det.push_stereo(&left_f64, &right_f64, raw_lr_slice);
-                dynamics_det.push_stereo(&left_f64, &right_f64);
+                dynamics_det.push_multichannel(interleaved, scale, &left_f64, &right_f64);
                 spectral_det.push_stereo(&left_f64, &right_f64);
                 downsampler.push_frame(interleaved, scale, &left_f64, &right_f64);
             }

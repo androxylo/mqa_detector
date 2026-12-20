@@ -183,64 +183,67 @@ impl Database {
     /// Register or fetch a library root (`primary` or `alternative`).
     /// M2: Refuses to silently change an existing root's role unless `reassign_role == true`.
     pub fn upsert_root(
-        &self,
+        &mut self,
         canonical_path: &str,
         role: RootRole,
         reassign_role: bool,
     ) -> Result<RootRow, String> {
-        let existing: Option<RootRow> = self
-            .conn
-            .query_row(
-                "SELECT id, path, role, created_at FROM roots WHERE path = ?1",
-                params![canonical_path],
-                |r| {
-                    let role_str: String = r.get(2)?;
-                    Ok(RootRow {
-                        id: r.get(0)?,
-                        path: r.get(1)?,
-                        role: RootRole::parse(&role_str).unwrap_or(RootRole::Primary),
-                        created_at: r.get(3)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| format!("failed to query roots: {e}"))?;
+        let outer: rusqlite::Result<Result<RootRow, String>> = retry_on_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<RootRow> = tx
+                .query_row(
+                    "SELECT id, path, role, created_at FROM roots WHERE path = ?1",
+                    params![canonical_path],
+                    |r| {
+                        let role_str: String = r.get(2)?;
+                        Ok(RootRow {
+                            id: r.get(0)?,
+                            path: r.get(1)?,
+                            role: RootRole::parse(&role_str).unwrap_or(RootRole::Primary),
+                            created_at: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?;
 
-        if let Some(row) = existing {
-            if row.role != role {
-                if !reassign_role {
-                    return Err(format!(
-                        "root '{}' is already registered with role '{}'; pass --reassign-role to change it to '{}'",
-                        row.path,
-                        row.role.as_str(),
-                        role.as_str()
-                    ));
-                }
-                self.conn
-                    .execute(
+            if let Some(row) = existing {
+                if row.role != role {
+                    if !reassign_role {
+                        return Ok(Err(format!(
+                            "root '{}' is already registered with role '{}'; pass --reassign-role to change it to '{}'",
+                            row.path,
+                            row.role.as_str(),
+                            role.as_str()
+                        )));
+                    }
+                    tx.execute(
                         "UPDATE roots SET role = ?1 WHERE id = ?2",
                         params![role.as_str(), row.id],
-                    )
-                    .map_err(|e| format!("failed to update root role: {e}"))?;
-                return Ok(RootRow { role, ..row });
+                    )?;
+                    tx.commit()?;
+                    return Ok(Ok(RootRow { role, ..row }));
+                }
+                tx.commit()?;
+                return Ok(Ok(row));
             }
-            return Ok(row);
-        }
 
-        let (now_str, _) = now_utc_rfc3339_and_epoch();
-        self.conn
-            .execute(
+            let (now_str, _) = now_utc_rfc3339_and_epoch();
+            tx.execute(
                 "INSERT INTO roots (path, role, created_at) VALUES (?1, ?2, ?3)",
                 params![canonical_path, role.as_str(), now_str],
-            )
-            .map_err(|e| format!("failed to insert root: {e}"))?;
-        let id = self.conn.last_insert_rowid();
-        Ok(RootRow {
-            id,
-            path: canonical_path.to_string(),
-            role,
-            created_at: now_str,
-        })
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            Ok(Ok(RootRow {
+                id,
+                path: canonical_path.to_string(),
+                role,
+                created_at: now_str,
+            }))
+        });
+        outer.map_err(|e| format!("failed to upsert root: {e}"))?
     }
 
     pub fn list_roots(&self) -> rusqlite::Result<Vec<RootRow>> {

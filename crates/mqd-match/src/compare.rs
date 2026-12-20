@@ -4,7 +4,7 @@
 //! Recording matching, shift-aligned same-master vs remaster classification, and
 //! track/album replacement recommendation engine.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mqd_core::RANKING_VERSION;
@@ -266,11 +266,13 @@ pub fn run_comparison(
     let alternatives = prepare(alt_records)?;
     let alt_index = AlternativeIndex::build(&alternatives);
 
-    // M10: Parallelize primary-vs-alternative matching across CPU cores with deterministic ordering.
-    let match_results: Vec<Option<MatchResult>> = primaries
+    // M10: Parallelize primary-vs-alternative matching across CPU cores with deterministic ordering,
+    // then resolve intra-album collisions one-to-one while allowing cross-album duplicates.
+    let ranked_results: Vec<Vec<MatchResult>> = primaries
         .par_iter()
-        .map(|pri| find_best_match(pri, &alt_index, opts))
+        .map(|pri| find_ranked_matches(pri, &alt_index, opts))
         .collect();
+    let match_results = assign_one_to_one_per_album(&primaries, ranked_results);
 
     let mut matched_pairs = 0usize;
     let mut track_recs = 0usize;
@@ -566,22 +568,22 @@ fn candidate_quality_key(t: &PreparedTrack) -> (u8, i64, i64) {
     }
 }
 
-/// H4 + M21: Select the best candidate from a verified candidate pool `(cand_idx, fp_sim, shift)`.
+/// H4 + M21: Rank verified candidates `(cand_idx, fp_sim, shift)` descending.
 /// 1. (H4) When fingerprint similarities are present, keep only candidates within 0.03 of the
 ///    highest similarity (or >= 0.90), so a high-scoring remix/live version with weak similarity
 ///    cannot beat the true recording.
 /// 2. (M21) Prioritize candidates that actually pass `evaluate_replacement` (DR, authenticity,
 ///    hard-gate, and score-margin guards) so a higher-scoring but guard-failing candidate never
 ///    hides a passing second-best alternative.
-/// 3. Within the winning tier, pick by quality score, breaking ties by fingerprint similarity.
-fn select_best_candidate(
+/// 3. Within each tier, order by quality score, breaking ties by fingerprint similarity.
+fn rank_candidates(
     pri: &PreparedTrack,
     candidates: &[(usize, Option<f64>, isize)],
     alts: &[PreparedTrack],
     opts: &CompareOptions,
-) -> Option<(usize, Option<f64>, isize)> {
+) -> Vec<(usize, Option<f64>, isize)> {
     if candidates.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let best_sim = candidates
@@ -594,7 +596,7 @@ fn select_best_candidate(
         None
     };
 
-    let filtered: Vec<(usize, Option<f64>, isize)> = candidates
+    let mut filtered: Vec<(usize, Option<f64>, isize)> = candidates
         .iter()
         .copied()
         .filter(|&(_, sim_opt, _)| match (sim_opt, sim_floor) {
@@ -603,16 +605,17 @@ fn select_best_candidate(
         })
         .collect();
 
-    filtered.into_iter().max_by(|a, b| {
+    filtered.sort_by(|a, b| {
         let same_a = is_same_master(&pri.view, &alts[a.0].view, a.2);
         let same_b = is_same_master(&pri.view, &alts[b.0].view, b.2);
         let pass_a = evaluate_replacement(&pri.view, &alts[a.0].view, same_a, opts.margin).is_some();
         let pass_b = evaluate_replacement(&pri.view, &alts[b.0].view, same_b, opts.margin).is_some();
-        pass_a
-            .cmp(&pass_b)
-            .then_with(|| candidate_quality_key(&alts[a.0]).cmp(&candidate_quality_key(&alts[b.0])))
-            .then_with(|| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0)))
-    })
+        pass_b
+            .cmp(&pass_a)
+            .then_with(|| candidate_quality_key(&alts[b.0]).cmp(&candidate_quality_key(&alts[a.0])))
+            .then_with(|| b.1.unwrap_or(0.0).total_cmp(&a.1.unwrap_or(0.0)))
+    });
+    filtered
 }
 
 /// H3: Verify MBID/ISRC candidates against duration (<= 10 s) and Chromaprint similarity (when
@@ -655,28 +658,45 @@ fn pick_best_demoted(
     })
 }
 
-/// Find the best matching alternative track for `pri`.
-fn find_best_match(
+const MAX_RANKED_CANDIDATES: usize = 8;
+
+/// Find up to `MAX_RANKED_CANDIDATES` deduplicated matching alternative tracks for `pri`,
+/// ordered across MBID, ISRC, Chromaprint, normalized-tag, and weak tag-only fallback tiers.
+fn find_ranked_matches(
     pri: &PreparedTrack,
     index: &AlternativeIndex<'_>,
     opts: &CompareOptions,
-) -> Option<MatchResult> {
+) -> Vec<MatchResult> {
+    let mut results: Vec<MatchResult> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
     let mut weak_tag_id_fallback: Option<MatchResult> = None;
+
+    fn push_unique(
+        results: &mut Vec<MatchResult>,
+        seen: &mut HashSet<usize>,
+        item: MatchResult,
+    ) {
+        if results.len() < MAX_RANKED_CANDIDATES && seen.insert(item.cand_idx) {
+            results.push(item);
+        }
+    }
 
     // 1. Exact MusicBrainz Recording ID match, verified against audio & duration (H3 + H4 + M21)
     if let Some(mbid) = pri.mbid.as_deref() {
         if let Some(cands) = index.by_mbid.get(mbid) {
             let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
-            if let Some((best_idx, _sim, shift)) =
-                select_best_candidate(pri, &verified, index.alts, opts)
-            {
-                return Some(MatchResult {
-                    cand_idx: best_idx,
-                    method: "mbid",
-                    confidence: 1.0,
-                    shift_frames: shift,
-                    can_recommend: true,
-                });
+            for (idx, _sim, shift) in rank_candidates(pri, &verified, index.alts, opts) {
+                push_unique(
+                    &mut results,
+                    &mut seen,
+                    MatchResult {
+                        cand_idx: idx,
+                        method: "mbid",
+                        confidence: 1.0,
+                        shift_frames: shift,
+                        can_recommend: true,
+                    },
+                );
             }
             if weak_tag_id_fallback.is_none() {
                 if let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts) {
@@ -693,36 +713,40 @@ fn find_best_match(
     }
 
     // 2. Exact ISRC match, verified against audio & duration (H3 + H4 + M21)
-    if let Some(isrc) = pri.isrc.as_deref() {
-        if let Some(cands) = index.by_isrc.get(isrc) {
-            let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
-            if let Some((best_idx, _sim, shift)) =
-                select_best_candidate(pri, &verified, index.alts, opts)
-            {
-                return Some(MatchResult {
-                    cand_idx: best_idx,
-                    method: "isrc",
-                    confidence: 0.98,
-                    shift_frames: shift,
-                    can_recommend: true,
-                });
-            }
-            if weak_tag_id_fallback.is_none() {
-                if let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts) {
-                    weak_tag_id_fallback = Some(MatchResult {
-                        cand_idx: idx,
-                        method: "isrc_tag_only",
-                        confidence: 0.40,
-                        shift_frames: shift,
-                        can_recommend: false,
-                    });
+    if results.len() < MAX_RANKED_CANDIDATES {
+        if let Some(isrc) = pri.isrc.as_deref() {
+            if let Some(cands) = index.by_isrc.get(isrc) {
+                let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
+                for (idx, _sim, shift) in rank_candidates(pri, &verified, index.alts, opts) {
+                    push_unique(
+                        &mut results,
+                        &mut seen,
+                        MatchResult {
+                            cand_idx: idx,
+                            method: "isrc",
+                            confidence: 0.98,
+                            shift_frames: shift,
+                            can_recommend: true,
+                        },
+                    );
+                }
+                if weak_tag_id_fallback.is_none() {
+                    if let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts) {
+                        weak_tag_id_fallback = Some(MatchResult {
+                            cand_idx: idx,
+                            method: "isrc_tag_only",
+                            confidence: 0.40,
+                            shift_frames: shift,
+                            can_recommend: false,
+                        });
+                    }
                 }
             }
         }
     }
 
     // 3. Chromaprint audio fingerprint match (duration-bucketed ±10 s; H4 + M10 + M21)
-    if pri.fp_u32.len() >= 8 {
+    if results.len() < MAX_RANKED_CANDIDATES && pri.fp_u32.len() >= 8 {
         let base_bucket = duration_bucket(pri.view.file.duration_s);
         let mut matched_cands: Vec<(usize, Option<f64>, isize)> = Vec::new();
         for b in (base_bucket - 2)..=(base_bucket + 2) {
@@ -740,22 +764,27 @@ fn find_best_match(
                 }
             }
         }
-        if let Some((idx, sim_opt, shift)) =
-            select_best_candidate(pri, &matched_cands, index.alts, opts)
-        {
-            return Some(MatchResult {
-                cand_idx: idx,
-                method: "chromaprint",
-                confidence: sim_opt.unwrap_or(opts.min_fp_similarity),
-                shift_frames: shift,
-                can_recommend: true,
-            });
+        for (idx, sim_opt, shift) in rank_candidates(pri, &matched_cands, index.alts, opts) {
+            push_unique(
+                &mut results,
+                &mut seen,
+                MatchResult {
+                    cand_idx: idx,
+                    method: "chromaprint",
+                    confidence: sim_opt.unwrap_or(opts.min_fp_similarity),
+                    shift_frames: shift,
+                    can_recommend: true,
+                },
+            );
         }
     }
 
     // 4. Normalized artist + title + duration ±2.0 s fallback ONLY when at least one track lacks
     // a usable fingerprint (M21: still guard-aware).
-    if !pri.norm_title.is_empty() && !pri.norm_artist.is_empty() {
+    if results.len() < MAX_RANKED_CANDIDATES
+        && !pri.norm_title.is_empty()
+        && !pri.norm_artist.is_empty()
+    {
         if let Some(cands) = index.by_norm_title.get(pri.norm_title.as_str()) {
             let eligible: Vec<(usize, Option<f64>, isize)> = cands
                 .iter()
@@ -772,22 +801,86 @@ fn find_best_match(
                 })
                 .map(|idx| (idx, None, 0))
                 .collect();
-            if let Some((best_idx, _, _)) = select_best_candidate(pri, &eligible, index.alts, opts)
-            {
-                return Some(MatchResult {
-                    cand_idx: best_idx,
-                    method: "normalized_tags",
-                    confidence: 0.80,
-                    shift_frames: 0,
-                    can_recommend: true,
-                });
+            for (idx, _, _) in rank_candidates(pri, &eligible, index.alts, opts) {
+                push_unique(
+                    &mut results,
+                    &mut seen,
+                    MatchResult {
+                        cand_idx: idx,
+                        method: "normalized_tags",
+                        confidence: 0.80,
+                        shift_frames: 0,
+                        can_recommend: true,
+                    },
+                );
             }
         }
     }
 
     // 5. H3: If only a disagreeing MBID/ISRC tag match existed and no audio match was found,
     // return the demoted tag-only match (can_recommend = false).
-    weak_tag_id_fallback
+    if results.is_empty() {
+        if let Some(weak) = weak_tag_id_fallback {
+            results.push(weak);
+        }
+    }
+
+    results
+}
+
+/// Find the single best matching alternative track for `pri`.
+#[cfg(test)]
+fn find_best_match(
+    pri: &PreparedTrack,
+    index: &AlternativeIndex<'_>,
+    opts: &CompareOptions,
+) -> Option<MatchResult> {
+    find_ranked_matches(pri, index, opts).into_iter().next()
+}
+
+/// Assign matched alternative tracks one-to-one within each primary album directory so two
+/// tracks on the same album cannot claim the same alternative file, while duplicate copies in
+/// different primary albums may still match the same pristine alternative.
+fn assign_one_to_one_per_album(
+    primaries: &[PreparedTrack],
+    ranked: Vec<Vec<MatchResult>>,
+) -> Vec<Option<MatchResult>> {
+    let mut assigned: Vec<Option<MatchResult>> = vec![None; primaries.len()];
+    let mut by_album: BTreeMap<(i64, &str), Vec<usize>> = BTreeMap::new();
+    for (idx, pri) in primaries.iter().enumerate() {
+        by_album
+            .entry((pri.view.file.root_id, pri.album_dir.as_str()))
+            .or_default()
+            .push(idx);
+    }
+
+    for pri_indices in by_album.into_values() {
+        let mut edges: Vec<(usize, usize, &MatchResult)> = Vec::new();
+        for &pri_idx in &pri_indices {
+            for (rank_idx, m) in ranked[pri_idx].iter().enumerate() {
+                edges.push((pri_idx, rank_idx, m));
+            }
+        }
+        edges.sort_by(|a, b| {
+            b.2.can_recommend
+                .cmp(&a.2.can_recommend)
+                .then_with(|| b.2.confidence.total_cmp(&a.2.confidence))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| primaries[a.0].view.file.id.cmp(&primaries[b.0].view.file.id))
+        });
+
+        let mut claimed_pri: HashSet<usize> = HashSet::new();
+        let mut claimed_cand: HashSet<usize> = HashSet::new();
+        for (pri_idx, _rank_idx, m) in edges {
+            if !claimed_pri.contains(&pri_idx) && !claimed_cand.contains(&m.cand_idx) {
+                claimed_pri.insert(pri_idx);
+                claimed_cand.insert(m.cand_idx);
+                assigned[pri_idx] = Some(m.clone());
+            }
+        }
+    }
+
+    assigned
 }
 
 /// H5: Returns true when `hard_gate` contains a broken-audio/playback gate that does not set
@@ -1285,5 +1378,39 @@ mod tests {
             evaluate_replacement(&cur, &cand_ok, Some(false), 8.0).is_some(),
             "valid candidate within 1.0 dB DR must pass"
         );
+    }
+
+    #[test]
+    fn one_to_one_per_album_prevents_same_album_collision_but_allows_cross_album() {
+        let mk_pri = |id: i64, album_dir: &str| PreparedTrack {
+            view: make_view(id, 70.0, None, 10.0, 25.0),
+            mbid: None,
+            isrc: None,
+            norm_artist: "artist".into(),
+            norm_title: format!("t{id}"),
+            album_dir: album_dir.into(),
+            fp_u32: Vec::new(),
+        };
+        let primaries = vec![
+            mk_pri(1, "Artist/AlbumA"),
+            mk_pri(2, "Artist/AlbumA"),
+            mk_pri(3, "Artist/AlbumB"),
+        ];
+        let mk_m = |cand_idx: usize, conf: f64| MatchResult {
+            cand_idx,
+            method: "chromaprint",
+            confidence: conf,
+            shift_frames: 0,
+            can_recommend: true,
+        };
+        let ranked = vec![
+            vec![mk_m(0, 0.90), mk_m(1, 0.85)], // weaker match in AlbumA -> falls back to alt 1
+            vec![mk_m(0, 0.97), mk_m(1, 0.82)], // stronger match in AlbumA -> claims alt 0
+            vec![mk_m(0, 0.95)],                // different album AlbumB -> may also claim alt 0
+        ];
+        let assigned = assign_one_to_one_per_album(&primaries, ranked);
+        assert_eq!(assigned[0].as_ref().unwrap().cand_idx, 1);
+        assert_eq!(assigned[1].as_ref().unwrap().cand_idx, 0);
+        assert_eq!(assigned[2].as_ref().unwrap().cand_idx, 0);
     }
 }

@@ -318,6 +318,7 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
     let plr = input.metric("plr");
     let lra = input.metric("lra");
     let limiter_01 = input.metric("limiter_pct_01db").unwrap_or(0.0);
+    let dyn_scale = w.dynamics_max / 30.0;
     let dynamics = if let Some(dr_val) = dr {
         let frac = if dr_val >= 14.0 {
             1.0
@@ -334,17 +335,17 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
         };
         let mut pts = frac * w.dynamics_max;
         if limiter_01 >= 0.2 {
-            pts -= 2.0;
+            pts -= 2.0 * dyn_scale;
         }
         if plr.is_some_and(|p| p < 8.5) {
-            pts -= 1.5;
+            pts -= 1.5 * dyn_scale;
         }
         if lra.is_some_and(|l| l < 3.0) && dr_val < 9.0 {
-            pts -= 1.0;
+            pts -= 1.0 * dyn_scale;
         }
         let clamped = safe_bound(pts, 0.0, w.dynamics_max);
         let lost = w.dynamics_max - clamped;
-        if lost >= 3.0 {
+        if lost >= 3.0 * dyn_scale {
             deductions.push(Deduction {
                 label: format!("DR{:.0}", dr_val.round()),
                 points: lost,
@@ -352,7 +353,7 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
         }
         clamped
     } else {
-        w.dynamics_max * 0.75
+        w.dynamics_max * 0.50
     };
 
     // 4. Mastering defects (default 20)
@@ -465,15 +466,16 @@ pub fn score_track(input: &ScoringInput, w: &ScoringWeights) -> ScoreResult {
     let eff_bits = input
         .metric("effective_bits")
         .unwrap_or(f64::from(input.bits_per_sample));
+    let res_scale = w.resolution_max / 5.0;
     let resolution = if !authentic_source {
         0.0
     } else {
-        let mut r: f64 = 2.0; // authentic 16/44.1 baseline
+        let mut r: f64 = 2.0 * res_scale; // authentic 16/44.1 baseline
         if input.bits_per_sample >= 24 && eff_bits > 16.0 {
-            r += 1.5;
+            r += 1.5 * res_scale;
         }
         if input.sample_rate >= 88_200 {
-            r += 1.5;
+            r += 1.5 * res_scale;
         }
         safe_bound(r, 0.0, w.resolution_max)
     };
@@ -681,5 +683,63 @@ mod tests {
         };
         let res = score_track(&input, &w);
         assert_eq!(res.dims.mastering_defects, w.mastering_defects_max);
+    }
+
+    #[test]
+    fn missing_dr_does_not_outrank_dr8_and_custom_max_scales_deductions() {
+        let def = ScoringWeights::default();
+        let no_dr = ScoringInput {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            metrics: BTreeMap::new(),
+            detections: vec![],
+        };
+        let mut m8 = BTreeMap::new();
+        m8.insert("dr".into(), 8.0);
+        let dr8 = ScoringInput {
+            metrics: m8,
+            ..no_dr.clone()
+        };
+        let s_none = score_track(&no_dr, &def);
+        let s_dr8 = score_track(&dr8, &def);
+        assert!(
+            s_none.dims.dynamics < s_dr8.dims.dynamics,
+            "missing DR ({}) must score below DR8 ({})",
+            s_none.dims.dynamics,
+            s_dr8.dims.dynamics
+        );
+        assert!(s_none.score < s_dr8.score);
+
+        // Doubling dynamics_max and resolution_max scales sub-deductions and resolution bonus
+        let mut m_lim = BTreeMap::new();
+        m_lim.insert("dr".into(), 8.0);
+        m_lim.insert("limiter_pct_01db".into(), 0.5);
+        m_lim.insert("plr".into(), 7.0);
+        m_lim.insert("lra".into(), 2.0);
+        let limited = ScoringInput {
+            channels: 2,
+            sample_rate: 96_000,
+            bits_per_sample: 24,
+            metrics: m_lim,
+            detections: vec![],
+        };
+        let mut doubled = def.clone();
+        doubled.dynamics_max = 60.0;
+        doubled.resolution_max = 10.0;
+        let r_def = score_track(&limited, &def);
+        let r_dbl = score_track(&limited, &doubled);
+        assert!(
+            (r_dbl.dims.dynamics - 2.0 * r_def.dims.dynamics).abs() < 1e-6,
+            "dyn def={} dbl={}",
+            r_def.dims.dynamics,
+            r_dbl.dims.dynamics
+        );
+        assert!(
+            (r_dbl.dims.resolution - 2.0 * r_def.dims.resolution).abs() < 1e-6,
+            "res def={} dbl={}",
+            r_def.dims.resolution,
+            r_dbl.dims.resolution
+        );
     }
 }

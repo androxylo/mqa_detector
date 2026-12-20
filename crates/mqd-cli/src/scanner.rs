@@ -175,6 +175,9 @@ fn collect_flac_files(
     failed_prefixes: &mut Vec<String>,
     protected_prefixes: &mut Vec<String>,
 ) {
+    if CANCEL_REQUESTED.load(Ordering::Relaxed) {
+        return;
+    }
     let dir_rel = || -> String {
         dir.strip_prefix(root)
             .ok()
@@ -195,6 +198,9 @@ fn collect_flac_files(
     };
 
     for entry_res in entries {
+        if CANCEL_REQUESTED.load(Ordering::Relaxed) {
+            return;
+        }
         let entry = match entry_res {
             Ok(e) => e,
             Err(err) => {
@@ -626,6 +632,40 @@ pub fn scan_folder(
     // M2: Refuses to silently flip an existing root's role unless `--reassign-role` was passed.
     let root = db.upsert_root(&canonical, opts.role, opts.reassign_role)?;
 
+    // Warn (non-fatal) if the scanned root is strictly nested inside or contains another root.
+    if let Ok(existing_roots) = db.list_roots() {
+        let norm_cmp = |p: &str| -> String {
+            let s = p.replace('\\', "/").trim_end_matches('/').to_string();
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s
+            }
+        };
+        let cur_cmp = norm_cmp(&canonical);
+        for other in existing_roots {
+            if other.id == root.id {
+                continue;
+            }
+            let oth_cmp = norm_cmp(&other.path);
+            if cur_cmp.starts_with(&format!("{oth_cmp}/")) {
+                eprintln!(
+                    "warning: scan root '{}' is nested inside already-registered root '{}' (role '{}'); files inside may be tracked twice",
+                    canonical,
+                    other.path,
+                    other.role.as_str()
+                );
+            } else if oth_cmp.starts_with(&format!("{cur_cmp}/")) {
+                eprintln!(
+                    "warning: scan root '{}' contains already-registered root '{}' (role '{}'); files inside may be tracked twice",
+                    canonical,
+                    other.path,
+                    other.role.as_str()
+                );
+            }
+        }
+    }
+
     // 2. Discover .flac files strictly read-only (either from `--file-list` or recursive walk).
     // M20: Do NOT purge stale code before discovery/analysis; stale rows on disk re-analyze in place,
     // and leftover stale rows are purged only after a full non-cancelled scan finishes.
@@ -699,6 +739,15 @@ pub fn scan_folder(
             &mut failed_prefixes,
             &mut protected_prefixes,
         );
+    }
+    if CANCEL_REQUESTED.load(Ordering::Relaxed) {
+        return Ok(ScanSummary {
+            root_path: canonical,
+            discovered: discovered.len(),
+            cancelled: true,
+            elapsed_s: started.elapsed().as_secs_f64(),
+            ..Default::default()
+        });
     }
     discovered.sort_by(|a, b| a.1.cmp(&b.1));
     let total_discovered = discovered.len();

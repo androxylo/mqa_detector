@@ -114,6 +114,7 @@ impl MqaSignalDetector {
             .filter(|(_, s)| s.hits > 0)
             .max_by_key(|(p, s)| (s.hits, usize::from(*p == self.canonical_plane)));
 
+        let is_1x_rate = matches!(self.sample_rate, 44_100 | 48_000);
         let (verdict, confidence, detail) = if let Some((plane, st)) = best {
             let post = st.captured_post;
             let decoded_orig_rate =
@@ -160,12 +161,37 @@ impl MqaSignalDetector {
                     "note": "No 36-bit MQA sync word found; elevated high-octave noise hint only",
                 }),
             )
+        } else if !is_1x_rate && tag_info.has_mqa_tag {
+            (
+                DetectorVerdict::Inconclusive,
+                0.40,
+                json!({
+                    "sync_hits": 0,
+                    "scanned": false,
+                    "sample_rate": self.sample_rate,
+                    "mqa_tag_only": true,
+                    "note": "MQA tags present on non-1x sample rate; 36-bit undecoded sync scan applies only to 44.1/48 kHz",
+                }),
+            )
+        } else if !is_1x_rate {
+            (
+                DetectorVerdict::Negative,
+                0.90,
+                json!({
+                    "sync_hits": 0,
+                    "scanned": false,
+                    "sample_rate": self.sample_rate,
+                    "mqa_tag_only": false,
+                    "note": "36-bit undecoded MQA sync scan applies only to 44.1/48 kHz",
+                }),
+            )
         } else {
             (
                 DetectorVerdict::Negative,
                 0.99,
                 json!({
                     "sync_hits": 0,
+                    "scanned": true,
                     "mqa_tag_only": tag_info.has_mqa_tag,
                 }),
             )
@@ -187,7 +213,7 @@ impl MqaSignalDetector {
                 "original_sample_rate_hz": tag_info.tag_original_sample_rate,
                 "mqa_studio_tag": tag_info.tag_mqa_studio,
                 "matched_fields": tag_info.matched_fields,
-                "mqa_tag_only": tag_info.has_mqa_tag && signal_rec.verdict == DetectorVerdict::Negative,
+                "mqa_tag_only": tag_info.has_mqa_tag && signal_rec.verdict != DetectorVerdict::Positive,
             }),
         );
 
@@ -419,5 +445,30 @@ mod tests {
         assert!(contains_positive_mqa_token("MQAENCODE"));
         assert_eq!(parse_sample_rate_tag("44.1 KHZ"), Some(44_100));
         assert_eq!(parse_sample_rate_tag("192000 HZ"), Some(192_000));
+    }
+
+    #[test]
+    fn non_1x_rate_marks_scanned_false_and_tagged_as_inconclusive() {
+        let pcm = vec![0i32; 2000 * 2];
+
+        let det_plain = MqaSignalDetector::new(96_000, 24);
+        let mut d1 = det_plain.clone();
+        d1.push_stereo_i32(&pcm);
+        let (sig1, tag1) = d1.finalize(&FlacHeaderInfo::default(), false);
+        assert_eq!(sig1.verdict, DetectorVerdict::Negative);
+        assert_eq!(sig1.detail["scanned"], false);
+        assert!(sig1.confidence < 0.99);
+        assert_eq!(tag1.verdict, DetectorVerdict::Negative);
+
+        let mut hdr = FlacHeaderInfo::default();
+        hdr.tags.push(("ENCODER".into(), "MQAEncode v1.1".into()));
+        let mut d2 = det_plain;
+        d2.push_stereo_i32(&pcm);
+        let (sig2, tag2) = d2.finalize(&hdr, false);
+        assert_eq!(sig2.verdict, DetectorVerdict::Inconclusive);
+        assert_eq!(sig2.detail["scanned"], false);
+        assert_eq!(sig2.detail["mqa_tag_only"], true);
+        assert_eq!(tag2.verdict, DetectorVerdict::Positive);
+        assert_eq!(tag2.detail["mqa_tag_only"], true);
     }
 }

@@ -191,7 +191,6 @@ CREATE INDEX IF NOT EXISTS idx_rec_candidate ON recommendations(candidate_file_i
 "#;
 
 const DROP_ALL_TABLES_SQL: &str = r#"
-PRAGMA foreign_keys = OFF;
 DROP TABLE IF EXISTS recommendations;
 DROP TABLE IF EXISTS recording_members;
 DROP TABLE IF EXISTS recordings;
@@ -205,7 +204,6 @@ DROP TABLE IF EXISTS runs;
 DROP TABLE IF EXISTS roots;
 DROP TABLE IF EXISTS schema_migrations;
 DROP TABLE IF EXISTS meta;
-PRAGMA foreign_keys = ON;
 "#;
 
 /// Verify an existing database opened strictly read-only without mutating anything.
@@ -259,110 +257,135 @@ pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
     )
     .map_err(|e| format!("failed to configure SQLite PRAGMAs: {e}"))?;
 
-    let table_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
-
-    if table_count == 0 {
-        create_fresh_latest(conn)?;
-        return Ok(SchemaInitOutcome::CreatedFresh {
-            version: DB_SCHEMA_VERSION,
-        });
-    }
-
     let app_id: i32 = conn
         .query_row("PRAGMA application_id", [], |r| r.get(0))
         .unwrap_or(0);
 
-    let meta_exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
+    let (outcome, set_app_id) = {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to start schema transaction: {e}"))?;
 
-    if !meta_exists {
-        return Err(
-            "refusing to overwrite a non-empty SQLite database that was not created by mqa_detector"
-                .into(),
-        );
-    }
+        let table_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
 
-    let stored_ver: Option<u32> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|e| format!("failed to read meta.schema_version: {e}"))?
-        .and_then(|s| s.parse::<u32>().ok());
+        if table_count == 0 {
+            create_fresh_latest(&tx)?;
+            let out = SchemaInitOutcome::CreatedFresh {
+                version: DB_SCHEMA_VERSION,
+            };
+            tx.commit()
+                .map_err(|e| format!("failed to commit schema creation: {e}"))?;
+            (out, true)
+        } else {
+            let meta_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
 
-    // Guard foreign DBs: if application_id is set to some other app, OR schema_version is absent
-    // and application_id != MQD_APPLICATION_ID, refuse to drop tables.
-    if app_id != 0 && app_id != MQD_APPLICATION_ID {
-        return Err(format!(
-            "refusing to open foreign SQLite database (application_id=0x{app_id:08X}, expected 0x{MQD_APPLICATION_ID:08X})"
-        ));
-    }
-    let Some(cur_ver) = stored_ver else {
-        if app_id != MQD_APPLICATION_ID {
-            return Err(
-                "refusing to overwrite foreign SQLite database with 'meta' table but no mqa_detector schema_version"
-                    .into(),
-            );
+            if !meta_exists {
+                return Err(
+                    "refusing to overwrite a non-empty SQLite database that was not created by mqa_detector"
+                        .into(),
+                );
+            }
+
+            let stored_ver: Option<u32> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| format!("failed to read meta.schema_version: {e}"))?
+                .and_then(|s| s.parse::<u32>().ok());
+
+            // Guard foreign DBs: if application_id is set to some other app, OR schema_version is absent
+            // and application_id != MQD_APPLICATION_ID, refuse to drop tables.
+            if app_id != 0 && app_id != MQD_APPLICATION_ID {
+                return Err(format!(
+                    "refusing to open foreign SQLite database (application_id=0x{app_id:08X}, expected 0x{MQD_APPLICATION_ID:08X})"
+                ));
+            }
+            match stored_ver {
+                None => {
+                    if app_id != MQD_APPLICATION_ID {
+                        return Err(
+                            "refusing to overwrite foreign SQLite database with 'meta' table but no mqa_detector schema_version"
+                                .into(),
+                        );
+                    }
+                    tx.execute_batch(DROP_ALL_TABLES_SQL)
+                        .map_err(|e| format!("failed to drop unversioned DB: {e}"))?;
+                    create_fresh_latest(&tx)?;
+                    tx.commit()
+                        .map_err(|e| format!("failed to commit unversioned DB recreation: {e}"))?;
+                    (
+                        SchemaInitOutcome::RecreatedFromEarlyVersion {
+                            from_version: 0,
+                            to_version: DB_SCHEMA_VERSION,
+                        },
+                        true,
+                    )
+                }
+                Some(cur_ver) if cur_ver > DB_SCHEMA_VERSION => {
+                    return Err(format!(
+                        "database schema version {cur_ver} is newer than this binary supports (v{DB_SCHEMA_VERSION}); upgrade mqa-detector rather than downgrading the database"
+                    ));
+                }
+                Some(cur_ver) if cur_ver == DB_SCHEMA_VERSION => {
+                    tx.execute_batch(SCHEMA_LATEST_SQL)
+                        .map_err(|e| format!("failed to verify schema v{DB_SCHEMA_VERSION}: {e}"))?;
+                    tx.commit()
+                        .map_err(|e| format!("failed to commit schema verification: {e}"))?;
+                    (SchemaInitOutcome::UpToDate { version: cur_ver }, app_id == 0)
+                }
+                Some(cur_ver) if cur_ver < MIN_MIGRATABLE_SCHEMA_VERSION => {
+                    tx.execute_batch(DROP_ALL_TABLES_SQL)
+                        .map_err(|e| format!("failed to drop early schema v{cur_ver}: {e}"))?;
+                    create_fresh_latest(&tx)?;
+                    tx.commit()
+                        .map_err(|e| format!("failed to commit schema recreation: {e}"))?;
+                    (
+                        SchemaInitOutcome::RecreatedFromEarlyVersion {
+                            from_version: cur_ver,
+                            to_version: DB_SCHEMA_VERSION,
+                        },
+                        true,
+                    )
+                }
+                Some(cur_ver) => {
+                    run_forward_migrations(&tx, cur_ver, DB_SCHEMA_VERSION)?;
+                    tx.commit()
+                        .map_err(|e| format!("failed to commit schema migration: {e}"))?;
+                    (
+                        SchemaInitOutcome::MigratedForward {
+                            from_version: cur_ver,
+                            to_version: DB_SCHEMA_VERSION,
+                        },
+                        true,
+                    )
+                }
+            }
         }
-        conn.execute_batch(DROP_ALL_TABLES_SQL)
-            .map_err(|e| format!("failed to drop unversioned DB: {e}"))?;
-        create_fresh_latest(conn)?;
-        return Ok(SchemaInitOutcome::RecreatedFromEarlyVersion {
-            from_version: 0,
-            to_version: DB_SCHEMA_VERSION,
-        });
     };
 
-    if cur_ver > DB_SCHEMA_VERSION {
-        return Err(format!(
-            "database schema version {cur_ver} is newer than this binary supports (v{DB_SCHEMA_VERSION}); upgrade mqa-detector rather than downgrading the database"
-        ));
+    if set_app_id {
+        let _ = conn.execute_batch(&format!("PRAGMA application_id = {MQD_APPLICATION_ID};"));
     }
-
-    if cur_ver == DB_SCHEMA_VERSION {
-        conn.execute_batch(SCHEMA_LATEST_SQL)
-            .map_err(|e| format!("failed to verify schema v{DB_SCHEMA_VERSION}: {e}"))?;
-        if app_id == 0 {
-            let _ = conn.execute_batch(&format!("PRAGMA application_id = {MQD_APPLICATION_ID};"));
-        }
-        return Ok(SchemaInitOutcome::UpToDate { version: cur_ver });
-    }
-
-    if cur_ver < MIN_MIGRATABLE_SCHEMA_VERSION {
-        conn.execute_batch(DROP_ALL_TABLES_SQL)
-            .map_err(|e| format!("failed to drop early schema v{cur_ver}: {e}"))?;
-        create_fresh_latest(conn)?;
-        return Ok(SchemaInitOutcome::RecreatedFromEarlyVersion {
-            from_version: cur_ver,
-            to_version: DB_SCHEMA_VERSION,
-        });
-    }
-
-    run_forward_migrations(conn, cur_ver, DB_SCHEMA_VERSION)?;
-    Ok(SchemaInitOutcome::MigratedForward {
-        from_version: cur_ver,
-        to_version: DB_SCHEMA_VERSION,
-    })
+    Ok(outcome)
 }
 
-fn create_fresh_latest(conn: &mut Connection) -> Result<(), String> {
+fn create_fresh_latest(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     let (now_str, _) = now_utc_rfc3339_and_epoch();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| format!("failed to start schema creation tx: {e}"))?;
     tx.execute_batch(SCHEMA_LATEST_SQL)
         .map_err(|e| format!("failed to apply schema v{DB_SCHEMA_VERSION}: {e}"))?;
     tx.execute(
@@ -390,9 +413,6 @@ fn create_fresh_latest(conn: &mut Connection) -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("{e}"))?;
-    tx.commit()
-        .map_err(|e| format!("failed to commit schema creation: {e}"))?;
-    let _ = conn.execute_batch(&format!("PRAGMA application_id = {MQD_APPLICATION_ID};"));
     Ok(())
 }
 
@@ -426,7 +446,7 @@ const FORWARD_MIGRATIONS: &[MigrationStep] = &[
 ];
 
 fn run_forward_migrations(
-    conn: &mut Connection,
+    tx: &rusqlite::Transaction<'_>,
     from_version: u32,
     to_version: u32,
 ) -> Result<(), String> {
@@ -439,10 +459,7 @@ fn run_forward_migrations(
             ));
         };
         let (now_str, _) = now_utc_rfc3339_and_epoch();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| format!("failed to start migration v{ver}->v{next}: {e}"))?;
-        apply_fn(&tx)?;
+        apply_fn(tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![next.to_string()],
@@ -459,10 +476,7 @@ fn run_forward_migrations(
             params![next, desc, now_str],
         )
         .map_err(|e| format!("{e}"))?;
-        tx.commit()
-            .map_err(|e| format!("failed to commit migration v{ver}->v{next}: {e}"))?;
         ver = next;
     }
-    let _ = conn.execute_batch(&format!("PRAGMA application_id = {MQD_APPLICATION_ID};"));
     Ok(())
 }

@@ -81,79 +81,130 @@ const BS1770_4X_POLYPHASE: [[f64; 12]; 4] = [
     ],
 ];
 
+/// Single-channel ITU-R BS.1770-4 Annex 2 4× oversampling 48-tap polyphase FIR true-peak state.
+#[derive(Debug, Clone)]
+struct TruePeakChannel4x {
+    hist: [f64; 12],
+    pos: usize,
+    in_over: bool,
+}
+
+impl TruePeakChannel4x {
+    fn new() -> Self {
+        Self {
+            hist: [0.0; 12],
+            pos: 0,
+            in_over: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, x: f64) -> (f64, u64) {
+        let mut max_peak = x.abs();
+        let mut overs = 0u64;
+        self.hist[self.pos] = x;
+        self.pos = (self.pos + 1) % 12;
+
+        for coeffs in &BS1770_4X_POLYPHASE {
+            let mut acc = 0.0;
+            let mut idx = self.pos;
+            for &c in coeffs {
+                acc += self.hist[idx] * c;
+                idx += 1;
+                if idx == 12 {
+                    idx = 0;
+                }
+            }
+            let a = acc.abs();
+            if a > 1.0 {
+                if !self.in_over {
+                    overs += 1;
+                    self.in_over = true;
+                }
+            } else {
+                self.in_over = false;
+            }
+            max_peak = max_peak.max(a);
+        }
+        (max_peak, overs)
+    }
+}
+
 /// ITU-R BS.1770-4 Annex 2 4× oversampling 48-tap polyphase FIR true-peak meter.
 ///
 /// Uses the official Table 4 coefficients unmodified (response −1.26 dB at 0.45·fs)
 /// and counts inter-sample overs as rising-edge excursion events rather than raw oversampled points.
 struct TruePeakMeter4x {
-    hist_l: [f64; 12],
-    hist_r: [f64; 12],
-    pos: usize,
+    ch_l: TruePeakChannel4x,
+    ch_r: TruePeakChannel4x,
     peak: f64,
-    in_over_l: bool,
-    in_over_r: bool,
     intersample_overs: u64,
 }
 
 impl TruePeakMeter4x {
     fn new() -> Self {
         Self {
-            hist_l: [0.0; 12],
-            hist_r: [0.0; 12],
-            pos: 0,
+            ch_l: TruePeakChannel4x::new(),
+            ch_r: TruePeakChannel4x::new(),
             peak: 0.0,
-            in_over_l: false,
-            in_over_r: false,
             intersample_overs: 0,
         }
     }
 
     #[inline]
     fn push_sample(&mut self, l: f64, r: f64, is_mono: bool) {
-        self.peak = self.peak.max(l.abs());
+        let (pl, ol) = self.ch_l.push(l);
+        self.peak = self.peak.max(pl);
+        self.intersample_overs += ol;
         if !is_mono {
-            self.peak = self.peak.max(r.abs());
+            let (pr, or) = self.ch_r.push(r);
+            self.peak = self.peak.max(pr);
+            self.intersample_overs += or;
         }
-        self.hist_l[self.pos] = l;
-        self.hist_r[self.pos] = r;
-        self.pos = (self.pos + 1) % 12;
+    }
+}
 
-        for coeffs in &BS1770_4X_POLYPHASE {
-            let mut acc_l = 0.0;
-            let mut acc_r = 0.0;
-            let mut idx = self.pos;
-            for &c in coeffs {
-                acc_l += self.hist_l[idx] * c;
-                if !is_mono {
-                    acc_r += self.hist_r[idx] * c;
-                }
-                idx += 1;
-                if idx == 12 {
-                    idx = 0;
-                }
+/// ITU-R BS.1770-4 Table 3 channel weighting factors `G_i` (FL/FR/FC = 1.0, LFE = 0.0,
+/// surround/back = 1.41).
+fn bs1770_channel_weights(channels: u8, channel_mask: u32) -> Vec<f64> {
+    let ch = usize::from(channels);
+    if ch == 0 {
+        return vec![1.0];
+    }
+    if channel_mask != 0 {
+        let mut weights = Vec::with_capacity(ch);
+        let mut mask = channel_mask;
+        for bit in 0..32u32 {
+            if weights.len() >= ch {
+                break;
             }
-            let al = acc_l.abs();
-            if al > 1.0 {
-                if !self.in_over_l {
-                    self.intersample_overs += 1;
-                    self.in_over_l = true;
-                }
-            } else {
-                self.in_over_l = false;
+            let flag = 1u32 << bit;
+            if (mask & flag) != 0 {
+                mask &= !flag;
+                let g = match flag {
+                    0x01 | 0x02 | 0x04 => 1.0,
+                    0x08 => 0.0,
+                    _ => 1.41,
+                };
+                weights.push(g);
             }
-            self.peak = self.peak.max(al);
-            if !is_mono {
-                let ar = acc_r.abs();
-                if ar > 1.0 {
-                    if !self.in_over_r {
-                        self.intersample_overs += 1;
-                        self.in_over_r = true;
-                    }
-                } else {
-                    self.in_over_r = false;
-                }
-                self.peak = self.peak.max(ar);
-            }
+        }
+        weights.resize(ch, 1.41);
+        return weights;
+    }
+    match ch {
+        1 => vec![1.0],
+        2 => vec![1.0, 1.0],
+        3 => vec![1.0, 1.0, 1.0],
+        4 => vec![1.0, 1.0, 1.41, 1.41],
+        5 => vec![1.0, 1.0, 1.0, 1.41, 1.41],
+        _ => {
+            let mut w = vec![1.41; ch];
+            w[0] = 1.0;
+            w[1] = 1.0;
+            w[2] = 1.0;
+            w[3] = 0.0;
+            w
         }
     }
 }
@@ -316,8 +367,13 @@ impl ChannelFlatRunTracker {
 pub struct DynamicsAnalyzer {
     sample_rate: u32,
     container_bits: u16,
+    channels: u8,
     is_mono: bool,
     total_frames: u64,
+    mc_weights: Vec<f64>,
+    mc_k_shelf: Vec<BiquadF64>,
+    mc_k_hp: Vec<BiquadF64>,
+    mc_tp: Vec<TruePeakChannel4x>,
 
     // TT DR Meter (3 s blocks)
     dr_block_frames: usize,
@@ -381,6 +437,17 @@ pub struct DynamicsAnalyzer {
 
 impl DynamicsAnalyzer {
     pub fn new(sample_rate: u32, container_bits: u16, is_mono: bool) -> Self {
+        Self::new_multichannel(sample_rate, container_bits, if is_mono { 1 } else { 2 }, 0)
+    }
+
+    pub fn new_multichannel(
+        sample_rate: u32,
+        container_bits: u16,
+        channels: u8,
+        channel_mask: u32,
+    ) -> Self {
+        let ch = channels.max(1);
+        let is_mono = ch == 1;
         let fs = sample_rate.max(8_000) as f64;
         let bits = container_bits.clamp(8, 32);
         let lsb = 1.0 / ((1_u64 << (bits - 1)) as f64);
@@ -388,12 +455,28 @@ impl DynamicsAnalyzer {
         let lsb_16 = 1.0 / 32_768.0;
         let clip_thresh_16 = 1.0 - 2.5 * lsb_16;
         let track_16_secondary = bits > 16;
+        let (mc_weights, mc_k_shelf, mc_k_hp, mc_tp) = if ch >= 3 {
+            let n = usize::from(ch);
+            (
+                bs1770_channel_weights(ch, channel_mask),
+                vec![BiquadF64::bs1770_shelf(fs); n],
+                vec![BiquadF64::bs1770_rlb_hp(fs); n],
+                vec![TruePeakChannel4x::new(); n],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
 
         Self {
             sample_rate: sample_rate.max(8_000),
             container_bits: bits,
+            channels: ch,
             is_mono,
             total_frames: 0,
+            mc_weights,
+            mc_k_shelf,
+            mc_k_hp,
+            mc_tp,
             dr_block_frames: (sample_rate.max(8_000) as usize) * 3,
             dr_cur_frames: 0,
             dr_sum_l2: 0.0,
@@ -458,150 +541,207 @@ impl DynamicsAnalyzer {
             self.total_frames += 1;
 
             // Sample peak & 4x true peak
-            self.sample_peak_l = self.sample_peak_l.max(al);
             self.sample_peak_linear = self.sample_peak_linear.max(al);
             if !is_mono {
-                self.sample_peak_r = self.sample_peak_r.max(ar);
                 self.sample_peak_linear = self.sample_peak_linear.max(ar);
             }
             self.true_peak_meter.push_sample(l, r, is_mono);
 
-            // Amplitude histogram for limiter ceiling density (count active samples > -60 dBFS)
-            let mut push_hist = |a: f64| {
-                if a > 1e-3 {
-                    self.active_samples += 1;
-                    let db = 20.0 * a.min(1.0).log10(); // <= 0.0
-                    let bin = ((-db) * 10.0).floor() as isize;
-                    if bin >= 0 && (bin as usize) < HIST_BINS {
-                        self.amp_hist[bin as usize] += 1;
-                    }
-                }
-            };
-            push_hist(al);
-            if !is_mono {
-                push_hist(ar);
-            }
-
-            // Clipping runs (>= 3 consecutive full-scale samples; single channel for mono)
-            if al >= self.clip_thresh {
-                self.clip_run_l += 1;
-                if self.clip_run_l == 3 {
-                    self.clipped_runs += 1;
-                    self.clipped_run_samples += 3;
-                } else if self.clip_run_l > 3 {
-                    self.clipped_run_samples += 1;
-                }
-            } else {
-                self.clip_run_l = 0;
-            }
-            if !is_mono {
-                if ar >= self.clip_thresh {
-                    self.clip_run_r += 1;
-                    if self.clip_run_r == 3 {
-                        self.clipped_runs += 1;
-                        self.clipped_run_samples += 3;
-                    } else if self.clip_run_r > 3 {
-                        self.clipped_run_samples += 1;
-                    }
-                } else {
-                    self.clip_run_r = 0;
-                }
-            }
-
-            // M7: 16-bit full-scale fallback for 16-in-24 padded files + flat-top ceiling trackers
-            self.flat_l.push(l);
-            if !is_mono {
-                self.flat_r.push(r);
-            }
-            if self.container_bits > 16 {
-                if al >= self.clip_thresh_16 {
-                    self.clip_run_l_16 += 1;
-                    if self.clip_run_l_16 == 3 {
-                        self.clipped_runs_16 += 1;
-                        self.clipped_run_samples_16 += 3;
-                    } else if self.clip_run_l_16 > 3 {
-                        self.clipped_run_samples_16 += 1;
-                    }
-                } else {
-                    self.clip_run_l_16 = 0;
-                }
-                if let Some(f16) = &mut self.flat_l_16 {
-                    f16.push(l);
-                }
-                if !is_mono {
-                    if ar >= self.clip_thresh_16 {
-                        self.clip_run_r_16 += 1;
-                        if self.clip_run_r_16 == 3 {
-                            self.clipped_runs_16 += 1;
-                            self.clipped_run_samples_16 += 3;
-                        } else if self.clip_run_r_16 > 3 {
-                            self.clipped_run_samples_16 += 1;
-                        }
-                    } else {
-                        self.clip_run_r_16 = 0;
-                    }
-                    if let Some(f16) = &mut self.flat_r_16 {
-                        f16.push(r);
-                    }
-                }
-            }
-
-            // 3-second TT DR Meter block accumulation
-            self.dr_sum_l2 += l * l;
-            self.dr_peak_l = self.dr_peak_l.max(al);
-            if !is_mono {
-                self.dr_sum_r2 += r * r;
-                self.dr_peak_r = self.dr_peak_r.max(ar);
-            }
-            self.dr_cur_frames += 1;
-            if self.dr_cur_frames >= self.dr_block_frames {
-                self.flush_dr_block();
-            }
-
-            // 1-second crest factor & envelope
-            if is_mono {
-                self.sec_sum_sq += l * l;
-                self.sec_peak = self.sec_peak.max(al);
-            } else {
-                self.sec_sum_sq += 0.5 * (l * l + r * r);
-                self.sec_peak = self.sec_peak.max(al).max(ar);
-            }
-            self.sec_cur_frames += 1;
-            if self.sec_cur_frames >= self.sec_frames {
-                self.flush_1s_block();
-            }
+            self.push_frame_basics(l, r, is_mono);
 
             // BS.1770 K-weighting: M16 fix — mono sums ONE channel (kl²), stereo sums kl² + kr²!
             let kl = self.k_hp_l.process(self.k_shelf_l.process(l));
-            if is_mono {
-                self.cur_hop_energy += kl * kl;
+            let frame_energy = if is_mono {
+                kl * kl
             } else {
                 let kr = self.k_hp_r.process(self.k_shelf_r.process(r));
-                self.cur_hop_energy += kl * kl + kr * kr;
-            }
-            self.cur_hop_frames += 1;
-            if self.cur_hop_frames >= self.hop_frames_100ms {
-                let hop_ms = self.cur_hop_energy / (self.cur_hop_frames as f64);
+                kl * kl + kr * kr
+            };
+            self.push_r128_energy(frame_energy);
+        }
+    }
 
-                self.recent_hops_4.rotate_left(1);
-                self.recent_hops_4[3] = hop_ms;
-                self.recent_hops_4_filled = (self.recent_hops_4_filled + 1).min(4);
-                if self.recent_hops_4_filled == 4 {
-                    let b400 = 0.25 * self.recent_hops_4.iter().sum::<f64>();
-                    self.blocks_400ms.push(b400);
+    /// Streaming multichannel update: uses BS.1770-4 Table 3 channel weights (ignoring LFE)
+    /// for integrated loudness, loudness range, sample peak, and 4× true peak across all channels.
+    pub fn push_multichannel(
+        &mut self,
+        interleaved: &[i32],
+        scale: f64,
+        left: &[f64],
+        right: &[f64],
+    ) {
+        if self.channels <= 2 {
+            self.push_stereo(left, right);
+            return;
+        }
+        let ch = usize::from(self.channels);
+        let n = left.len().min(right.len()).min(interleaved.len() / ch);
+        for i in 0..n {
+            let l = left[i];
+            let r = right[i];
+            self.total_frames += 1;
+
+            self.push_frame_basics(l, r, false);
+
+            let frame = &interleaved[i * ch..(i + 1) * ch];
+            let mut frame_energy = 0.0;
+            for c in 0..ch {
+                let w = self.mc_weights[c];
+                if w <= 0.0 {
+                    continue;
                 }
-
-                self.recent_hops_30[self.recent_hops_30_pos] = hop_ms;
-                self.recent_hops_30_pos = (self.recent_hops_30_pos + 1) % 30;
-                self.recent_hops_30_filled = (self.recent_hops_30_filled + 1).min(30);
-                if self.recent_hops_30_filled == 30 {
-                    let b3s = self.recent_hops_30.iter().sum::<f64>() / 30.0;
-                    self.blocks_3s.push(b3s);
-                }
-
-                self.cur_hop_energy = 0.0;
-                self.cur_hop_frames = 0;
+                let s = (frame[c] as f64) * scale;
+                self.sample_peak_linear = self.sample_peak_linear.max(s.abs());
+                let (pk, ov) = self.mc_tp[c].push(s);
+                self.true_peak_meter.peak = self.true_peak_meter.peak.max(pk);
+                self.true_peak_meter.intersample_overs += ov;
+                let kc = self.mc_k_hp[c].process(self.mc_k_shelf[c].process(s));
+                frame_energy += w * kc * kc;
             }
+            self.push_r128_energy(frame_energy);
+        }
+    }
+
+    #[inline]
+    fn push_frame_basics(&mut self, l: f64, r: f64, is_mono: bool) {
+        let al = l.abs();
+        let ar = r.abs();
+        self.sample_peak_l = self.sample_peak_l.max(al);
+        if !is_mono {
+            self.sample_peak_r = self.sample_peak_r.max(ar);
+        }
+
+        // Amplitude histogram for limiter ceiling density (count active samples > -60 dBFS)
+        let mut push_hist = |a: f64| {
+            if a > 1e-3 {
+                self.active_samples += 1;
+                let db = 20.0 * a.min(1.0).log10(); // <= 0.0
+                let bin = ((-db) * 10.0).floor() as isize;
+                if bin >= 0 && (bin as usize) < HIST_BINS {
+                    self.amp_hist[bin as usize] += 1;
+                }
+            }
+        };
+        push_hist(al);
+        if !is_mono {
+            push_hist(ar);
+        }
+
+        // Clipping runs (>= 3 consecutive full-scale samples; single channel for mono)
+        if al >= self.clip_thresh {
+            self.clip_run_l += 1;
+            if self.clip_run_l == 3 {
+                self.clipped_runs += 1;
+                self.clipped_run_samples += 3;
+            } else if self.clip_run_l > 3 {
+                self.clipped_run_samples += 1;
+            }
+        } else {
+            self.clip_run_l = 0;
+        }
+        if !is_mono {
+            if ar >= self.clip_thresh {
+                self.clip_run_r += 1;
+                if self.clip_run_r == 3 {
+                    self.clipped_runs += 1;
+                    self.clipped_run_samples += 3;
+                } else if self.clip_run_r > 3 {
+                    self.clipped_run_samples += 1;
+                }
+            } else {
+                self.clip_run_r = 0;
+            }
+        }
+
+        // M7: 16-bit full-scale fallback for 16-in-24 padded files + flat-top ceiling trackers
+        self.flat_l.push(l);
+        if !is_mono {
+            self.flat_r.push(r);
+        }
+        if self.container_bits > 16 {
+            if al >= self.clip_thresh_16 {
+                self.clip_run_l_16 += 1;
+                if self.clip_run_l_16 == 3 {
+                    self.clipped_runs_16 += 1;
+                    self.clipped_run_samples_16 += 3;
+                } else if self.clip_run_l_16 > 3 {
+                    self.clipped_run_samples_16 += 1;
+                }
+            } else {
+                self.clip_run_l_16 = 0;
+            }
+            if let Some(f16) = &mut self.flat_l_16 {
+                f16.push(l);
+            }
+            if !is_mono {
+                if ar >= self.clip_thresh_16 {
+                    self.clip_run_r_16 += 1;
+                    if self.clip_run_r_16 == 3 {
+                        self.clipped_runs_16 += 1;
+                        self.clipped_run_samples_16 += 3;
+                    } else if self.clip_run_r_16 > 3 {
+                        self.clipped_run_samples_16 += 1;
+                    }
+                } else {
+                    self.clip_run_r_16 = 0;
+                }
+                if let Some(f16) = &mut self.flat_r_16 {
+                    f16.push(r);
+                }
+            }
+        }
+
+        // 3-second TT DR Meter block accumulation
+        self.dr_sum_l2 += l * l;
+        self.dr_peak_l = self.dr_peak_l.max(al);
+        if !is_mono {
+            self.dr_sum_r2 += r * r;
+            self.dr_peak_r = self.dr_peak_r.max(ar);
+        }
+        self.dr_cur_frames += 1;
+        if self.dr_cur_frames >= self.dr_block_frames {
+            self.flush_dr_block();
+        }
+
+        // 1-second crest factor & envelope
+        if is_mono {
+            self.sec_sum_sq += l * l;
+            self.sec_peak = self.sec_peak.max(al);
+        } else {
+            self.sec_sum_sq += 0.5 * (l * l + r * r);
+            self.sec_peak = self.sec_peak.max(al).max(ar);
+        }
+        self.sec_cur_frames += 1;
+        if self.sec_cur_frames >= self.sec_frames {
+            self.flush_1s_block();
+        }
+    }
+
+    #[inline]
+    fn push_r128_energy(&mut self, frame_energy: f64) {
+        self.cur_hop_energy += frame_energy;
+        self.cur_hop_frames += 1;
+        if self.cur_hop_frames >= self.hop_frames_100ms {
+            let hop_ms = self.cur_hop_energy / (self.cur_hop_frames as f64);
+
+            self.recent_hops_4.rotate_left(1);
+            self.recent_hops_4[3] = hop_ms;
+            self.recent_hops_4_filled = (self.recent_hops_4_filled + 1).min(4);
+            if self.recent_hops_4_filled == 4 {
+                let b400 = 0.25 * self.recent_hops_4.iter().sum::<f64>();
+                self.blocks_400ms.push(b400);
+            }
+
+            self.recent_hops_30[self.recent_hops_30_pos] = hop_ms;
+            self.recent_hops_30_pos = (self.recent_hops_30_pos + 1) % 30;
+            self.recent_hops_30_filled = (self.recent_hops_30_filled + 1).min(30);
+            if self.recent_hops_30_filled == 30 {
+                let b3s = self.recent_hops_30.iter().sum::<f64>() / 30.0;
+                self.blocks_3s.push(b3s);
+            }
+
+            self.cur_hop_energy = 0.0;
+            self.cur_hop_frames = 0;
         }
     }
 
@@ -735,7 +875,8 @@ impl DynamicsAnalyzer {
         let true_peak_dbtp = lin_to_db(true_peak_lin);
         let plr = lufs_i.map(|l| true_peak_dbtp - l);
 
-        // Exact 0.1 dB (1 bin) and 0.5 dB (5 bins) limiter ceiling windows
+        // Exact 0.1 dB (1 bin) and 0.5 dB (5 bins) limiter ceiling windows anchored to the
+        // 99.95th percentile of active samples so a single stray spike cannot mask a shelf.
         let peak_bin = if self.sample_peak_linear > 1e-3 {
             ((-sample_peak_dbfs) * 10.0)
                 .floor()
@@ -743,11 +884,25 @@ impl DynamicsAnalyzer {
         } else {
             HIST_BINS - 1
         };
+        let ceiling_bin = if self.active_samples >= 2_000 {
+            let mut cum = 0u64;
+            let mut found = peak_bin;
+            for b in 0..HIST_BINS {
+                cum = cum.saturating_add(self.amp_hist[b]);
+                if cum.saturating_mul(2_000) >= self.active_samples {
+                    found = b;
+                    break;
+                }
+            }
+            found
+        } else {
+            peak_bin
+        };
         let (limiter_pct_01db, limiter_pct_05db) = if self.active_samples > 0 {
-            let hi_01 = peak_bin.min(HIST_BINS - 1);
-            let hi_05 = (peak_bin + 4).min(HIST_BINS - 1);
-            let c01: u64 = self.amp_hist[peak_bin..=hi_01].iter().sum();
-            let c05: u64 = self.amp_hist[peak_bin..=hi_05].iter().sum();
+            let hi_01 = ceiling_bin.min(HIST_BINS - 1);
+            let hi_05 = (ceiling_bin + 4).min(HIST_BINS - 1);
+            let c01: u64 = self.amp_hist[ceiling_bin..=hi_01].iter().sum();
+            let c05: u64 = self.amp_hist[ceiling_bin..=hi_05].iter().sum();
             (
                 100.0 * (c01 as f64) / (self.active_samples as f64),
                 100.0 * (c05 as f64) / (self.active_samples as f64),
@@ -1199,5 +1354,91 @@ mod tests {
         assert_eq!(shelf.s2, 0.0);
         assert_eq!(hp.s1, 0.0);
         assert_eq!(hp.s2, 0.0);
+    }
+
+    #[test]
+    fn multichannel_bs1770_weights_center_surround_and_ignores_lfe() {
+        let fs = 48_000u32;
+        let frames = fs as usize * 2;
+        let scale = 1.0 / 32_768.0;
+        let amp = 0.25_f64;
+        let zeros = vec![0.0_f64; frames];
+
+        let run_single_ch = |ch_idx: usize, amp_val: f64| -> BTreeMap<String, f64> {
+            let mut inter = vec![0i32; frames * 6];
+            for i in 0..frames {
+                let s = (amp_val * (2.0 * PI * 1_000.0 * (i as f64) / (fs as f64)).sin() * 32_768.0)
+                    .round() as i32;
+                inter[i * 6 + ch_idx] = s;
+            }
+            let mut da = DynamicsAnalyzer::new_multichannel(fs, 16, 6, 0);
+            da.push_multichannel(&inter, scale, &zeros, &zeros);
+            let mut m = BTreeMap::new();
+            let mut d = Vec::new();
+            da.finalize(&mut m, &mut d);
+            m
+        };
+
+        // Mono reference (1 kHz sine at amp = 0.25)
+        let mono_sig: Vec<f64> = (0..frames)
+            .map(|i| amp * (2.0 * PI * 1_000.0 * (i as f64) / (fs as f64)).sin())
+            .collect();
+        let mut da_mono = DynamicsAnalyzer::new(fs, 16, true);
+        da_mono.push_stereo(&mono_sig, &mono_sig);
+        let mut m_mono = BTreeMap::new();
+        let mut d_mono = Vec::new();
+        da_mono.finalize(&mut m_mono, &mut d_mono);
+
+        // Center (idx 2, G=1.0) matches mono LUFS & TP
+        let m_c = run_single_ch(2, amp);
+        assert!(
+            (m_c["lufs_i"] - m_mono["lufs_i"]).abs() < 0.05,
+            "center={} mono={}",
+            m_c["lufs_i"],
+            m_mono["lufs_i"]
+        );
+        assert!((m_c["true_peak_dbtp"] - m_mono["true_peak_dbtp"]).abs() < 0.05);
+
+        // Surround (idx 4, G=1.41) is ~+1.49 dB louder than Center while TP matches Center
+        let m_ls = run_single_ch(4, amp);
+        let diff_ls = m_ls["lufs_i"] - m_c["lufs_i"];
+        assert!(
+            (diff_ls - 10.0 * 1.41_f64.log10()).abs() < 0.05,
+            "surround diff={diff_ls}"
+        );
+        assert!((m_ls["true_peak_dbtp"] - m_c["true_peak_dbtp"]).abs() < 0.05);
+
+        // LFE (idx 3, G=0.0) contributes nothing to LUFS or TP even at full scale
+        let m_lfe = run_single_ch(3, 0.9);
+        assert!(!m_lfe.contains_key("lufs_i"), "LFE must not produce lufs_i: {m_lfe:?}");
+        assert!(
+            m_lfe["true_peak_dbtp"] < -100.0,
+            "LFE must not contribute to true_peak_dbtp: {}",
+            m_lfe["true_peak_dbtp"]
+        );
+    }
+
+    #[test]
+    fn limiter_ceiling_ignores_single_stray_spike_above_brickwall_shelf() {
+        let fs = 48_000u32;
+        let n = fs as usize;
+        let shelf = 10.0_f64.powf(-1.05 / 20.0); // cleanly inside [-1.1, -1.0) dBFS bin
+        let mut sig = vec![shelf; n];
+        sig[n / 2] = 1.0; // single stray 0.0 dBFS impulse
+        let mut da = DynamicsAnalyzer::new(fs, 24, true);
+        da.push_stereo(&sig, &sig);
+        let mut m = BTreeMap::new();
+        let mut d = Vec::new();
+        da.finalize(&mut m, &mut d);
+        assert!(
+            m["limiter_pct_01db"] > 99.0,
+            "expected >99% at shelf, got {}",
+            m["limiter_pct_01db"]
+        );
+        assert!(
+            m["limiter_pct_05db"] > 99.0,
+            "expected >99% in 0.5 dB shelf window, got {}",
+            m["limiter_pct_05db"]
+        );
     }
 }
