@@ -512,6 +512,23 @@ fn fold_diacritics_ligatures_and_apostrophes(s: &str) -> String {
 }
 
 /// Extract normalized `(mbid, isrc, norm_artist, norm_title, norm_album)` from raw Vorbis tags.
+fn is_canonical_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn extract_identity_tags(
     tags: &[(String, String)],
     fallback_rel_path: &str,
@@ -528,8 +545,10 @@ pub fn extract_identity_tags(
         None
     };
 
-    let mbid = first(&["MUSICBRAINZ_RECORDINGID", "MUSICBRAINZ_TRACKID", "UFID"])
-        .map(|s| s.to_ascii_lowercase());
+    // Only accept canonical 36-character UUIDs from dedicated MusicBrainz tags (never arbitrary UFID).
+    let mbid = first(&["MUSICBRAINZ_RECORDINGID", "MUSICBRAINZ_TRACKID"])
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| is_canonical_uuid(s));
     let isrc = first(&["ISRC"]).map(|s| {
         s.chars()
             .filter(|c| c.is_ascii_alphanumeric())
@@ -681,5 +700,27 @@ mod tests {
             normalize_tag_text("Song (Live 1975, 2011 Remaster)"),
             normalize_tag_text("Song (2011 Remaster)")
         );
+    }
+
+    #[test]
+    fn mbid_rejects_ufid_and_non_uuid_strings() {
+        let valid_uuid = "123e4567-e89b-12d3-a456-426614174000";
+        let (mbid_ufid, _, _, _, _) = extract_identity_tags(
+            &[("UFID".into(), valid_uuid.into())],
+            "track.flac",
+        );
+        assert_eq!(mbid_ufid, None, "UFID must not be accepted as MBID");
+
+        let (mbid_bad, _, _, _, _) = extract_identity_tags(
+            &[("MUSICBRAINZ_RECORDINGID".into(), "not-a-uuid".into())],
+            "track.flac",
+        );
+        assert_eq!(mbid_bad, None);
+
+        let (mbid_ok, _, _, _, _) = extract_identity_tags(
+            &[("MUSICBRAINZ_RECORDINGID".into(), valid_uuid.to_ascii_uppercase())],
+            "track.flac",
+        );
+        assert_eq!(mbid_ok.as_deref(), Some(valid_uuid));
     }
 }

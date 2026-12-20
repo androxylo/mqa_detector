@@ -20,12 +20,15 @@ pub mod stereo;
 
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use serde_json::json;
 
-use crate::flac::FlacStreamReader;
-use crate::types::{DetectionRecord, DetectorVerdict, TrackAnalysis};
+use crate::flac::{FlacStreamReader, skip_id3v2_prefix_streaming};
+use crate::hash::{SharedTeeReader, stat_file_meta};
+use crate::types::{DetectionRecord, DetectorVerdict, FileIdentity, TrackAnalysis};
 
 use self::accuraterip::AccurateRipDetector;
 use self::bitstream::BitstreamDetector;
@@ -101,8 +104,8 @@ struct MonoDownsampler11k {
 
 impl MonoDownsampler11k {
     fn new(input_rate: u32) -> Self {
-        let fs = input_rate.max(8_000) as f64;
-        let ratio = fs / (CHROMAPRINT_SAMPLE_RATE as f64);
+        let ratio = (input_rate.max(1) as f64) / (CHROMAPRINT_SAMPLE_RATE as f64);
+        let filter_fs = input_rate.max(8_000) as f64;
         let filter_active = input_rate > CHROMAPRINT_SAMPLE_RATE;
         // 4th-order Butterworth Q values: 0.5411961 and 1.3065630
         Self {
@@ -111,8 +114,8 @@ impl MonoDownsampler11k {
             prev: 0.0,
             has_prev: false,
             filter_active,
-            lp1: LowpassBiquad::new(fs, 4_600.0, 0.541_196_1),
-            lp2: LowpassBiquad::new(fs, 4_600.0, 1.306_563_0),
+            lp1: LowpassBiquad::new(filter_fs, 4_600.0, 0.541_196_1),
+            lp2: LowpassBiquad::new(filter_fs, 4_600.0, 1.306_563_0),
             max_samples: CHROMAPRINT_SAMPLE_RATE as usize * CHROMAPRINT_MAX_SECONDS,
             out: Vec::with_capacity(65_536),
         }
@@ -301,6 +304,31 @@ impl ChromaprintDownmixer {
 /// Analyze a FLAC file in a single streaming decode pass (strictly read-only).
 pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
     let mut reader = FlacStreamReader::open(path)?;
+    Ok(analyze_flac_reader(path, &mut reader))
+}
+
+/// Analyze a FLAC file AND compute its full-file SHA-256 + 4 KiB head hash in a single
+/// sequential read pass (strictly read-only). Drains any trailing bytes after FLAC EOF so
+/// `FileIdentity` matches `compute_file_identity` bit-for-bit.
+pub fn analyze_flac_file_with_identity(path: &Path) -> Result<(FileIdentity, TrackAnalysis), String> {
+    let (size, mtime, created_at) = stat_file_meta(path)?;
+    let file =
+        File::open(path).map_err(|e| format!("failed to open FLAC '{}': {e}", path.display()))?;
+    let tee = SharedTeeReader::new(BufReader::with_capacity(64 * 1024, file));
+    let analysis = {
+        let prefixed = skip_id3v2_prefix_streaming(tee.clone())
+            .map_err(|e| format!("failed to parse FLAC '{}': {e}", path.display()))?;
+        let mut reader = FlacStreamReader::from_reader(prefixed)
+            .map_err(|e| format!("failed to parse FLAC '{}': {e}", path.display()))?;
+        analyze_flac_reader(path, &mut reader)
+    };
+    let identity = tee
+        .drain_and_finalize(size, mtime, created_at)
+        .map_err(|e| format!("failed to hash FLAC '{}': {e}", path.display()))?;
+    Ok((identity, analysis))
+}
+
+fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -> TrackAnalysis {
     let header = reader.header().clone();
 
     let ch = usize::from(header.channels);
@@ -496,7 +524,7 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
         apply_partial_decode_downgrade(&mut detections, decoded_frames, header.total_samples);
     }
 
-    Ok(TrackAnalysis {
+    TrackAnalysis {
         header,
         decoded_frames,
         duration_s,
@@ -507,7 +535,7 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
         detections,
         loudness_envelope_db,
         chromaprint_pcm_11025: downsampler.finalize(is_polarity_inverted),
-    })
+    }
 }
 
 /// M3: Downgrade every non-integrity detector to `Inconclusive` with confidence scaled by the
@@ -652,5 +680,73 @@ mod tests {
         }
         assert_eq!(lp.s1, 0.0);
         assert_eq!(lp.s2, 0.0);
+    }
+
+    #[test]
+    fn downsampler_preserves_ratio_below_8khz() {
+        // At 4,000 Hz -> 11,025 Hz, 4,000 input samples (~1 s) must produce ~11,025 output samples
+        // (ratio = 4000 / 11025 ≈ 0.3628), NOT ~5,512 from clamping input_rate to 8,000.
+        let mut ds = MonoDownsampler11k::new(4_000);
+        let input = vec![0.25_f64; 4_000];
+        ds.push_mono(&input);
+        assert!(
+            ds.out.len() >= 10_900 && ds.out.len() <= 11_150,
+            "unexpected upsampled length for 4 kHz -> 11.025 kHz: {}",
+            ds.out.len()
+        );
+    }
+
+    #[test]
+    fn single_pass_tee_matches_separate_hash_and_decode_plain_and_id3v2() {
+        use flac_codec::encode::{FlacSampleWriter, Options};
+        use std::io::Cursor;
+
+        let samples: Vec<i32> = (0..4_096)
+            .flat_map(|i| {
+                let s = ((i * 31) % 12_000) as i32 - 6_000;
+                [s, -s]
+            })
+            .collect();
+        let mut cur = Cursor::new(Vec::new());
+        let mut writer = FlacSampleWriter::new(
+            &mut cur,
+            Options::default(),
+            44_100,
+            16,
+            2,
+            Some(samples.len() as u64),
+        )
+        .unwrap();
+        writer.write(&samples).unwrap();
+        writer.finalize().unwrap();
+        let raw_flac = cur.into_inner();
+
+        let dir = std::env::temp_dir().join(format!("mqd_tee_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let plain_path = dir.join("plain.flac");
+        std::fs::write(&plain_path, &raw_flac).unwrap();
+
+        // ID3v2.3 tag prefix + trailing padding bytes to confirm drain_and_finalize hashes everything!
+        let mut id3_bytes = Vec::from(&b"ID3\x03\x00\x00\x00\x00\x00\x20"[..]);
+        id3_bytes.extend(std::iter::repeat_n(0x41u8, 32));
+        id3_bytes.extend_from_slice(&raw_flac);
+        id3_bytes.extend_from_slice(b"TRAILING_BYTES_FOR_TEE_DRAIN");
+        let id3_path = dir.join("id3_prefixed.flac");
+        std::fs::write(&id3_path, &id3_bytes).unwrap();
+
+        for p in [&plain_path, &id3_path] {
+            let expected_id = crate::hash::compute_file_identity(p).unwrap();
+            let expected_an = analyze_flac_file(p).unwrap();
+            let (tee_id, tee_an) = analyze_flac_file_with_identity(p).unwrap();
+            assert_eq!(tee_id, expected_id, "tee identity mismatch for {}", p.display());
+            assert_eq!(tee_an.decoded_frames, expected_an.decoded_frames);
+            assert_eq!(tee_an.audio_md5, expected_an.audio_md5);
+            assert_eq!(tee_an.detections.len(), expected_an.detections.len());
+            assert_eq!(tee_an.metrics, expected_an.metrics);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

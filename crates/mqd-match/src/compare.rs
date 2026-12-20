@@ -869,14 +869,15 @@ fn evaluate_replacement(
         return None;
     }
 
-    // Always protect dynamics — never let a brickwalled loud remaster beat a dynamic track,
-    // even when rescuing an MQA or lossy hard-gated file.
+    // Always protect dynamics — never let a brickwalled, missing-DR, or NaN-DR candidate beat a
+    // healthy dynamic track, even when rescuing an MQA or lossy hard-gated file.
     if current.file.status == "ok" {
-        if let (Some(&dr_cur), Some(&dr_cand)) =
-            (current.metrics.get("dr"), candidate.metrics.get("dr"))
-        {
-            if dr_cur.is_finite() && dr_cand.is_finite() && dr_cand < dr_cur - 1.0 {
-                return None;
+        if let Some(&dr_cur) = current.metrics.get("dr") {
+            if dr_cur.is_finite() {
+                match candidate.metrics.get("dr").copied() {
+                    Some(dr_cand) if dr_cand.is_finite() && dr_cand >= dr_cur - 1.0 => {}
+                    _ => return None,
+                }
             }
         }
     }
@@ -1262,5 +1263,27 @@ mod tests {
         assert_eq!((full3, partial3), (1, 0), "M22: consistent regression-free album must emit full album rec");
         assert_eq!(recs.len(), 1);
         assert!(recs[0].album_level && !recs[0].partial_album);
+    }
+
+    #[test]
+    fn dr_guard_rejects_nan_and_missing_dr_candidates() {
+        let cur = make_view(1, 70.0, None, 12.0, 25.0);
+        let cand_nan = make_view(2, 90.0, None, f64::NAN, 30.0);
+        let mut cand_missing = make_view(3, 90.0, None, 12.0, 30.0);
+        cand_missing.metrics.remove("dr");
+        let cand_ok = make_view(4, 90.0, None, 11.5, 30.0);
+
+        assert!(
+            evaluate_replacement(&cur, &cand_nan, Some(false), 8.0).is_none(),
+            "NaN dr_cand must be rejected by DR guard"
+        );
+        assert!(
+            evaluate_replacement(&cur, &cand_missing, Some(false), 8.0).is_none(),
+            "missing dr_cand must be rejected when current DR is finite"
+        );
+        assert!(
+            evaluate_replacement(&cur, &cand_ok, Some(false), 8.0).is_some(),
+            "valid candidate within 1.0 dB DR must pass"
+        );
     }
 }

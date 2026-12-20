@@ -145,10 +145,11 @@ pub fn render_report(
                     .score
                     .map(|v| format!("{v:>5.1}"))
                     .unwrap_or_else(|| "    -".into());
-                let track = truncate_left(&r.rel_path, 36);
+                let track = truncate_left(&sanitize_terminal(&r.rel_path), 36);
+                let exp = sanitize_terminal(&r.explanation);
                 out.push_str(&format!(
                     "{:<5} {} {} {:<13} {:<36} {}\n",
-                    r.grade, sc_s, dr_s, r.format, track, r.explanation
+                    r.grade, sc_s, dr_s, r.format, track, exp
                 ));
             }
             if rows.is_empty() {
@@ -221,9 +222,9 @@ fn render_recommendations(
                     level_label(r),
                     r.delta,
                     master_label(r.same_master),
-                    r.reason,
-                    r.current_path,
-                    r.candidate_path
+                    sanitize_terminal(&r.reason),
+                    sanitize_terminal(&r.current_path),
+                    sanitize_terminal(&r.candidate_path)
                 ));
             }
             if recs.is_empty() {
@@ -322,6 +323,48 @@ pub fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Strip ANSI CSI (`\x1b[...<final>`) and OSC (`\x1b]...(\x07|\x1b\\)`) escape sequences plus C0/C1
+/// control characters (keeping `\t` and `\n`) so untrusted tags/filenames cannot spoof terminal output.
+pub fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let code = ch as u32;
+        if (code < 0x20 && ch != '\t' && ch != '\n') || code == 0x7F || (0x80..=0x9F).contains(&code)
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn truncate_left(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max_chars {
@@ -353,5 +396,11 @@ mod tests {
             html_escape("<script>'alert'</script>"),
             "&lt;script&gt;&#39;alert&#39;&lt;/script&gt;"
         );
+    }
+
+    #[test]
+    fn sanitize_terminal_strips_ansi_and_control_chars() {
+        let dirty = "\x1b[31mRed\x1b[0m \x1b]0;EvilTitle\x07\x1b]52;c;abcd\x1b\\Track\x00\x07\x7f\u{0085} – Café\tOK\n";
+        assert_eq!(sanitize_terminal(dirty), "Red Track – Café\tOK\n");
     }
 }

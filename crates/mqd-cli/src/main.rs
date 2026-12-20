@@ -25,7 +25,7 @@ use mqd_db::stats::{compute_library_stats, render_stats_text};
 use mqd_db::trends::{DateAxis, TimeBucket, compute_date_trends, render_trends_text};
 use mqd_match::compare::{CompareOptions, run_comparison};
 
-use crate::report::{ReportFilter, ReportFormat, render_report};
+use crate::report::{ReportFilter, ReportFormat, render_report, sanitize_terminal};
 use crate::scanner::{SampleMode, ScanOptions, scan_folder};
 
 #[derive(Parser)]
@@ -591,7 +591,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                         out.push_str(&format!(
                             "  [{}] {} (added {})\n",
                             r.role.as_str(),
-                            r.path,
+                            sanitize_terminal(&r.path),
                             r.created_at
                         ));
                     }
@@ -671,11 +671,17 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                         .rel_path
                         .replace('/', std::path::MAIN_SEPARATOR_STR),
                 );
-                out.push_str(&format!("File:              {}\n", full_path.display()));
+                out.push_str(&format!(
+                    "File:              {}\n",
+                    sanitize_terminal(&full_path.display().to_string())
+                ));
                 out.push_str(&format!("Role:              {}\n", view.file.root_role.as_str()));
                 out.push_str(&format!("Status:            {}\n", view.file.status));
                 if let Some(err) = &view.file.error_message {
-                    out.push_str(&format!("Error:             {err}\n"));
+                    out.push_str(&format!(
+                        "Error:             {}\n",
+                        sanitize_terminal(err)
+                    ));
                 }
                 out.push_str(&format!(
                     "Audio:             {} ch, {} Hz, {}-bit, {:.2} s\n",
@@ -711,7 +717,9 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                 if let Some(s) = &view.score {
                     out.push_str(&format!(
                         "\nScore:             {:.1}/100 (Grade {}) — {}\n",
-                        s.score, s.grade, s.explanation
+                        s.score,
+                        s.grade,
+                        sanitize_terminal(&s.explanation)
                     ));
                     out.push_str(&format!(
                         "Dimensions:        auth={:.1}  dyn={:.1}  master={:.1}  chan={:.1}  res={:.1}\n",
@@ -729,7 +737,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                         d.detector,
                         d.verdict.as_str(),
                         d.confidence,
-                        d.detail
+                        sanitize_terminal(&d.detail.to_string())
                     ));
                 }
                 out.push_str("\nMetrics:\n");

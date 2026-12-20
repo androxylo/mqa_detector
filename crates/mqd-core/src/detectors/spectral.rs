@@ -436,48 +436,81 @@ impl SpectralAnalyzer {
             Some(10.0 * mx.max(1e-24).log10())
         };
 
-        let ref_mid_db = band_db(&self.psd_mid_sum, 1_000.0, 10_000.0_f64.min(nyq_f * 0.8))
+        let mid_power: f64 = self.psd_mid_sum.iter().copied().sum();
+        let side_power: f64 = self.psd_side_sum.iter().copied().sum();
+        let using_side_psd = !self.is_mono && side_power > 4.0 * mid_power && side_power > 0.0;
+        let primary_psd = if using_side_psd {
+            &self.psd_side_sum
+        } else {
+            &self.psd_mid_sum
+        };
+
+        let ref_mid_db = band_db(primary_psd, 1_000.0, 10_000.0_f64.min(nyq_f * 0.8))
             .unwrap_or(-60.0);
 
-        // 1. Fake hi-res (M22: narrow adjacent bands around 22.05/24 kHz AND 44.1/48 kHz for 4x)
+        // 1. Fake hi-res: test BOTH 22.05 kHz and 24.0 kHz 1x edges (and both 44.1/48 kHz 2x edges
+        // for >= 176.4 kHz) regardless of carrier rate family to catch cross-family upsamples.
         let (fake_hires_verdict, fake_hires_detail);
         let (dsd_verdict, dsd_detail);
         if self.sample_rate >= 88_200 {
-            let is_44_family = self.sample_rate % 44_100 == 0;
-            let (pre_lo, pre_hi, post_lo, post_hi, f_eff_1x) = if is_44_family {
-                (19_000.0, 21_200.0, 22_800.0, 26_500.0, 22_050u32)
-            } else {
-                (19_500.0, 22_800.0, 24_800.0, 29_000.0, 24_000u32)
-            };
-            let pre_cliff_db = band_db(&self.psd_mid_sum, 12_000.0, 18_500.0).unwrap_or(-144.0);
-            let edge_lo_db = band_db(&self.psd_mid_sum, pre_lo, pre_hi).unwrap_or(-144.0);
-            let edge_hi_db = band_db(&self.psd_mid_sum, post_lo, post_hi).unwrap_or(-144.0);
+            let pre_cliff_db = band_db(primary_psd, 12_000.0, 18_500.0).unwrap_or(-144.0);
             let above_25k_db =
-                band_db(&self.psd_mid_sum, 25_500.0, (0.46 * fs).min(44_000.0)).unwrap_or(-144.0);
-
-            let cliff_drop_1x = edge_lo_db - edge_hi_db;
+                band_db(primary_psd, 25_500.0, (0.46 * fs).min(44_000.0)).unwrap_or(-144.0);
             let rel_above_25k = ref_mid_db - above_25k_db;
-            let has_hf_music = (pre_cliff_db - ref_mid_db) > -42.0 && (edge_lo_db - ref_mid_db) > -52.0;
 
             let drop_thresh = if orig_rate_below { 20.0 } else { 28.0 };
             let floor_thresh = if orig_rate_below { 45.0 } else { 55.0 };
 
-            // Also check 2x -> 4x upsampling cliff around 44.1 / 48 kHz for >= 176.4 kHz files
+            let edges_1x: &[(f64, f64, f64, f64, u32)] = &[
+                (19_000.0, 21_200.0, 22_800.0, 26_500.0, 22_050),
+                (19_500.0, 22_800.0, 24_800.0, 29_000.0, 24_000),
+            ];
+            let mut matched_1x: Option<(f64, u32)> = None;
+            let mut best_1x = (0.0_f64, 22_050u32, false);
+            for &(pre_lo, pre_hi, post_lo, post_hi, f_eff) in edges_1x {
+                let edge_lo_db = band_db(primary_psd, pre_lo, pre_hi).unwrap_or(-144.0);
+                let edge_hi_db = band_db(primary_psd, post_lo, post_hi).unwrap_or(-144.0);
+                let drop = edge_lo_db - edge_hi_db;
+                let has_hf =
+                    (pre_cliff_db - ref_mid_db) > -42.0 && (edge_lo_db - ref_mid_db) > -52.0;
+                if has_hf && drop > best_1x.0 {
+                    best_1x = (drop, f_eff, true);
+                }
+                // Prefer the tighter 22.05 kHz edge when it already clears the cliff threshold;
+                // a 24 kHz window sits farther from a 20.5 kHz skirt and would otherwise win on leakage.
+                if matched_1x.is_none() && has_hf && drop >= drop_thresh {
+                    matched_1x = Some((drop, f_eff));
+                }
+            }
+            let (cliff_drop_1x, f_eff_1x, has_hf_music) = match matched_1x {
+                Some((d, f)) => (d, f, true),
+                None => best_1x,
+            };
+
+            // Also check BOTH 44.1 / 48 kHz 2x -> 4x upsampling cliffs for >= 176.4 kHz files
             let mut upsampled_2x = false;
             let mut cliff_drop_2x = 0.0;
+            let mut f_eff_2x = 44_100u32;
             if self.sample_rate >= 176_400 {
-                let (p2_lo, p2_hi, q2_lo, q2_hi) = if is_44_family {
-                    (36_000.0, 42_000.0, 46_000.0, 56_000.0)
-                } else {
-                    (38_000.0, 45_500.0, 50_000.0, 62_000.0)
-                };
-                if let (Some(b_pre), Some(b_post)) = (
-                    band_db(&self.psd_mid_sum, p2_lo, p2_hi),
-                    band_db(&self.psd_mid_sum, q2_lo, q2_hi),
-                ) {
-                    cliff_drop_2x = b_pre - b_post;
-                    if (b_pre - ref_mid_db) > -55.0 && cliff_drop_2x >= 28.0 && (ref_mid_db - b_post) >= 58.0 {
-                        upsampled_2x = true;
+                let edges_2x: &[(f64, f64, f64, f64, u32)] = &[
+                    (36_000.0, 42_000.0, 46_000.0, 56_000.0, 44_100),
+                    (38_000.0, 45_500.0, 50_000.0, 62_000.0, 48_000),
+                ];
+                for &(p2_lo, p2_hi, q2_lo, q2_hi, f_eff) in edges_2x {
+                    if let (Some(b_pre), Some(b_post)) = (
+                        band_db(primary_psd, p2_lo, p2_hi),
+                        band_db(primary_psd, q2_lo, q2_hi),
+                    ) {
+                        let d2 = b_pre - b_post;
+                        if !upsampled_2x
+                            && (b_pre - ref_mid_db) > -55.0
+                            && d2 >= 28.0
+                            && (ref_mid_db - b_post) >= 58.0
+                        {
+                            cliff_drop_2x = d2;
+                            f_eff_2x = f_eff;
+                            upsampled_2x = true;
+                        }
                     }
                 }
             }
@@ -486,7 +519,7 @@ impl SpectralAnalyzer {
                 effective_bandwidth_hz = f_eff_1x;
                 fake_hires_verdict = DetectorVerdict::Positive;
             } else if upsampled_2x {
-                effective_bandwidth_hz = if is_44_family { 44_100 } else { 48_000 };
+                effective_bandwidth_hz = f_eff_2x;
                 fake_hires_verdict = DetectorVerdict::Positive;
             } else if rel_above_25k < 42.0 {
                 fake_hires_verdict = DetectorVerdict::Negative;
@@ -498,18 +531,19 @@ impl SpectralAnalyzer {
                 "cliff_drop_2x_db": cliff_drop_2x,
                 "rel_above_25k_db": rel_above_25k,
                 "effective_bandwidth_hz": effective_bandwidth_hz,
+                "using_side_psd": using_side_psd,
             });
 
             // OQ-37 Ultrasonic ADC/DSD noise shelf
             let (lo_b, hi_b) = if self.sample_rate >= 176_400 {
                 (
-                    band_db(&self.psd_mid_sum, 22_000.0, 36_000.0).unwrap_or(-144.0),
-                    band_db(&self.psd_mid_sum, 45_000.0, (0.48 * fs).max(50_000.0)).unwrap_or(-144.0),
+                    band_db(primary_psd, 22_000.0, 36_000.0).unwrap_or(-144.0),
+                    band_db(primary_psd, 45_000.0, (0.48 * fs).max(50_000.0)).unwrap_or(-144.0),
                 )
             } else {
                 (
-                    band_db(&self.psd_mid_sum, 20_000.0, 30_000.0).unwrap_or(-144.0),
-                    band_db(&self.psd_mid_sum, 36_000.0, 0.48 * fs).unwrap_or(-144.0),
+                    band_db(primary_psd, 20_000.0, 30_000.0).unwrap_or(-144.0),
+                    band_db(primary_psd, 36_000.0, 0.48 * fs).unwrap_or(-144.0),
                 )
             };
             let rise_db = hi_b - lo_b;
@@ -679,15 +713,15 @@ impl SpectralAnalyzer {
             ];
             let mut best_cliff: Option<(u32, f64, f64)> = None; // (cutoff_hz, steepness_db, floor_below_mid)
             for &(fc, label_hz) in candidates {
-                let Some(below) = band_db(&self.psd_mid_sum, fc - 1_000.0, fc - 200.0) else {
+                let Some(below) = band_db(primary_psd, fc - 1_000.0, fc - 200.0) else {
                     continue;
                 };
-                let Some(above) = band_db(&self.psd_mid_sum, fc + 300.0, fc + 1_500.0) else {
+                let Some(above) = band_db(primary_psd, fc + 300.0, fc + 1_500.0) else {
                     continue;
                 };
                 // Also ensure spectrum stays dead above the shelf up near Nyquist
                 let hi_end = (nyq_f - 600.0).min(21_400.0);
-                let upper_floor = band_db(&self.psd_mid_sum, fc + 400.0, hi_end).unwrap_or(above);
+                let upper_floor = band_db(primary_psd, fc + 400.0, hi_end).unwrap_or(above);
                 let steep = below - above;
                 let floor_rel = ref_mid_db - upper_floor;
                 let has_below_music = (below - ref_mid_db) > -44.0;
@@ -762,8 +796,8 @@ impl SpectralAnalyzer {
 
         // 3. Pre-emphasis (M21: CUESHEET flag -> Positive; spectral shelf alone -> Inconclusive only)
         let shelf_diff = match (
-            band_db(&self.psd_mid_sum, 1_000.0, 4_000.0),
-            band_db(&self.psd_mid_sum, 8_000.0, 18_000.0),
+            band_db(primary_psd, 1_000.0, 4_000.0),
+            band_db(primary_psd, 8_000.0, 18_000.0),
         ) {
             (Some(lm), Some(up)) if lm > -60.0 => Some(up - lm),
             _ => None,
@@ -796,8 +830,8 @@ impl SpectralAnalyzer {
 
         // 4. Broadcast / FM processing (M17, M18, M20 + peak-bin 19 kHz pilot)
         let lpf_15k_drop = match (
-            band_db(&self.psd_mid_sum, 10_000.0, 14_200.0),
-            band_db(&self.psd_mid_sum, 15_600.0, 18_200.0),
+            band_db(primary_psd, 10_000.0, 14_200.0),
+            band_db(primary_psd, 15_600.0, 18_200.0),
         ) {
             (Some(b10), Some(b15)) if (b10 - ref_mid_db) > -40.0 => Some(b10 - b15),
             _ => None,
@@ -805,9 +839,9 @@ impl SpectralAnalyzer {
         let has_15k_lpf = lpf_15k_drop.is_some_and(|d| d >= 24.0);
 
         let pilot_prominence_db = match (
-            band_max_db(&self.psd_mid_sum, 18_950.0, 19_050.0),
-            band_db(&self.psd_mid_sum, 18_200.0, 18_700.0),
-            band_db(&self.psd_mid_sum, 19_300.0, 19_800.0),
+            band_max_db(primary_psd, 18_950.0, 19_050.0),
+            band_db(primary_psd, 18_200.0, 18_700.0),
+            band_db(primary_psd, 19_300.0, 19_800.0),
         ) {
             (Some(p19), Some(adj_lo), Some(adj_hi)) if p19 > -85.0 => {
                 Some(p19 - 0.5 * (adj_lo + adj_hi))
@@ -893,8 +927,8 @@ impl SpectralAnalyzer {
         // 5. Secondary MQA folded-noise spectral hint for 44.1/48 kHz
         if matches!(self.sample_rate, 44_100 | 48_000) {
             if let (Some(b_14_17), Some(b_19_22)) = (
-                band_db(&self.psd_mid_sum, 14_000.0, 17_000.0),
-                band_db(&self.psd_mid_sum, 19_000.0, (nyq_f - 400.0).max(20_000.0)),
+                band_db(primary_psd, 14_000.0, 17_000.0),
+                band_db(primary_psd, 19_000.0, (nyq_f - 400.0).max(20_000.0)),
             ) {
                 if b_19_22 > b_14_17 + 3.0 && b_19_22 > -82.0 && b_19_22 < -42.0 {
                     spectral_mqa_hint = true;
@@ -1622,5 +1656,31 @@ mod tests {
         assert_eq!(lossy_aac.verdict, DetectorVerdict::Positive, "aac lossy={}", lossy_aac.detail);
         assert_eq!(lossy_aac.detail["frame_grid_codec"], "aac_1024");
         assert_eq!(lossy_aac.detail["frame_grid_offset"], 319);
+    }
+
+    #[test]
+    fn detects_polarity_inverted_and_cross_family_fake_hires() {
+        let fs = 96_000u32;
+        let n = fs as usize * 3;
+        let mut left = vec![0.0; n];
+        let mut right = vec![0.0; n];
+        for i in 0..n {
+            let t = i as f64 / fs as f64;
+            // Content up to 20.5 kHz (44.1 -> 96 kHz cross-family upsample) with L = -R polarity inversion!
+            let s = 0.2 * (2.0 * PI * 2_000.0 * t).sin()
+                + 0.15 * (2.0 * PI * 15_000.0 * t).sin()
+                + 0.12 * (2.0 * PI * 20_500.0 * t).sin();
+            left[i] = s;
+            right[i] = -s;
+        }
+        let mut sa = SpectralAnalyzer::new(fs, false);
+        sa.push_stereo(&left, &right);
+        let mut m = BTreeMap::new();
+        let mut d = Vec::new();
+        sa.finalize(&FlacHeaderInfo::default(), n as u64, 3.0, Some(8.0), false, &mut m, &mut d);
+        let fh = d.iter().find(|x| x.detector == "fake_hires").unwrap();
+        assert_eq!(fh.verdict, DetectorVerdict::Positive, "fh={}", fh.detail);
+        assert_eq!(fh.detail["using_side_psd"], true);
+        assert_eq!(fh.detail["effective_bandwidth_hz"], 22_050);
     }
 }

@@ -206,8 +206,10 @@ impl BitstreamDetector {
     }
 
     pub fn push_raw_i32(&mut self, interleaved: &[i32]) {
-        // DTS-CD and S/PDIF IEC 61937 streams are exclusively 44.1 or 48 kHz PCM carriers.
-        if self.sample_rate > 48_000 {
+        // DTS-CD is strictly <= 48 kHz; IEC 61937 also carries HBR E-AC-3/DTS-HD/TrueHD at 192 kHz.
+        let allow_dts = self.sample_rate <= 48_000;
+        let allow_iec = allow_dts || self.sample_rate == 192_000;
+        if !allow_iec {
             return;
         }
         for &raw in interleaved {
@@ -216,45 +218,48 @@ impl BitstreamDetector {
             let pos = self.words_seen;
 
             // Advance any pending 2-word header validations BEFORE matching new syncs
-            if let Some(mut p) = self.pend_dts_16be.take() {
-                if let Some((spos, _, w0, w1)) = p.push(word) {
-                    if let Some(min_w) = validate_dts_16bit_header(w0, w1) {
-                        self.dts_16be.record_valid_hit(spos, min_w);
+            if allow_dts {
+                if let Some(mut p) = self.pend_dts_16be.take() {
+                    if let Some((spos, _, w0, w1)) = p.push(word) {
+                        if let Some(min_w) = validate_dts_16bit_header(w0, w1) {
+                            self.dts_16be.record_valid_hit(spos, min_w);
+                        }
+                    } else {
+                        self.pend_dts_16be = Some(p);
                     }
-                } else {
-                    self.pend_dts_16be = Some(p);
                 }
-            }
-            if let Some(mut p) = self.pend_dts_16le.take() {
-                if let Some((spos, _, w0, w1)) = p.push(word) {
-                    if let Some(min_w) = validate_dts_16bit_header(w0.swap_bytes(), w1.swap_bytes())
-                    {
-                        self.dts_16le.record_valid_hit(spos, min_w);
+                if let Some(mut p) = self.pend_dts_16le.take() {
+                    if let Some((spos, _, w0, w1)) = p.push(word) {
+                        if let Some(min_w) =
+                            validate_dts_16bit_header(w0.swap_bytes(), w1.swap_bytes())
+                        {
+                            self.dts_16le.record_valid_hit(spos, min_w);
+                        }
+                    } else {
+                        self.pend_dts_16le = Some(p);
                     }
-                } else {
-                    self.pend_dts_16le = Some(p);
                 }
-            }
-            if let Some(mut p) = self.pend_dts_14be.take() {
-                if let Some((spos, w2, w3, w4)) = p.push(word) {
-                    if let Some(min_w) = validate_dts_14bit_header(w2, w3, w4) {
-                        self.dts_14be.record_valid_hit(spos, min_w);
+                if let Some(mut p) = self.pend_dts_14be.take() {
+                    if let Some((spos, w2, w3, w4)) = p.push(word) {
+                        if let Some(min_w) = validate_dts_14bit_header(w2, w3, w4) {
+                            self.dts_14be.record_valid_hit(spos, min_w);
+                        }
+                    } else {
+                        self.pend_dts_14be = Some(p);
                     }
-                } else {
-                    self.pend_dts_14be = Some(p);
                 }
-            }
-            if let Some(mut p) = self.pend_dts_14le.take() {
-                if let Some((spos, w2_le, w3, w4)) = p.push(word) {
-                    if let Some(min_w) = validate_dts_14bit_header(
-                        w2_le.swap_bytes(),
-                        w3.swap_bytes(),
-                        w4.swap_bytes(),
-                    ) {
-                        self.dts_14le.record_valid_hit(spos, min_w);
+                if let Some(mut p) = self.pend_dts_14le.take() {
+                    if let Some((spos, w2_le, w3, w4)) = p.push(word) {
+                        if let Some(min_w) = validate_dts_14bit_header(
+                            w2_le.swap_bytes(),
+                            w3.swap_bytes(),
+                            w4.swap_bytes(),
+                        ) {
+                            self.dts_14le.record_valid_hit(spos, min_w);
+                        }
+                    } else {
+                        self.pend_dts_14le = Some(p);
                     }
-                } else {
-                    self.pend_dts_14le = Some(p);
                 }
             }
             if let Some(mut p) = self.pend_iec_be.take() {
@@ -289,13 +294,13 @@ impl BitstreamDetector {
             if pos >= 2 {
                 let low32 = (self.word_reg & 0xFFFF_FFFF) as u32;
                 match low32 {
-                    0x7FFE_8001 => {
+                    0x7FFE_8001 if allow_dts => {
                         self.dts_16be.raw_hits += 1;
                         if self.pend_dts_16be.is_none() {
                             self.pend_dts_16be = Some(PendingHeader::new(pos, 0));
                         }
                     }
-                    0xFE7F_0180 => {
+                    0xFE7F_0180 if allow_dts => {
                         self.dts_16le.raw_hits += 1;
                         if self.pend_dts_16le.is_none() {
                             self.pend_dts_16le = Some(PendingHeader::new(pos, 0));
@@ -317,7 +322,7 @@ impl BitstreamDetector {
                 }
             }
 
-            if pos >= 3 {
+            if allow_dts && pos >= 3 {
                 let low48 = self.word_reg & 0xFFFF_FFFF_FFFF;
                 if (low48 & 0xFFFF_FFFF_FFF0) == 0x1FFF_E800_07F0 {
                     self.dts_14be.raw_hits += 1;
@@ -573,5 +578,39 @@ mod tests {
         det_iec.push_raw_i32(&bad_iec);
         let (_, iec_bad) = det_iec.finalize();
         assert_eq!(iec_bad.verdict, DetectorVerdict::Negative);
+    }
+
+    #[test]
+    fn detects_192khz_iec61937_eac3_while_ignoring_dts_at_192khz() {
+        // E-AC-3 (Pc = 0x0015, Pd in bytes = 256 -> 128 payload words + 4 header words)
+        let mut buf = vec![0i32; 16_384];
+        for k in 0..8 {
+            let pos = 64 + k * 2048;
+            buf[pos] = 0xF872_u16 as i16 as i32;
+            buf[pos + 1] = 0x4E1F_u16 as i16 as i32;
+            buf[pos + 2] = 0x0015_u16 as i16 as i32; // E-AC-3
+            buf[pos + 3] = 256i32; // 256 bytes
+        }
+        let mut det = BitstreamDetector::new(192_000, 16);
+        det.push_raw_i32(&buf);
+        let (dts, iec) = det.finalize();
+        assert_eq!(dts.verdict, DetectorVerdict::Negative);
+        assert_eq!(iec.verdict, DetectorVerdict::Positive);
+        assert_eq!(iec.detail["codec"], "E-AC-3");
+
+        // DTS-CD sync at 192 kHz must stay Negative (DTS-CD is strictly <= 48 kHz).
+        let (h0, h1) = make_dts_16be_header(15, 2048);
+        let mut dts192 = vec![0i32; 16_384];
+        for k in 0..8 {
+            let pos = 64 + k * 1024;
+            dts192[pos] = 0x7FFE_u16 as i16 as i32;
+            dts192[pos + 1] = 0x8001_u16 as i16 as i32;
+            dts192[pos + 2] = h0 as i16 as i32;
+            dts192[pos + 3] = h1 as i16 as i32;
+        }
+        let mut det_dts = BitstreamDetector::new(192_000, 16);
+        det_dts.push_raw_i32(&dts192);
+        let (dts_res, _) = det_dts.finalize();
+        assert_eq!(dts_res.verdict, DetectorVerdict::Negative);
     }
 }

@@ -4,9 +4,11 @@
 //! File checksums (SHA-256, 4 KiB FNV-1a 128 head hash) and streaming RFC 9639 §8.2
 //! FLAC unencoded PCM sample MD5 verification.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
@@ -35,8 +37,8 @@ pub fn fnv1a_128_hex(data: &[u8]) -> String {
     format!("{h:032x}")
 }
 
-/// Compute `size`, `mtime`, `created_at` (OS birthtime), full-file `file_sha256`, and 4 KiB `head_hash` in a single sequential read.
-pub fn compute_file_identity(path: &Path) -> Result<FileIdentity, String> {
+/// Read file metadata `(size, mtime_secs, created_at_secs)` without opening file contents.
+pub fn stat_file_meta(path: &Path) -> Result<(u64, i64, Option<i64>), String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
     let size = meta.len();
@@ -51,38 +53,131 @@ pub fn compute_file_identity(path: &Path) -> Result<FileIdentity, String> {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64);
+    Ok((size, mtime, created_at))
+}
 
-    let file = File::open(path)
-        .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+struct TeeState<R> {
+    inner: R,
+    sha: Sha256,
+    head: Vec<u8>,
+}
 
-    let mut sha = Sha256::new();
-    let mut head = Vec::with_capacity(4096);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-        if n == 0 {
-            break;
+impl<R: Read> TeeState<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            sha: Sha256::new(),
+            head: Vec::with_capacity(4096),
         }
-        if head.len() < 4096 {
-            let take = (4096 - head.len()).min(n);
-            head.extend_from_slice(&buf[..take]);
-        }
-        sha.update(&buf[..n]);
     }
 
-    let file_sha256 = bytes_to_hex(&sha.finalize());
-    let head_hash = fnv1a_128_hex(&head);
+    fn read_and_hash(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if self.head.len() < 4096 {
+                let take = (4096 - self.head.len()).min(n);
+                self.head.extend_from_slice(&buf[..take]);
+            }
+            self.sha.update(&buf[..n]);
+        }
+        Ok(n)
+    }
 
-    Ok(FileIdentity {
-        size,
-        mtime,
-        created_at,
-        file_sha256,
-        head_hash,
-    })
+    fn drain_and_finalize(
+        mut self,
+        size: u64,
+        mtime: i64,
+        created_at: Option<i64>,
+    ) -> Result<FileIdentity, String> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match self.read_and_hash(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("failed to drain file for SHA-256: {e}")),
+            }
+        }
+        Ok(FileIdentity {
+            size,
+            mtime,
+            created_at,
+            file_sha256: bytes_to_hex(&self.sha.finalize()),
+            head_hash: fnv1a_128_hex(&self.head),
+        })
+    }
+}
+
+/// Reader wrapper that tees every read byte into a SHA-256 digest and 4 KiB head hash so
+/// decoding and file identity hashing share a single sequential pass over disk/NAS.
+pub struct TeeIdentityReader<R: Read>(TeeState<R>);
+
+impl<R: Read> TeeIdentityReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self(TeeState::new(inner))
+    }
+
+    pub fn into_inner(self) -> R {
+        self.0.inner
+    }
+
+    pub fn drain_and_finalize(
+        self,
+        size: u64,
+        mtime: i64,
+        created_at: Option<i64>,
+    ) -> Result<FileIdentity, String> {
+        self.0.drain_and_finalize(size, mtime, created_at)
+    }
+}
+
+impl<R: Read> Read for TeeIdentityReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read_and_hash(buf)
+    }
+}
+
+/// Cloneable single-threaded tee handle allowing `drain_and_finalize` after a decoder that
+/// takes ownership of its `Read` stream (such as `flac_codec::stream::FrameIterator`) drops.
+pub struct SharedTeeReader<R: Read>(Rc<RefCell<TeeState<R>>>);
+
+impl<R: Read> Clone for SharedTeeReader<R> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<R: Read> SharedTeeReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self(Rc::new(RefCell::new(TeeState::new(inner))))
+    }
+
+    pub fn drain_and_finalize(
+        self,
+        size: u64,
+        mtime: i64,
+        created_at: Option<i64>,
+    ) -> Result<FileIdentity, String> {
+        let cell = Rc::try_unwrap(self.0)
+            .map_err(|_| "internal error: shared tee reader still in use".to_string())?;
+        cell.into_inner().drain_and_finalize(size, mtime, created_at)
+    }
+}
+
+impl<R: Read> Read for SharedTeeReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().read_and_hash(buf)
+    }
+}
+
+/// Compute `size`, `mtime`, `created_at` (OS birthtime), full-file `file_sha256`, and 4 KiB `head_hash` in a single sequential read.
+pub fn compute_file_identity(path: &Path) -> Result<FileIdentity, String> {
+    let (size, mtime, created_at) = stat_file_meta(path)?;
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let tee = TeeIdentityReader::new(BufReader::with_capacity(64 * 1024, file));
+    tee.drain_and_finalize(size, mtime, created_at)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))
 }
 
 /// Fast stat-only `(size, mtime)` lookup used for incremental scan skip checks before hashing.

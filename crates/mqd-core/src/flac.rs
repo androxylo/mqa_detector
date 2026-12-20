@@ -77,6 +77,85 @@ pub fn skip_id3v2_prefix<R: Read + Seek>(reader: &mut R) -> Result<u64, String> 
     Ok(total_skipped)
 }
 
+/// Reader adapter that replays up to 10 probed non-ID3 header bytes before reading from `inner`.
+pub struct PrefixReader<R: Read> {
+    prefix: [u8; 10],
+    pos: usize,
+    len: usize,
+    inner: R,
+}
+
+impl<R: Read> Read for PrefixReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.len {
+            let take = (self.len - self.pos).min(buf.len());
+            buf[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+            self.pos += take;
+            return Ok(take);
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Sequentially skip up to 4 leading ID3v2 tag headers without seeking so a wrapping
+/// `TeeIdentityReader` / `SharedTeeReader` hashes every byte from offset 0.
+pub fn skip_id3v2_prefix_streaming<R: Read>(mut reader: R) -> Result<PrefixReader<R>, String> {
+    let mut drain_buf = [0u8; 16 * 1024];
+    for _ in 0..4 {
+        let mut hdr = [0u8; 10];
+        let mut got = 0usize;
+        while got < hdr.len() {
+            match reader.read(&mut hdr[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("failed to probe ID3v2 prefix: {e}")),
+            }
+        }
+        if got < 10
+            || &hdr[0..3] != b"ID3"
+            || hdr[3] == 0xFF
+            || hdr[4] == 0xFF
+            || hdr[6..10].iter().any(|&b| b >= 0x80)
+        {
+            return Ok(PrefixReader {
+                prefix: hdr,
+                pos: 0,
+                len: got,
+                inner: reader,
+            });
+        }
+        let body_size = ((u64::from(hdr[6])) << 21)
+            | ((u64::from(hdr[7])) << 14)
+            | ((u64::from(hdr[8])) << 7)
+            | u64::from(hdr[9]);
+        let footer_size = if (hdr[5] & 0x10) != 0 { 10u64 } else { 0u64 };
+        let mut remaining = body_size.saturating_add(footer_size);
+        while remaining > 0 {
+            let want = (drain_buf.len() as u64).min(remaining) as usize;
+            match reader.read(&mut drain_buf[..want]) {
+                Ok(0) => {
+                    return Ok(PrefixReader {
+                        prefix: [0u8; 10],
+                        pos: 0,
+                        len: 0,
+                        inner: reader,
+                    });
+                }
+                Ok(n) => remaining -= n as u64,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("failed to skip ID3v2 prefix: {e}")),
+            }
+        }
+    }
+    Ok(PrefixReader {
+        prefix: [0u8; 10],
+        pos: 0,
+        len: 0,
+        inner: reader,
+    })
+}
+
 impl FlacStreamReader<BufReader<File>> {
     /// Open a local FLAC file strictly read-only, transparently skipping any leading ID3v2 tag.
     pub fn open(path: &Path) -> Result<Self, String> {

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use mqd_core::detectors::analyze_flac_file;
+use mqd_core::detectors::{analyze_flac_file, analyze_flac_file_with_identity};
 use mqd_core::flac::{FlacStreamReader, read_flac_header_only};
 use mqd_core::hash::{compute_file_identity, stat_size_mtime};
 use mqd_core::scoring::score_track;
@@ -407,6 +407,31 @@ fn analyze_one_isolated(
     }
 }
 
+fn analyze_one_with_identity_isolated(
+    abs_path: &Path,
+) -> Result<(FileIdentity, Box<TrackAnalysis>, Option<Vec<u8>>), String> {
+    let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        analyze_flac_file_with_identity(abs_path).map(|(identity, mut analysis)| {
+            let fp = compute_chromaprint_bytes(&analysis.chromaprint_pcm_11025);
+            let _ = std::mem::take(&mut analysis.chromaprint_pcm_11025);
+            (identity, Box::new(analysis), fp)
+        })
+    }));
+    match caught {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            Err(format!("internal analyzer panic: {msg}"))
+        }
+    }
+}
+
 /// M18: Verify every FLAC frame (CRC-8/CRC-16, total sample count, and recomputed RFC 9639 PCM MD5)
 /// before trusting the STREAMINFO MD5 retag fast path. This skips the DSP detectors and
 /// Chromaprint fingerprinting while ensuring post-header audio corruption or truncation can never
@@ -440,6 +465,33 @@ fn process_queued_task(
     fresh_sha256s: &HashSet<String>,
     fresh_md5s: &HashSet<String>,
 ) -> WorkerOutcome {
+    // Single-pass optimization: when scanning a brand-new/stale file with no move/retag fast-path
+    // candidates, tee SHA-256 + 4 KiB head hash directly into FLAC decoding (reads file once).
+    if matches!(task.freshness, FileFreshness::StaleOrMissing)
+        && fresh_sha256s.is_empty()
+        && fresh_md5s.is_empty()
+    {
+        return match analyze_one_with_identity_isolated(&task.abs_path) {
+            Ok((identity, analysis, fp)) => WorkerOutcome::Analyzed {
+                rel_path: task.rel_path.clone(),
+                identity,
+                analysis,
+                fingerprint: fp,
+            },
+            Err(error_message) => match compute_file_identity(&task.abs_path) {
+                Ok(identity) => WorkerOutcome::Failed {
+                    rel_path: task.rel_path.clone(),
+                    identity,
+                    error_message,
+                },
+                Err(hash_err) => WorkerOutcome::HashError {
+                    rel_path: task.rel_path.clone(),
+                    error_message: hash_err,
+                },
+            },
+        };
+    }
+
     // M3: Compute file SHA-256 + head hash inside Rayon worker threads (parallel I/O).
     let identity = match compute_file_identity(&task.abs_path) {
         Ok(id) => id,
