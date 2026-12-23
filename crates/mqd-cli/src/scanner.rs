@@ -21,6 +21,7 @@ use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION, RANKING_VERSION};
 use mqd_db::Database;
 use mqd_db::models::{FileFreshness, RootRole};
 use mqd_db::queries::{BatchWriteItem, normalize_rel_path};
+use mqd_db::sanitize_terminal_single_line;
 use mqd_match::fingerprint::{CHROMAPRINT_ALGO, compute_chromaprint_bytes};
 use rayon::prelude::*;
 
@@ -190,7 +191,11 @@ fn collect_flac_files(
         Ok(e) => e,
         Err(err) => {
             let rel = dir_rel();
-            eprintln!("warning: cannot read directory '{}': {err}", dir.display());
+            eprintln!(
+                "warning: cannot read directory '{}': {}",
+                sanitize_terminal_single_line(&dir.display().to_string()),
+                sanitize_terminal_single_line(&err.to_string())
+            );
             failed_prefixes.push(rel.clone());
             protected_prefixes.push(rel);
             return;
@@ -207,8 +212,9 @@ fn collect_flac_files(
                 // M11: Do not silently ignore per-entry walk errors; protect the parent directory.
                 let rel = dir_rel();
                 eprintln!(
-                    "warning: cannot read entry in '{}': {err} (protecting directory from missing-file purge)",
-                    dir.display()
+                    "warning: cannot read entry in '{}': {} (protecting directory from missing-file purge)",
+                    sanitize_terminal_single_line(&dir.display().to_string()),
+                    sanitize_terminal_single_line(&err.to_string())
                 );
                 failed_prefixes.push(rel.clone());
                 protected_prefixes.push(rel);
@@ -227,8 +233,9 @@ fn collect_flac_files(
                     .map(normalize_rel_path)
                     .unwrap_or_else(dir_rel);
                 eprintln!(
-                    "warning: cannot inspect '{}': {err} (protecting path from missing-file purge)",
-                    path.display()
+                    "warning: cannot inspect '{}': {} (protecting path from missing-file purge)",
+                    sanitize_terminal_single_line(&path.display().to_string()),
+                    sanitize_terminal_single_line(&err.to_string())
                 );
                 failed_prefixes.push(rel.clone());
                 protected_prefixes.push(rel);
@@ -240,7 +247,7 @@ fn collect_flac_files(
         let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
             eprintln!(
                 "warning: skipping non-UTF-8 path '{}' (cannot represent losslessly in UTF-8 database)",
-                path.display()
+                sanitize_terminal_single_line(&path.display().to_string())
             );
             continue;
         };
@@ -252,7 +259,7 @@ fn collect_flac_files(
         else {
             eprintln!(
                 "warning: skipping non-UTF-8 path '{}' (cannot represent losslessly in UTF-8 database)",
-                path.display()
+                sanitize_terminal_single_line(&path.display().to_string())
             );
             continue;
         };
@@ -672,15 +679,15 @@ pub fn scan_folder(
             if cur_cmp.starts_with(&format!("{oth_cmp}/")) {
                 eprintln!(
                     "warning: scan root '{}' is nested inside already-registered root '{}' (role '{}'); files inside may be tracked twice",
-                    canonical,
-                    other.path,
+                    sanitize_terminal_single_line(&canonical),
+                    sanitize_terminal_single_line(&other.path),
                     other.role.as_str()
                 );
             } else if oth_cmp.starts_with(&format!("{cur_cmp}/")) {
                 eprintln!(
                     "warning: scan root '{}' contains already-registered root '{}' (role '{}'); files inside may be tracked twice",
-                    canonical,
-                    other.path,
+                    sanitize_terminal_single_line(&canonical),
+                    sanitize_terminal_single_line(&other.path),
                     other.role.as_str()
                 );
             }
@@ -722,7 +729,8 @@ pub fn scan_folder(
                 .any(|c| matches!(c, std::path::Component::ParentDir))
             {
                 eprintln!(
-                    "warning: --file-list entry contains '..' and was skipped: '{trimmed}'"
+                    "warning: --file-list entry contains '..' and was skipped: '{}'",
+                    sanitize_terminal_single_line(trimmed)
                 );
                 continue;
             }
@@ -741,21 +749,24 @@ pub fn scan_folder(
             let meta = match std::fs::symlink_metadata(&abs) {
                 Ok(m) => m,
                 Err(_) => {
-                    eprintln!("warning: --file-list path not found: '{}'", abs.display());
+                    eprintln!(
+                        "warning: --file-list path not found: '{}'",
+                        sanitize_terminal_single_line(&abs.display().to_string())
+                    );
                     continue;
                 }
             };
             if meta.file_type().is_symlink() {
                 eprintln!(
                     "warning: --file-list symlink skipped: '{}'",
-                    abs.display()
+                    sanitize_terminal_single_line(&abs.display().to_string())
                 );
                 continue;
             }
             if !meta.file_type().is_file() {
                 eprintln!(
                     "warning: --file-list non-regular file skipped: '{}'",
-                    abs.display()
+                    sanitize_terminal_single_line(&abs.display().to_string())
                 );
                 continue;
             }
@@ -771,7 +782,7 @@ pub fn scan_folder(
             if has_symlink_ancestor {
                 eprintln!(
                     "warning: --file-list entry traverses symlink and was skipped: '{}'",
-                    abs.display()
+                    sanitize_terminal_single_line(&abs.display().to_string())
                 );
                 continue;
             }
@@ -779,8 +790,9 @@ pub fn scan_folder(
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!(
-                        "warning: failed to canonicalize --file-list path '{}': {e}",
-                        abs.display()
+                        "warning: failed to canonicalize --file-list path '{}': {}",
+                        sanitize_terminal_single_line(&abs.display().to_string()),
+                        sanitize_terminal_single_line(&e.to_string())
                     );
                     continue;
                 }
@@ -790,7 +802,7 @@ pub fn scan_folder(
                 _ => {
                     eprintln!(
                         "warning: --file-list path outside scan root skipped: '{}'",
-                        abs.display()
+                        sanitize_terminal_single_line(&abs.display().to_string())
                     );
                     continue;
                 }
@@ -798,7 +810,7 @@ pub fn scan_folder(
             let Some(rel_str) = rel_path.to_str() else {
                 eprintln!(
                     "warning: skipping non-UTF-8 --file-list path '{}' (cannot represent losslessly in UTF-8 database)",
-                    abs.display()
+                    sanitize_terminal_single_line(&abs.display().to_string())
                 );
                 continue;
             };
@@ -944,7 +956,7 @@ fn run_scan_body(
         let (size, mtime) = match stat_size_mtime(&abs_path) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("warning: {e}");
+                eprintln!("warning: {}", sanitize_terminal_single_line(&e));
                 errored_rel.push(rel_path);
                 summary.errors += 1;
                 continue;
@@ -1115,7 +1127,9 @@ fn run_scan_body(
                         Ok(id_opt) => id_opt,
                         Err(e) => {
                             eprintln!(
-                                "warning: move/retag re-key failed for '{rel_path}': {e}; falling back to full analysis"
+                                "warning: move/retag re-key failed for '{}': {}; falling back to full analysis",
+                                sanitize_terminal_single_line(&rel_path),
+                                sanitize_terminal_single_line(&e.to_string())
                             );
                             None
                         }
@@ -1171,7 +1185,11 @@ fn run_scan_body(
                     rel_path,
                     error_message,
                 } => {
-                    eprintln!("warning: failed to hash '{rel_path}': {error_message}");
+                    eprintln!(
+                        "warning: failed to hash '{}': {}",
+                        sanitize_terminal_single_line(&rel_path),
+                        sanitize_terminal_single_line(&error_message)
+                    );
                     errored_rel.push(rel_path);
                     summary.errors += 1;
                 }

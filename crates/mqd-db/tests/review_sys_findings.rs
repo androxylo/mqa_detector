@@ -5,13 +5,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mqd_core::scoring::{DimensionScores, ScoreResult};
 use mqd_core::types::{
-    DetectionRecord, DetectorVerdict, FileIdentity, FlacHeaderInfo, TrackAnalysis,
+    DetectionRecord, DetectorVerdict, FileIdentity, FlacHeaderInfo, QualityGrade, TrackAnalysis,
 };
 use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION, RANKING_VERSION};
 use mqd_db::Database;
 use mqd_db::models::RootRole;
 use mqd_db::queries::RecommendationWriteItem;
+use mqd_db::stats::{compute_library_stats, render_stats_text};
+use rusqlite::Connection;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -58,6 +61,23 @@ fn analysis(dr: f64) -> TrackAnalysis {
         detections: vec![DetectionRecord::new("mqa_signal", DetectorVerdict::Negative, 0.9, serde_json::json!({}))],
         loudness_envelope_db: vec![-18.0],
         chromaprint_pcm_11025: Vec::new(),
+    }
+}
+
+fn score(v: f64, grade: QualityGrade, explanation: &str) -> ScoreResult {
+    ScoreResult {
+        score: v,
+        grade,
+        hard_gate: None,
+        dims: DimensionScores {
+            source_authenticity: 40.0,
+            dynamics: 20.0,
+            mastering_defects: 10.0,
+            channel_authenticity: 5.0,
+            resolution: 2.0,
+        },
+        deductions: Vec::new(),
+        explanation: explanation.into(),
     }
 }
 
@@ -261,7 +281,9 @@ fn review_fixcheck_m16_error_row_not_sticky() {
     assert!(db.load_detections(id2).unwrap().iter().all(|d| d.detector != "integrity_error"));
 }
 
-/// CR2-M17: read-only opens of a quiescent DB never create -wal/-shm sidecars.
+/// CR2-M17 + SYS-5: `open_readonly_immutable` creates no -wal/-shm sidecars; `open_readonly`
+/// never mutates DB bytes or creates `-wal` (it may create `-shm` for WAL MVCC lock safety
+/// against concurrent writers).
 #[test]
 fn review_fixcheck_m17_readonly_open_creates_no_sidecars() {
     let dir = temp_dir("m17");
@@ -270,15 +292,172 @@ fn review_fixcheck_m17_readonly_open_creates_no_sidecars() {
         let mut db = Database::open(&path).unwrap();
         db.upsert_root("/p", RootRole::Primary, false).unwrap();
     }
-    assert!(!sidecar(&path, "-wal").exists() && !sidecar(&path, "-shm").exists(), "precondition: quiescent DB");
+    assert!(
+        !sidecar(&path, "-wal").exists() && !sidecar(&path, "-shm").exists(),
+        "precondition: quiescent DB"
+    );
+    let sha_before = mqd_core::hash::compute_file_identity(&path)
+        .unwrap()
+        .file_sha256;
+    {
+        let imm = Database::open_readonly_immutable(&path).unwrap();
+        assert!(imm.is_read_only());
+        assert_eq!(imm.list_roots().unwrap().len(), 1);
+        assert!(
+            !sidecar(&path, "-wal").exists(),
+            "-wal created by immutable read-only open"
+        );
+        assert!(
+            !sidecar(&path, "-shm").exists(),
+            "-shm created by immutable read-only open"
+        );
+    }
     {
         let db = Database::open_readonly(&path).unwrap();
         assert!(db.is_read_only());
         assert_eq!(db.list_roots().unwrap().len(), 1);
-        assert!(!sidecar(&path, "-wal").exists(), "-wal created by read-only open");
-        assert!(!sidecar(&path, "-shm").exists(), "-shm created by read-only open");
+        assert_eq!(
+            std::fs::metadata(sidecar(&path, "-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0),
+            0,
+            "read-only open must never write frames to -wal"
+        );
     }
+    let sha_after = mqd_core::hash::compute_file_identity(&path)
+        .unwrap()
+        .file_sha256;
+    assert_eq!(sha_before, sha_after, "read-only open modified DB bytes");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SYS-6: init_schema leaves foreign SQLite DBs untouched (journal_mode and sidecars) on refusal.
+#[test]
+fn review_sys6_foreign_db_left_untouched_on_refusal() {
+    let mut problems = Vec::new();
+    for (label, setup) in [
+        (
+            "foreign_app_id",
+            "PRAGMA application_id = 305419896; CREATE TABLE other_app (x INTEGER); INSERT INTO other_app VALUES (1);",
+        ),
+        (
+            "no_meta_table",
+            "CREATE TABLE other_app (x INTEGER); INSERT INTO other_app VALUES (1);",
+        ),
+    ] {
+        let dir = temp_dir(label);
+        let path = dir.join("data.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(setup).unwrap();
+            let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode, "delete");
+        }
+        let err_open = Database::open(&path).err().expect("open must refuse foreign DB");
+        assert!(err_open.contains("refusing"), "{label} open: {err_open}");
+        let err_exist = Database::open_existing(&path)
+            .err()
+            .expect("open_existing must refuse foreign DB");
+        assert!(err_exist.contains("refusing"), "{label} open_existing: {err_exist}");
+        if sidecar(&path, "-wal").exists() || sidecar(&path, "-shm").exists() {
+            problems.push(format!("{label}: refused foreign DB created -wal/-shm sidecar"));
+        }
+        let c = Connection::open(&path).unwrap();
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        drop(c);
+        if mode != "delete" {
+            problems.push(format!(
+                "{label}: refused foreign DB was permanently switched to journal_mode={mode}"
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// SYS-7: `stats` text output strips ANSI escapes and escapes newlines/CR/bidi overrides.
+#[test]
+fn review_sys7_stats_text_strips_terminal_escapes() {
+    let mut db = Database::open_in_memory().unwrap();
+    let root = db.upsert_root("/music", RootRole::Primary, false).unwrap();
+    let evil = "Evil/\u{1b}]52;c;ZXZpbA==\u{7}\u{1b}[2J\n\r\u{202E}x.flac";
+    let fid = db
+        .upsert_track_analysis(
+            root.id,
+            evil,
+            &identity(1),
+            &analysis(3.0),
+            None,
+            None,
+            DETECTOR_VERSION,
+            CURRENT_CODE_CHECKSUM,
+        )
+        .unwrap();
+    db.upsert_score(
+        fid,
+        RANKING_VERSION,
+        "w",
+        &score(12.0, QualityGrade::F, "bad \u{1b}[31mred\nforged\u{202E}line"),
+    )
+    .unwrap();
+    let st = compute_library_stats(&db, None, 10).unwrap();
+    let text = render_stats_text(&st);
+    assert!(
+        text.contains("x.flac"),
+        "worst-tracks section should list the file:\n{text}"
+    );
+    assert!(text.contains("\\n\\r\\u{202E}x.flac"), "missing escaped markers:\n{text}");
+    assert!(
+        text.contains("bad red\\nforged\\u{202E}line"),
+        "explanation not sanitized as single line:\n{text}"
+    );
+    let bad: Vec<char> = text
+        .chars()
+        .filter(|c| {
+            let code = *c as u32;
+            (code < 0x20 && *c != '\n' && *c != '\t')
+                || code == 0x7F
+                || (0x80..=0x9F).contains(&code)
+                || matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    assert!(bad.is_empty(), "stats text contains raw control/bidi characters {bad:?}");
+}
+
+/// SYS-9: `find_file_by_query_no_fs` matches verbatim Windows prefixes via string comparison and
+/// refuses UNC-like strings without touching the filesystem.
+#[test]
+fn review_sys9_find_file_no_fs_and_unc_guard() {
+    let mut db = Database::open_in_memory().unwrap();
+    let root = db
+        .upsert_root(r"\\?\C:\Music\Primary", RootRole::Primary, false)
+        .unwrap();
+    db.upsert_track_analysis(
+        root.id,
+        "Artist/Album/01.flac",
+        &identity(1),
+        &analysis(12.0),
+        None,
+        None,
+        DETECTOR_VERSION,
+        CURRENT_CODE_CHECKSUM,
+    )
+    .unwrap();
+
+    let found = db
+        .find_file_by_query_no_fs(r"C:\Music\Primary\Artist\Album\01.flac")
+        .unwrap();
+    assert!(found.is_some(), "expected verbatim prefix strip match");
+    assert_eq!(found.unwrap().rel_path, "Artist/Album/01.flac");
+
+    let unc = db
+        .find_file_by_query_no_fs(r"\\nonexistent-host.invalid\share\01.flac")
+        .unwrap();
+    assert!(unc.is_none(), "UNC query must not match unrelated track");
+    let unc_fs = db
+        .find_file_by_query(r"\\nonexistent-host.invalid\share\01.flac")
+        .unwrap();
+    assert!(unc_fs.is_none(), "UNC query with fs enabled must not match");
 }
 
 /// CR2-M29: open_existing on a typo path fails and does not create a new empty DB.

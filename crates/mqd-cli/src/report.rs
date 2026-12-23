@@ -145,8 +145,8 @@ pub fn render_report(
                     .score
                     .map(|v| format!("{v:>5.1}"))
                     .unwrap_or_else(|| "    -".into());
-                let track = truncate_left(&sanitize_terminal(&r.rel_path), 36);
-                let exp = sanitize_terminal(&r.explanation);
+                let track = truncate_left(&sanitize_terminal_single_line(&r.rel_path), 36);
+                let exp = sanitize_terminal_single_line(&r.explanation);
                 out.push_str(&format!(
                     "{:<5} {} {} {:<13} {:<36} {}\n",
                     r.grade, sc_s, dr_s, r.format, track, exp
@@ -222,9 +222,9 @@ fn render_recommendations(
                     level_label(r),
                     r.delta,
                     master_label(r.same_master),
-                    sanitize_terminal(&r.reason),
-                    sanitize_terminal(&r.current_path),
-                    sanitize_terminal(&r.candidate_path)
+                    sanitize_terminal_single_line(&r.reason),
+                    sanitize_terminal_single_line(&r.current_path),
+                    sanitize_terminal_single_line(&r.candidate_path)
                 ));
             }
             if recs.is_empty() {
@@ -323,47 +323,7 @@ pub fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// Strip ANSI CSI (`\x1b[...<final>`) and OSC (`\x1b]...(\x07|\x1b\\)`) escape sequences plus C0/C1
-/// control characters (keeping `\t` and `\n`) so untrusted tags/filenames cannot spoof terminal output.
-pub fn sanitize_terminal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        let code = ch as u32;
-        if (code < 0x20 && ch != '\t' && ch != '\n') || code == 0x7F || (0x80..=0x9F).contains(&code)
-        {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
+pub use mqd_db::{sanitize_terminal, sanitize_terminal_single_line};
 
 fn truncate_left(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -402,5 +362,362 @@ mod tests {
     fn sanitize_terminal_strips_ansi_and_control_chars() {
         let dirty = "\x1b[31mRed\x1b[0m \x1b]0;EvilTitle\x07\x1b]52;c;abcd\x1b\\Track\x00\x07\x7f\u{0085} – Café\tOK\n";
         assert_eq!(sanitize_terminal(dirty), "Red Track – Café\tOK\n");
+    }
+}
+
+// Review stage 3 (T3-SYS): render -> parse roundtrips for the CSV / JSON / HTML report formats and
+// properties of the terminal sanitiser, with generated hostile strings.
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use mqd_core::scoring::{DimensionScores, ScoreResult};
+    use mqd_core::types::{
+        DetectionRecord, DetectorVerdict, FileIdentity, FlacHeaderInfo, QualityGrade, TrackAnalysis,
+    };
+    use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION};
+    use mqd_db::models::RootRole;
+    use mqd_db::queries::RecommendationWriteItem;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn string(&mut self) -> String {
+            const P: [&str; 23] = [
+                "a", " ", ",", ";", "\"", "'", "\n", "\r\n", "\r", "\t", "=", "+", "-", "@", "<",
+                ">", "&", "☃", "日本", "\u{1b}[31m", "\u{1b}]0;t\u{7}", "\u{85}", "\u{202E}",
+            ];
+            (0..1 + self.below(10))
+                .map(|_| P[self.below(P.len())])
+                .collect()
+        }
+    }
+
+    /// Minimal RFC 4180 parser (quoted fields, "" escapes, embedded CR/LF).
+    fn parse_csv(s: &str) -> Vec<Vec<String>> {
+        let mut rows = Vec::new();
+        let mut row = Vec::new();
+        let mut cell = String::new();
+        let mut chars = s.chars().peekable();
+        let mut quoted = false;
+        while let Some(c) = chars.next() {
+            if quoted {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        cell.push('"');
+                    } else {
+                        quoted = false;
+                    }
+                } else {
+                    cell.push(c);
+                }
+            } else {
+                match c {
+                    '"' if cell.is_empty() => quoted = true,
+                    ',' => row.push(std::mem::take(&mut cell)),
+                    '\n' => {
+                        row.push(std::mem::take(&mut cell));
+                        rows.push(std::mem::take(&mut row));
+                    }
+                    _ => cell.push(c),
+                }
+            }
+        }
+        assert!(!quoted, "unterminated quoted CSV field");
+        if !cell.is_empty() || !row.is_empty() {
+            row.push(cell);
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn neutralized(s: &str) -> String {
+        match s.chars().next() {
+            Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{s}"),
+            _ => s.to_string(),
+        }
+    }
+
+    fn html_unescape(s: &str) -> String {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    }
+
+    /// Builds a DB with tracks whose rel_path / explanation / reason are hostile strings.
+    fn build_db(rng: &mut Rng, n: usize) -> (Database, Vec<(String, String)>, Vec<String>) {
+        let mut db = Database::open_in_memory().unwrap();
+        let pri = db
+            .upsert_root("/pri, \"q\"", RootRole::Primary, false)
+            .unwrap();
+        let alt = db.upsert_root("/alt", RootRole::Alternative, false).unwrap();
+        let mut a = TrackAnalysis {
+            header: FlacHeaderInfo {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                ..Default::default()
+            },
+            decoded_frames: 1,
+            duration_s: 1.0,
+            audio_md5: None,
+            md5_matches: None,
+            decode_error: None,
+            metrics: BTreeMap::from([("dr".to_string(), 11.0), ("lufs_i".to_string(), -9.04)]),
+            detections: vec![DetectionRecord::new(
+                "mqa_signal",
+                DetectorVerdict::Positive,
+                1.0,
+                serde_json::json!({}),
+            )],
+            loudness_envelope_db: vec![],
+            chromaprint_pcm_11025: vec![],
+        };
+        let mut tracks = Vec::new();
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let rel = format!("{}{i}.flac", rng.string());
+            let exp = rng.string();
+            let ident = FileIdentity {
+                size: i as u64,
+                mtime: 0,
+                created_at: None,
+                file_sha256: format!("{i:064x}"),
+                head_hash: "0".repeat(32),
+            };
+            a.header.tags = vec![];
+            let id = db
+                .upsert_track_analysis(
+                    pri.id,
+                    &rel,
+                    &ident,
+                    &a,
+                    None,
+                    None,
+                    DETECTOR_VERSION,
+                    CURRENT_CODE_CHECKSUM,
+                )
+                .unwrap();
+            let sc = ScoreResult {
+                score: 42.25,
+                grade: QualityGrade::D,
+                hard_gate: None,
+                dims: DimensionScores {
+                    source_authenticity: 1.0,
+                    dynamics: 1.0,
+                    mastering_defects: 1.0,
+                    channel_authenticity: 1.0,
+                    resolution: 1.0,
+                },
+                deductions: vec![],
+                explanation: exp.clone(),
+            };
+            db.upsert_score(id, RANKING_VERSION, "w", &sc).unwrap();
+            tracks.push((rel, exp));
+            ids.push(id);
+        }
+        let ident = FileIdentity {
+            size: 99,
+            mtime: 0,
+            created_at: None,
+            file_sha256: "f".repeat(64),
+            head_hash: "0".repeat(32),
+        };
+        let alt_id = db
+            .upsert_track_analysis(
+                alt.id,
+                "-alt.flac",
+                &ident,
+                &a,
+                None,
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        let mut reasons = Vec::new();
+        let recs: Vec<RecommendationWriteItem> = ids
+            .iter()
+            .map(|&id| {
+                let reason = rng.string();
+                reasons.push(reason.clone());
+                RecommendationWriteItem {
+                    current_file_id: id,
+                    candidate_file_id: alt_id,
+                    delta: 10.0,
+                    same_master: None,
+                    reason,
+                    album_level: false,
+                    partial_album: false,
+                }
+            })
+            .collect();
+        db.replace_comparisons_atomic(RANKING_VERSION, &[], &recs)
+            .unwrap();
+        (db, tracks, reasons)
+    }
+
+    #[test]
+    fn review_csv_report_parse_roundtrip_generated() {
+        let mut rng = Rng(0x00C5_7001);
+        let (db, tracks, reasons) = build_db(&mut rng, 80);
+        let csv = render_report(&db, ReportFormat::Csv, ReportFilter::All).unwrap();
+        let rows = parse_csv(&csv);
+        assert_eq!(rows[0].len(), 13);
+        assert_eq!(rows.len(), 1 + tracks.len() + 1, "header + rows (one alt)");
+        for row in &rows[1..] {
+            assert_eq!(row.len(), 13, "column count broken by a hostile cell: {row:?}");
+        }
+        for (rel, exp) in &tracks {
+            let row = rows
+                .iter()
+                .find(|r| r[2] == neutralized(rel))
+                .unwrap_or_else(|| panic!("rel_path {rel:?} not recovered from CSV"));
+            assert_eq!(row[1], "/pri, \"q\"");
+            assert_eq!(row[9], neutralized(exp));
+            assert_eq!(row[4], "11.0");
+            assert_eq!(row[5], "-9.0", "numeric cells are written raw (not neutralised)");
+        }
+        let rcsv = render_report(&db, ReportFormat::Csv, ReportFilter::Replace).unwrap();
+        let rrows = parse_csv(&rcsv);
+        assert_eq!(rrows.len(), 1 + reasons.len());
+        for r in &rrows[1..] {
+            assert_eq!(r.len(), 7, "{r:?}");
+        }
+        for reason in &reasons {
+            assert!(
+                rrows.iter().any(|r| r[6] == neutralized(reason)),
+                "reason {reason:?} not recovered"
+            );
+        }
+    }
+
+    #[test]
+    fn review_json_report_parse_roundtrip_generated() {
+        let mut rng = Rng(0x0015_0002);
+        let (db, tracks, reasons) = build_db(&mut rng, 60);
+        let json = render_report(&db, ReportFormat::Json, ReportFilter::All).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let arr = v.as_array().unwrap();
+        for (rel, exp) in &tracks {
+            let row = arr
+                .iter()
+                .find(|r| r["rel_path"] == *rel)
+                .unwrap_or_else(|| panic!("{rel:?} lost in JSON"));
+            assert_eq!(row["explanation"], *exp);
+            assert_eq!(row["score"], 42.25);
+            assert_eq!(row["lufs_i"], -9.04);
+        }
+        let rj: serde_json::Value =
+            serde_json::from_str(&render_report(&db, ReportFormat::Json, ReportFilter::Replace).unwrap())
+                .unwrap();
+        for reason in &reasons {
+            assert!(rj.as_array().unwrap().iter().any(|r| r["reason"] == *reason));
+        }
+    }
+
+    #[test]
+    fn review_html_report_escape_roundtrip_generated() {
+        let mut rng = Rng(0x0047_0003);
+        let (db, tracks, _) = build_db(&mut rng, 60);
+        let html = render_report(&db, ReportFormat::Html, ReportFilter::All).unwrap();
+        let body = html.split("<tbody>").nth(1).unwrap();
+        let mut cells = Vec::new();
+        for cell in body.split("<td").skip(1) {
+            let inner = &cell[cell.find('>').unwrap() + 1..cell.find("</td>").unwrap()];
+            cells.push(html_unescape(
+                inner.trim_start_matches("<code>").trim_end_matches("</code>"),
+            ));
+        }
+        for (rel, exp) in &tracks {
+            assert!(cells.contains(rel), "{rel:?} not recovered from HTML");
+            assert!(cells.contains(exp), "{exp:?} not recovered from HTML");
+        }
+        for _ in 0..2000 {
+            let s = rng.string();
+            assert_eq!(html_unescape(&html_escape(&s)), s);
+            assert!(!html_escape(&s).contains(['<', '>', '"', '\'']));
+        }
+    }
+
+    #[test]
+    fn review_sanitize_terminal_properties_generated() {
+        let mut rng = Rng(0x5A11_7E57);
+        for _ in 0..20_000 {
+            let mut s = rng.string();
+            if rng.below(5) == 0 {
+                s.push(char::from_u32(rng.below(0x100) as u32).unwrap());
+            }
+            let out = sanitize_terminal(&s);
+            for c in out.chars() {
+                let code = c as u32;
+                assert!(
+                    !((code < 0x20 && c != '\t' && c != '\n')
+                        || code == 0x7F
+                        || (0x80..=0x9F).contains(&code)
+                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')),
+                    "control {code:#x} survived in {out:?} (input {s:?})"
+                );
+            }
+            assert_eq!(sanitize_terminal(&out), out, "not idempotent for {s:?}");
+
+            let single = sanitize_terminal_single_line(&s);
+            for c in single.chars() {
+                let code = c as u32;
+                assert!(
+                    !(code < 0x20
+                        || code == 0x7F
+                        || (0x80..=0x9F).contains(&code)
+                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')),
+                    "single-line control {code:#x} survived in {single:?} (input {s:?})"
+                );
+            }
+            assert_eq!(
+                sanitize_terminal_single_line(&single),
+                single,
+                "single-line sanitizer not idempotent for {s:?}"
+            );
+        }
+        assert_eq!(
+            sanitize_terminal_single_line("a\nb\rc\td\u{202E}e\u{1b}]52;c;xx\x07f"),
+            "a\\nb\\rc\\td\\u{202E}ef"
+        );
+    }
+
+    /// Fix check CR2-Low "HTML flags column": the flags column is escaped like every other cell.
+    #[test]
+    fn review_fixcheck_html_flags_column_escaped() {
+        let row = ReportRow {
+            role: "primary".into(),
+            root_path: "/r".into(),
+            rel_path: "x.flac".into(),
+            format: "2ch".into(),
+            dr: None,
+            lufs_i: None,
+            score: None,
+            grade: "A".into(),
+            flags: vec!["<img src=x onerror=alert(1)>".into()],
+            explanation: String::new(),
+            analyzed_at: String::new(),
+            file_sha256: "abc".into(),
+            code_checksum: String::new(),
+        };
+        let html = render_html_files(&[row]);
+        assert!(!html.contains("<img"), "{html}");
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
     }
 }

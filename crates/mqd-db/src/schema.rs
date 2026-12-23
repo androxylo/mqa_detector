@@ -249,10 +249,10 @@ pub fn verify_readonly_schema(conn: &Connection) -> Result<SchemaInitOutcome, St
 }
 
 pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
+    // SYS-6: Configure only non-persistent connection-level PRAGMAs first and probe the database
+    // read-only before running `PRAGMA journal_mode = WAL`, so foreign SQLite files are left untouched.
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 15000;",
     )
     .map_err(|e| format!("failed to configure SQLite PRAGMAs: {e}"))?;
@@ -260,6 +260,64 @@ pub fn init_schema(conn: &mut Connection) -> Result<SchemaInitOutcome, String> {
     let app_id: i32 = conn
         .query_row("PRAGMA application_id", [], |r| r.get(0))
         .unwrap_or(0);
+
+    let probe_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
+
+    if probe_tables > 0 {
+        if app_id != 0 && app_id != MQD_APPLICATION_ID {
+            return Err(format!(
+                "refusing to open foreign SQLite database (application_id=0x{app_id:08X}, expected 0x{MQD_APPLICATION_ID:08X})"
+            ));
+        }
+        let meta_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
+        if !meta_exists {
+            return Err(
+                "refusing to overwrite a non-empty SQLite database that was not created by mqa_detector"
+                    .into(),
+            );
+        }
+        let stored_ver: Option<u32> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to read meta.schema_version: {e}"))?
+            .and_then(|s| s.parse::<u32>().ok());
+        match stored_ver {
+            None if app_id != MQD_APPLICATION_ID => {
+                return Err(
+                    "refusing to overwrite foreign SQLite database with 'meta' table but no mqa_detector schema_version"
+                        .into(),
+                );
+            }
+            Some(cur_ver) if cur_ver > DB_SCHEMA_VERSION => {
+                return Err(format!(
+                    "database schema version {cur_ver} is newer than this binary supports (v{DB_SCHEMA_VERSION}); upgrade mqa-detector rather than downgrading the database"
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;",
+    )
+    .map_err(|e| format!("failed to configure SQLite journal PRAGMAs: {e}"))?;
 
     let (outcome, set_app_id) = {
         let tx = conn

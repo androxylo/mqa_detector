@@ -781,6 +781,12 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
             let role = parse_optional_role(args)?;
             let (limit, offset, filter_hash) = parse_pagination(name, args)?;
             if only == "replace" {
+                if role.is_some() {
+                    return Err(
+                        "parameter 'role' is only valid when 'only' is 'flagged' or 'mqa' (not 'replace')"
+                            .to_string(),
+                    );
+                }
                 Ok(ValidatedToolCall::ListRecommendations {
                     album_only: false,
                     include_partial: true,
@@ -975,9 +981,9 @@ fn parse_pagination(tool_name: &str, args: &Value) -> Result<(usize, usize, Stri
                 }
                 off
             } else {
-                trimmed
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid pagination cursor '{s}'"))?
+                return Err(format!(
+                    "invalid pagination cursor '{s}' (expected '<offset>:<filter_hash>' returned by 'next_cursor')"
+                ));
             }
         }
     };
@@ -1180,7 +1186,7 @@ fn tool_search_tracks(
 
 fn tool_explain_track(db: &Database, query: &str) -> Result<Value, String> {
     let rec = db
-        .find_file_by_query(query)?
+        .find_file_by_query_no_fs(query)?
         .ok_or_else(|| format!("no track found in database matching '{query}'"))?;
     let view = db
         .load_full_view(rec, RANKING_VERSION)
@@ -1646,5 +1652,360 @@ mod tests {
         assert_eq!(r_bad["error"]["code"], -32602);
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+// Review stage 3 (T3-SYS): cursor encode/decode roundtrip, pagination walks, JSON-RPC id echo,
+// and SYS-8 checks (excluding review_sys8_verdict_without_detector_not_silently_ignored TEST_BUG).
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashSet};
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use mqd_core::scoring::{DimensionScores, ScoreResult};
+    use mqd_core::types::{
+        DetectionRecord, DetectorVerdict, FileIdentity, FlacHeaderInfo, QualityGrade, TrackAnalysis,
+    };
+    use mqd_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION};
+    use mqd_db::queries::RecommendationWriteItem;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_db(label: &str) -> std::path::PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mqd_review_mcp_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("lib.db")
+    }
+
+    /// n primary tracks (score 50, positive mqa_signal) + one alternative, plus one recommendation
+    /// whose current file is primary track 0.
+    fn build_db(label: &str, n: usize) -> std::path::PathBuf {
+        let path = temp_db(label);
+        let mut db = Database::open(&path).unwrap();
+        let pri = db
+            .upsert_root("/music/pri", RootRole::Primary, false)
+            .unwrap();
+        let alt = db
+            .upsert_root("/music/alt", RootRole::Alternative, false)
+            .unwrap();
+        let analysis = TrackAnalysis {
+            header: FlacHeaderInfo {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                ..Default::default()
+            },
+            decoded_frames: 441_000,
+            duration_s: 10.0,
+            audio_md5: None,
+            md5_matches: None,
+            decode_error: None,
+            metrics: BTreeMap::from([("dr".to_string(), 10.0)]),
+            detections: vec![DetectionRecord::new(
+                "mqa_signal",
+                DetectorVerdict::Positive,
+                1.0,
+                json!({}),
+            )],
+            loudness_envelope_db: vec![],
+            chromaprint_pcm_11025: vec![],
+        };
+        let sc = ScoreResult {
+            score: 50.0,
+            grade: QualityGrade::D,
+            hard_gate: None,
+            dims: DimensionScores {
+                source_authenticity: 1.0,
+                dynamics: 1.0,
+                mastering_defects: 1.0,
+                channel_authenticity: 1.0,
+                resolution: 1.0,
+            },
+            deductions: vec![],
+            explanation: "e".into(),
+        };
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let ident = FileIdentity {
+                size: i as u64,
+                mtime: 0,
+                created_at: None,
+                file_sha256: format!("{i:064x}"),
+                head_hash: format!("{i:032x}"),
+            };
+            let rel = format!("{} ☃/{:02}.flac", ["A", "a", "B", "Ä"][i % 4], i);
+            let id = db
+                .upsert_track_analysis(
+                    pri.id,
+                    &rel,
+                    &ident,
+                    &analysis,
+                    None,
+                    None,
+                    DETECTOR_VERSION,
+                    CURRENT_CODE_CHECKSUM,
+                )
+                .unwrap();
+            db.upsert_score(id, RANKING_VERSION, "w", &sc).unwrap();
+            ids.push(id);
+        }
+        let ident = FileIdentity {
+            size: 9,
+            mtime: 0,
+            created_at: None,
+            file_sha256: "f".repeat(64),
+            head_hash: "f".repeat(32),
+        };
+        let alt_id = db
+            .upsert_track_analysis(
+                alt.id,
+                "X/01.flac",
+                &ident,
+                &analysis,
+                None,
+                None,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        db.replace_comparisons_atomic(
+            RANKING_VERSION,
+            &[],
+            &[RecommendationWriteItem {
+                current_file_id: ids[0],
+                candidate_file_id: alt_id,
+                delta: 20.0,
+                same_master: None,
+                reason: "r".into(),
+                album_level: false,
+                partial_album: false,
+            }],
+        )
+        .unwrap();
+        path
+    }
+
+    fn call(path: &std::path::Path, name: &str, args: Value) -> Result<Value, Value> {
+        let resp = handle_jsonrpc_message(
+            path,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        )
+        .unwrap();
+        if resp.get("error").is_some() || resp["result"]["isError"] == true {
+            return Err(resp);
+        }
+        Ok(serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap())
+    }
+
+    /// next_cursor_for -> parse_pagination returns the same offset for the same filter, for any
+    /// argument key order and any limit.
+    #[test]
+    fn review_cursor_encode_decode_roundtrip_generated() {
+        let mut rng = Rng(0x1234_ABCD);
+        let tools = ["search_tracks", "list_flagged", "list_recommendations"];
+        for _ in 0..2000 {
+            let tool = tools[rng.below(3) as usize];
+            let mut obj = serde_json::Map::new();
+            for (k, v) in [
+                ("role", json!(["primary", "alternative"][rng.below(2) as usize])),
+                (
+                    "path",
+                    json!(["x", "日本 ☃", "\u{0}\n\"", ""][rng.below(4) as usize]),
+                ),
+                ("min_score", json!(rng.below(100))),
+                ("detector", json!("mqa_signal")),
+            ] {
+                if rng.below(2) == 0 {
+                    obj.insert(k.to_string(), v);
+                }
+            }
+            let total = rng.below(10_000) as usize;
+            let offset = rng.below(total as u64 + 1) as usize;
+            let returned = rng.below(201) as usize;
+            let args = Value::Object(obj.clone());
+            let (_, _, hash) = parse_pagination(tool, &args).unwrap();
+            let Some(cursor) = next_cursor_for(offset, returned, total, &hash) else {
+                assert!(offset + returned >= total);
+                continue;
+            };
+            let mut with_cursor = obj.clone();
+            with_cursor.insert("cursor".into(), json!(cursor));
+            with_cursor.insert("limit".into(), json!(1 + rng.below(500)));
+            let (_, off2, hash2) = parse_pagination(tool, &Value::Object(with_cursor)).unwrap();
+            assert_eq!(off2, offset + returned);
+            assert_eq!(hash2, hash);
+        }
+    }
+
+    /// Walking search_tracks / list_flagged through next_cursor visits every row exactly once.
+    #[test]
+    fn review_mcp_pagination_walk_partitions_results() {
+        let path = build_db("walk", 23);
+        for (tool, base) in [
+            ("search_tracks", json!({"role":"primary"})),
+            ("search_tracks", json!({})),
+            ("list_flagged", json!({"only":"flagged"})),
+        ] {
+            for limit in [1u64, 4, 22, 23, 200] {
+                let mut seen = Vec::new();
+                let mut args = base.clone();
+                args["limit"] = json!(limit);
+                let mut total = None;
+                loop {
+                    let page =
+                        call(&path, tool, args.clone()).unwrap_or_else(|e| panic!("{tool}: {e}"));
+                    total.get_or_insert(page["total"].as_u64().unwrap());
+                    for it in page["items"].as_array().unwrap() {
+                        seen.push(it.to_string());
+                    }
+                    match page["next_cursor"].as_str() {
+                        Some(c) => args["cursor"] = json!(c),
+                        None => break,
+                    }
+                }
+                let uniq: HashSet<&String> = seen.iter().collect();
+                assert_eq!(
+                    uniq.len(),
+                    seen.len(),
+                    "{tool} limit {limit}: duplicate items"
+                );
+                assert_eq!(
+                    seen.len() as u64,
+                    total.unwrap(),
+                    "{tool} limit {limit}: pages do not cover total"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// JSON-RPC framing: request id -> response id echo for string/integer ids with exotic content,
+    /// one response line per request line.
+    #[test]
+    fn review_jsonrpc_id_echo_roundtrip() {
+        let ids = [
+            json!(0),
+            json!(-1),
+            json!(i64::MIN),
+            json!(i64::MAX),
+            json!(u64::MAX),
+            json!(""),
+            json!("☃ 日本 🎵"),
+            json!("line\nbreak\u{2028}\u{2029}"),
+            json!("nul\u{0}ctl\u{1b}[31m"),
+            json!("x".repeat(100_000)),
+        ];
+        let mut input = String::new();
+        for id in &ids {
+            input.push_str(
+                &serde_json::to_string(&json!({"jsonrpc":"2.0","id":id,"method":"ping"})).unwrap(),
+            );
+            input.push('\n');
+        }
+        let mut out = Vec::new();
+        serve_io(
+            std::path::Path::new("/nonexistent/db"),
+            Cursor::new(input.into_bytes()),
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), ids.len());
+        for (line, id) in lines.iter().zip(&ids) {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(&v["id"], id);
+            assert!(v.get("result").is_some(), "{line}");
+        }
+    }
+
+    /// SYS-8 (a): a bare-offset cursor bypasses the filter binding.
+    #[test]
+    fn review_sys8_raw_offset_cursor_rejected() {
+        let res = parse_pagination("search_tracks", &json!({"role":"alternative","cursor":"50"}));
+        assert!(res.is_err(), "unbound raw-offset cursor accepted: {res:?}");
+    }
+
+    /// SYS-8 (c): list_flagged {only:'replace', role:'alternative'} rejects unsupported role filter.
+    #[test]
+    fn review_sys8_list_flagged_replace_honours_role() {
+        let path = build_db("replace_role", 2);
+        let r = call(
+            &path,
+            "list_flagged",
+            json!({"only":"replace","role":"alternative"}),
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        match r {
+            Err(_) => {}
+            Ok(page) => assert_eq!(
+                page["total"], 0,
+                "role=alternative returned primary-side recommendations: {}",
+                page["items"]
+            ),
+        }
+    }
+
+    /// Fix check CR2-M26: oversized line -> -32600 and the server keeps serving the next request.
+    #[test]
+    fn review_fixcheck_m26_oversized_line_then_recovers() {
+        let mut input = vec![b'x'; MAX_MCP_LINE_BYTES + 10];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+        input.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        let mut out = Vec::new();
+        serve_io(
+            std::path::Path::new("/nonexistent/db"),
+            Cursor::new(input),
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["error"]["code"], -32600);
+        assert_eq!(lines[1]["id"], 7);
+        assert_eq!(lines[2]["error"]["code"], -32700);
+    }
+
+    /// Fix check CR2-M27: protocol negotiation echoes supported versions, falls back otherwise.
+    #[test]
+    fn review_fixcheck_m27_protocol_negotiation() {
+        for v in SUPPORTED_PROTOCOL_VERSIONS {
+            assert_eq!(
+                negotiate_protocol_version(&json!({"protocolVersion": v})).unwrap(),
+                *v
+            );
+        }
+        assert_eq!(
+            negotiate_protocol_version(&json!({"protocolVersion":"1999-01-01"})).unwrap(),
+            MCP_PROTOCOL_VERSION
+        );
+        assert!(negotiate_protocol_version(&json!({"protocolVersion": 5})).is_err());
     }
 }

@@ -66,11 +66,12 @@ impl Database {
     /// Open an existing SQLite database strictly read-only. Never creates a missing file or
     /// runs schema migrations (ideal for `status`, `stats`, `report`, `explain`, and `mcp`).
     ///
-    /// M17: When neither `<db>-wal` nor `<db>-shm` exists on disk (quiescent database), opens
-    /// directly via SQLite URI `?mode=ro&immutable=1` so read-only commands never create stray
-    /// `-wal`/`-shm` sidecar files. When `-wal` or `-shm` is present (active/uncheckpointed writer),
-    /// opens normally and still falls back to `?mode=ro&immutable=1` if the media/directory is
-    /// read-only.
+    /// SYS-5: Opens with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` so SQLite participates
+    /// in WAL MVCC locking and always reads a consistent snapshot even if a concurrent `scan`
+    /// starts mid-query. Falls back to `?mode=ro&immutable=1` only on read-only media when no
+    /// non-empty `-wal` sidecar exists (refusing to silently drop uncheckpointed WAL data).
+    /// Callers that know the database is strictly quiescent/immutable and want zero sidecar files
+    /// may call [`Self::open_readonly_immutable`] explicitly.
     pub fn open_readonly(path: &Path) -> Result<Self, String> {
         if !path.exists() {
             return Err(format!(
@@ -78,46 +79,48 @@ impl Database {
                 path.display()
             ));
         }
-        let wal_exists = append_path_suffix(path, "-wal").exists();
-        let shm_exists = append_path_suffix(path, "-shm").exists();
-        let conn = if !wal_exists && !shm_exists {
-            Self::open_readonly_immutable_conn(path)
-                .and_then(|c| {
-                    c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
-                        .optional()?;
-                    Ok(c)
-                })
-                .map_err(|err| {
-                    format!(
-                        "failed to open SQLite DB '{}' in immutable read-only mode: {err}",
-                        path.display()
-                    )
-                })?
-        } else {
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let normal_attempt = Connection::open_with_flags(path, flags).and_then(|c| {
-                // Probe sqlite_master immediately so WAL `-shm` creation failures on read-only media
-                // surface here and trigger the `?mode=ro&immutable=1` fallback cleanly.
-                c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
-                    .optional()?;
-                Ok(c)
-            });
-            match normal_attempt {
-                Ok(c) => c,
-                Err(err) if is_readonly_media_sqlite_err(&err) => {
-                    Self::open_readonly_immutable_conn(path).map_err(|imm_err| {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let normal_attempt = Connection::open_with_flags(path, flags).and_then(|c| {
+            c.execute_batch("PRAGMA query_only = ON;")?;
+            // Probe sqlite_master immediately so WAL `-shm` creation failures on read-only media
+            // surface here and trigger the `?mode=ro&immutable=1` fallback cleanly.
+            c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+                .optional()?;
+            Ok(c)
+        });
+        let conn = match normal_attempt {
+            Ok(c) => c,
+            Err(err) if is_readonly_media_sqlite_err(&err) => {
+                let wal_path = append_path_suffix(path, "-wal");
+                let has_nonempty_wal = fs::metadata(&wal_path)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false);
+                if has_nonempty_wal {
+                    return Err(format!(
+                        "failed to open SQLite DB '{}' read-only on read-only media: uncheckpointed WAL file '{}' is non-empty ({err})",
+                        path.display(),
+                        wal_path.display()
+                    ));
+                }
+                Self::open_readonly_immutable_conn(path)
+                    .and_then(|c| {
+                        c.execute_batch("PRAGMA query_only = ON;")?;
+                        c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+                            .optional()?;
+                        Ok(c)
+                    })
+                    .map_err(|imm_err| {
                         format!(
                             "failed to open SQLite DB '{}' read-only ({err}; immutable fallback also failed: {imm_err})",
                             path.display()
                         )
                     })?
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "failed to open SQLite DB '{}' read-only: {err}",
-                        path.display()
-                    ));
-                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to open SQLite DB '{}' read-only: {err}",
+                    path.display()
+                ));
             }
         };
         let schema_outcome = schema::verify_readonly_schema(&conn)?;
@@ -280,6 +283,90 @@ pub(crate) fn sqlite_immutable_readonly_uri(path: &Path) -> String {
     }
     encoded.push_str("?mode=ro&immutable=1");
     encoded
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+fn strip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.peek().copied() {
+        Some('[') => {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+        Some(']') => {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\x07' {
+                    break;
+                }
+                if c == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strip ANSI CSI (`\x1b[...<final>`) and OSC (`\x1b]...(\x07|\x1b\\)`) escape sequences plus C0/C1
+/// control characters (keeping `\t` and `\n`) and Unicode bidi control characters so untrusted
+/// tags/filenames cannot spoof terminal output.
+pub fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            strip_escape_sequence(&mut chars);
+            continue;
+        }
+        let code = ch as u32;
+        if (code < 0x20 && ch != '\t' && ch != '\n')
+            || code == 0x7F
+            || (0x80..=0x9F).contains(&code)
+            || is_bidi_control(ch)
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Single-line terminal sanitizer: strips ANSI CSI/OSC sequences and C0/DEL/C1 controls, escapes
+/// `\n`, `\r`, `\t`, and Unicode bidi overrides (`U+202A..=U+202E`, `U+2066..=U+2069`) to visible
+/// ASCII sequences so untrusted filenames/explanations cannot forge extra lines or reorder text.
+pub fn sanitize_terminal_single_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            strip_escape_sequence(&mut chars);
+            continue;
+        }
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if is_bidi_control(c) => {
+                out.push_str(&format!("\\u{{{:04X}}}", c as u32));
+            }
+            c => {
+                let code = c as u32;
+                if code < 0x20 || code == 0x7F || (0x80..=0x9F).contains(&code) {
+                    continue;
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1071,5 +1158,101 @@ mod tests {
         assert_eq!(dry.expired_files, 3);
         assert_eq!(dry.total_files_removed, 3, "dry-run must deduplicate overlapping IDs");
         assert_eq!(db.list_all_files().unwrap().len(), 3, "dry-run must not delete anything");
+    }
+
+    #[test]
+    fn review_sys5_readonly_reader_vs_concurrent_writer() {
+        use crate::queries::BatchWriteItem;
+
+        let dir = std::env::temp_dir().join(format!("mqd_db_sys5_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.db");
+
+        let make_item = |rel_path: String, i: u64| BatchWriteItem::Analyzed {
+            rel_path,
+            identity: FileIdentity {
+                size: 1000 + i,
+                mtime: 100 + i as i64,
+                created_at: None,
+                file_sha256: format!("{i:064x}"),
+                head_hash: format!("{i:032x}"),
+            },
+            analysis: dummy_analysis(),
+            fingerprint: None,
+            score: None,
+        };
+
+        let root_id;
+        {
+            let mut db = Database::open(&path).unwrap();
+            root_id = db.upsert_root("/p", RootRole::Primary, false).unwrap().id;
+            for chunk_start in (0..3000u64).step_by(500) {
+                let items: Vec<BatchWriteItem> = (chunk_start..chunk_start + 500)
+                    .map(|i| make_item(format!("old/{i:05}.flac"), i))
+                    .collect();
+                db.upsert_track_batch(root_id, None, DETECTOR_VERSION, CURRENT_CODE_CHECKSUM, &items)
+                    .unwrap();
+            }
+        }
+        assert!(!append_path_suffix(&path, "-wal").exists());
+
+        let reader = Database::open_readonly(&path).unwrap();
+        let mut stmt = reader
+            .conn
+            .prepare("SELECT rel_path FROM files ORDER BY id")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..1500 {
+            seen.push(rows.next().unwrap().unwrap().get(0).unwrap());
+        }
+
+        {
+            // A scan starts mid-query: purge + re-insert everything, then checkpoint on close.
+            let mut db = Database::open(&path).unwrap();
+            db.purge_all_files(false).unwrap();
+            for chunk_start in (0..3000u64).step_by(500) {
+                let items: Vec<BatchWriteItem> = (chunk_start..chunk_start + 500)
+                    .map(|i| {
+                        make_item(
+                            format!("new/{i:05}/{}.flac", "x".repeat(40)),
+                            10_000 + i,
+                        )
+                    })
+                    .collect();
+                db.upsert_track_batch(root_id, None, DETECTOR_VERSION, CURRENT_CODE_CHECKSUM, &items)
+                    .unwrap();
+            }
+        }
+
+        let mut error = None;
+        loop {
+            match rows.next() {
+                Ok(Some(r)) => match r.get::<_, String>(0) {
+                    Ok(s) => seen.push(s),
+                    Err(e) => {
+                        error = Some(e.to_string());
+                        break;
+                    }
+                },
+                Ok(None) => break,
+                Err(e) => {
+                    error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        drop(reader);
+
+        let old = seen.iter().filter(|s| s.starts_with("old/")).count();
+        let new = seen.len() - old;
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            error.is_none() && old == 3000 && new == 0,
+            "reader error {error:?}; rows seen: {old} old + {new} new"
+        );
     }
 }

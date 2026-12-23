@@ -25,7 +25,9 @@ use mqd_db::stats::{compute_library_stats, render_stats_text};
 use mqd_db::trends::{DateAxis, TimeBucket, compute_date_trends, render_trends_text};
 use mqd_match::compare::{CompareOptions, run_comparison};
 
-use crate::report::{ReportFilter, ReportFormat, render_report, sanitize_terminal};
+use crate::report::{
+    ReportFilter, ReportFormat, render_report, sanitize_terminal, sanitize_terminal_single_line,
+};
 use crate::scanner::{SampleMode, ScanOptions, scan_folder};
 
 #[derive(Parser)]
@@ -513,7 +515,7 @@ fn main() -> ExitCode {
     match run(cli.command, &db_path) {
         Ok(code) => code,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "error: {e}");
+            let _ = writeln!(std::io::stderr(), "error: {}", sanitize_terminal(&e));
             ExitCode::FAILURE
         }
     }
@@ -569,7 +571,10 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                 )?;
             } else {
                 let mut out = String::new();
-                out.push_str(&format!("Database:          {}\n", db_path.display()));
+                out.push_str(&format!(
+                    "Database:          {}\n",
+                    sanitize_terminal_single_line(&db_path.display().to_string())
+                ));
                 out.push_str(&format!("Schema Version:    {}\n", st.schema_version));
                 out.push_str(&format!("Detector Version:  {}\n", st.current_detector_version));
                 out.push_str(&format!("Code Checksum:     {}\n", st.current_code_checksum));
@@ -591,7 +596,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                         out.push_str(&format!(
                             "  [{}] {} (added {})\n",
                             r.role.as_str(),
-                            sanitize_terminal(&r.path),
+                            sanitize_terminal_single_line(&r.path),
                             r.created_at
                         ));
                     }
@@ -644,7 +649,10 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
             if let Some(out_path) = out {
                 // M6 + M28: Atomic temp-file write + refuse to overwrite existing file without `--force`.
                 write_report_atomically(&out_path, rendered.as_bytes(), force)?;
-                write_stdout_ln(&format!("Wrote report to {}", out_path.display()))?;
+                write_stdout_ln(&format!(
+                    "Wrote report to {}",
+                    sanitize_terminal_single_line(&out_path.display().to_string())
+                ))?;
             } else {
                 write_stdout(&rendered)?;
             }
@@ -673,14 +681,14 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                 );
                 out.push_str(&format!(
                     "File:              {}\n",
-                    sanitize_terminal(&full_path.display().to_string())
+                    sanitize_terminal_single_line(&full_path.display().to_string())
                 ));
                 out.push_str(&format!("Role:              {}\n", view.file.root_role.as_str()));
                 out.push_str(&format!("Status:            {}\n", view.file.status));
                 if let Some(err) = &view.file.error_message {
                     out.push_str(&format!(
                         "Error:             {}\n",
-                        sanitize_terminal(err)
+                        sanitize_terminal_single_line(err)
                     ));
                 }
                 out.push_str(&format!(
@@ -719,7 +727,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                         "\nScore:             {:.1}/100 (Grade {}) — {}\n",
                         s.score,
                         s.grade,
-                        sanitize_terminal(&s.explanation)
+                        sanitize_terminal_single_line(&s.explanation)
                     ));
                     out.push_str(&format!(
                         "Dimensions:        auth={:.1}  dyn={:.1}  master={:.1}  chan={:.1}  res={:.1}\n",
@@ -737,7 +745,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                         d.detector,
                         d.verdict.as_str(),
                         d.confidence,
-                        sanitize_terminal(&d.detail.to_string())
+                        sanitize_terminal_single_line(&d.detail.to_string())
                     ));
                 }
                 out.push_str("\nMetrics:\n");
@@ -809,7 +817,10 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
             };
             let s = scan_folder(&mut db, &folder, &opts, &args_desc)?;
             let mut out = String::new();
-            out.push_str(&format!("Scanned root:        {}\n", s.root_path));
+            out.push_str(&format!(
+                "Scanned root:        {}\n",
+                sanitize_terminal_single_line(&s.root_path)
+            ));
             out.push_str(&format!(
                 "Code checksum:       {} (v{})\n",
                 &CURRENT_CODE_CHECKSUM[..16],

@@ -1328,7 +1328,7 @@ impl Database {
                 file_id,
                 ranking_version,
                 weights_hash,
-                score.score,
+                finite_or(score.score, 0.0),
                 score.grade.as_str(),
                 score.hard_gate,
                 dims_json,
@@ -1385,7 +1385,7 @@ impl Database {
     pub fn load_tags(&self, file_id: i64) -> rusqlite::Result<Vec<(String, String)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT key, value FROM tags WHERE file_id = ?1")?;
+            .prepare("SELECT key, value FROM tags WHERE file_id = ?1 ORDER BY rowid")?;
         let rows = stmt.query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect()
     }
@@ -1476,7 +1476,13 @@ impl Database {
                 params![file_id, algo],
                 |r| {
                     let env_s: String = r.get(4)?;
-                    let envelope_db: Vec<f32> = serde_json::from_str(&env_s).unwrap_or_default();
+                    let envelope_db: Vec<f32> = serde_json::from_str::<Vec<Option<f32>>>(&env_s)
+                        .map(|vals| {
+                            vals.into_iter()
+                                .map(|opt| opt.filter(|v| v.is_finite()).unwrap_or(-120.0))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     Ok(StoredFingerprint {
                         file_id: r.get(0)?,
                         algo: r.get(1)?,
@@ -1516,27 +1522,50 @@ impl Database {
     /// - Falls back to substring match on `rel_path`
     /// - Returns ALL matches so callers can report ambiguity clearly instead of picking silently.
     pub fn find_files_by_query(&self, query: &str) -> Result<Vec<FileRecord>, String> {
+        self.find_files_by_query_with_fs(query, true)
+    }
+
+    /// SYS-9: Same lookup as [`Self::find_files_by_query`], optionally disabling filesystem
+    /// canonicalization (used by MCP so untrusted query strings never probe the filesystem or
+    /// trigger Windows UNC SMB/NTLM connections).
+    pub fn find_files_by_query_with_fs(
+        &self,
+        query: &str,
+        allow_fs_canonicalize: bool,
+    ) -> Result<Vec<FileRecord>, String> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Err("file query cannot be empty".into());
         }
 
         let q_norm = trimmed.replace('\\', "/");
-        let q_canon = std::fs::canonicalize(trimmed)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"));
-
+        let q_cmp = strip_verbatim_prefix(&q_norm);
         let files = self.list_all_files().map_err(|e| format!("{e}"))?;
+        let q_canon = if allow_fs_canonicalize && !is_unc_like_path(trimmed) {
+            let roots = self.list_roots().map_err(|e| format!("{e}"))?;
+            if query_matches_registered_root(trimmed, &q_norm, &roots) {
+                std::fs::canonicalize(trimmed)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // 1. Exact path / canonical path / exact rel_path match
         let exact: Vec<FileRecord> = files
             .iter()
             .filter(|f| {
                 let full = join_root_rel_posix(&f.root_path, &f.rel_path);
+                let full_cmp = strip_verbatim_prefix(&full);
                 full.eq_ignore_ascii_case(&q_norm)
-                    || q_canon
-                        .as_deref()
-                        .is_some_and(|c| full.eq_ignore_ascii_case(c))
+                    || full_cmp.eq_ignore_ascii_case(q_cmp)
+                    || q_canon.as_deref().is_some_and(|c| {
+                        let c_cmp = strip_verbatim_prefix(c);
+                        full.eq_ignore_ascii_case(c) || full_cmp.eq_ignore_ascii_case(c_cmp)
+                    })
                     || f.rel_path.eq_ignore_ascii_case(&q_norm)
             })
             .cloned()
@@ -1570,7 +1599,20 @@ impl Database {
 
     /// Compatibility helper returning `Ok(Some)` on unique match, `Ok(None)` on 0 matches, or `Err` on ambiguity.
     pub fn find_file_by_query(&self, query: &str) -> Result<Option<FileRecord>, String> {
-        let matches = self.find_files_by_query(query)?;
+        self.find_file_by_query_inner(query, true)
+    }
+
+    /// SYS-9: Same as [`Self::find_file_by_query`] without touching the filesystem.
+    pub fn find_file_by_query_no_fs(&self, query: &str) -> Result<Option<FileRecord>, String> {
+        self.find_file_by_query_inner(query, false)
+    }
+
+    fn find_file_by_query_inner(
+        &self,
+        query: &str,
+        allow_fs_canonicalize: bool,
+    ) -> Result<Option<FileRecord>, String> {
+        let matches = self.find_files_by_query_with_fs(query, allow_fs_canonicalize)?;
         match matches.len() {
             0 => Ok(None),
             1 => Ok(matches.into_iter().next()),
@@ -2100,7 +2142,7 @@ impl Database {
                     rec_id,
                     rec.candidate_file_id,
                     rec.match_method,
-                    rec.match_confidence,
+                    finite_or(rec.match_confidence, 0.0),
                     rec.master_group
                 ],
             )?;
@@ -2122,7 +2164,7 @@ impl Database {
                     r.current_file_id,
                     r.candidate_file_id,
                     ranking_version,
-                    r.delta,
+                    finite_or(r.delta, 0.0),
                     same_master_int,
                     r.reason,
                     i32::from(r.album_level),
@@ -2319,7 +2361,7 @@ fn insert_analyzed_in_tx(
             i64::from(analysis.header.sample_rate),
             i64::from(analysis.header.bits_per_sample),
             analysis.decoded_frames as i64,
-            analysis.duration_s,
+            finite_or(analysis.duration_s, 0.0),
             analyzed_at,
             analyzed_at_epoch,
             detector_version,
@@ -2366,23 +2408,32 @@ fn insert_analyzed_in_tx(
         )?;
         for det in &analysis.detections {
             let detail_json = serde_json::to_string(&det.detail).unwrap_or_else(|_| "{}".into());
+            let conf = if det.confidence.is_finite() {
+                det.confidence.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             stmt.execute(params![
                 file_id,
                 det.detector,
                 det.verdict.as_str(),
-                det.confidence,
+                conf,
                 detail_json
             ])?;
         }
     }
 
     if let Some((algo, fp_data)) = fingerprint_bytes {
-        let env_json =
-            serde_json::to_string(&analysis.loudness_envelope_db).unwrap_or_else(|_| "[]".into());
+        let sanitized_env: Vec<f32> = analysis
+            .loudness_envelope_db
+            .iter()
+            .map(|&v| if v.is_finite() { v } else { -120.0 })
+            .collect();
+        let env_json = serde_json::to_string(&sanitized_env).unwrap_or_else(|_| "[]".into());
         tx.execute(
             "INSERT INTO fingerprints (file_id, algo, duration_s, data, envelope_json)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![file_id, algo, analysis.duration_s, fp_data, env_json],
+            params![file_id, algo, finite_or(analysis.duration_s, 0.0), fp_data, env_json],
         )?;
     }
 
@@ -2491,7 +2542,7 @@ fn insert_score_in_tx(
             file_id,
             ranking_version,
             weights_hash,
-            score.score,
+            finite_or(score.score, 0.0),
             score.grade.as_str(),
             score.hard_gate,
             dims_json,
@@ -2500,6 +2551,48 @@ fn insert_score_in_tx(
         ],
     )?;
     Ok(())
+}
+
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn is_unc_like_path(s: &str) -> bool {
+    s.starts_with(r"\\") || s.starts_with("//")
+}
+
+fn strip_verbatim_prefix(norm: &str) -> &str {
+    norm.strip_prefix("//?/").unwrap_or(norm)
+}
+
+fn query_matches_registered_root(trimmed: &str, q_norm: &str, roots: &[RootRow]) -> bool {
+    if is_unc_like_path(trimmed) {
+        return false;
+    }
+    let q_path = Path::new(trimmed);
+    if q_path.is_relative() {
+        if q_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        return roots
+            .iter()
+            .any(|r| Path::new(&r.path).join(trimmed).exists());
+    }
+    let q_cmp = strip_verbatim_prefix(q_norm);
+    roots.iter().any(|r| {
+        let r_norm = r.path.replace('\\', "/");
+        let r_cmp = strip_verbatim_prefix(&r_norm).trim_end_matches('/');
+        if cfg!(windows) {
+            let q_lo = q_cmp.to_ascii_lowercase();
+            let r_lo = r_cmp.to_ascii_lowercase();
+            q_lo == r_lo || q_lo.starts_with(&format!("{r_lo}/"))
+        } else {
+            q_cmp == r_cmp || q_cmp.starts_with(&format!("{r_cmp}/"))
+        }
+    })
 }
 
 fn join_root_rel_posix(root: &str, rel: &str) -> String {

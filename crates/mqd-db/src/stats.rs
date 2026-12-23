@@ -498,7 +498,7 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
     if !s.hard_gate_counts.is_empty() {
         out.push_str("  Hard Gates:");
         for (gate, cnt) in &s.hard_gate_counts {
-            out.push_str(&format!("  {gate}={cnt}"));
+            out.push_str(&format!("  {}={cnt}", crate::sanitize_terminal_single_line(gate)));
         }
         out.push('\n');
     }
@@ -508,7 +508,9 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
     for f in &s.formats {
         out.push_str(&format!(
             "  {:<16} {:>5} ({:>5.1}%)\n",
-            f.format, f.count, f.pct
+            crate::sanitize_terminal_single_line(&f.format),
+            f.count,
+            f.pct
         ));
     }
 
@@ -536,7 +538,12 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
     for d in &s.detector_hits {
         out.push_str(&format!(
             "  {:<22} {:>4} ({:>5.1}%) {:>5} ({:>5.1}%) {:>8}\n",
-            d.detector, d.positive, d.positive_pct, d.inconclusive, d.inconclusive_pct, d.negative
+            crate::sanitize_terminal_single_line(&d.detector),
+            d.positive,
+            d.positive_pct,
+            d.inconclusive,
+            d.inconclusive_pct,
+            d.negative
         ));
     }
 
@@ -550,7 +557,12 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
                 .unwrap_or_else(|| "DR   -".into());
             out.push_str(&format!(
                 "  [{} {:>5.1}] {} {:<13} {}\n             -> {}\n",
-                t.grade, t.score, dr_s, t.format, t.rel_path, t.explanation
+                t.grade,
+                t.score,
+                dr_s,
+                crate::sanitize_terminal_single_line(&t.format),
+                crate::sanitize_terminal_single_line(&t.rel_path),
+                crate::sanitize_terminal_single_line(&t.explanation)
             ));
         }
     }
@@ -565,7 +577,12 @@ pub fn render_stats_text(s: &LibraryStats) -> String {
                 .unwrap_or_else(|| "DR   -".into());
             out.push_str(&format!(
                 "  [{} {:>5.1}] {} {:<13} {} ({})\n",
-                t.grade, t.score, dr_s, t.format, t.rel_path, t.explanation
+                t.grade,
+                t.score,
+                dr_s,
+                crate::sanitize_terminal_single_line(&t.format),
+                crate::sanitize_terminal_single_line(&t.rel_path),
+                crate::sanitize_terminal_single_line(&t.explanation)
             ));
         }
     }

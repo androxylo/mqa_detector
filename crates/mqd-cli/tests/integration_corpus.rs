@@ -1359,9 +1359,16 @@ fn cli_step6_safety_rules_audio_hashes_unchanged_cli_validation_and_dry_run_dedu
     let after: Vec<_> = audio_paths.iter().map(|p| snapshot(p)).collect();
     assert_eq!(before, after, "SAFETY RULE: audio files must never be modified by any command");
 
-    // Verify immutable read-only DB open creates zero -wal/-shm sidecars
+    // Verify read-only WAL coordination never writes WAL frames (any -wal sidecar is 0 bytes),
+    // and immutable read-only DB open creates zero -wal/-shm sidecars after a clean checkpoint close.
     let wal_path = dir.path().join("library.db-wal");
     let shm_path = dir.path().join("library.db-shm");
+    assert_eq!(
+        fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+        0,
+        "read-only CLI commands must never write WAL frames"
+    );
+    drop(Database::open(&db_path).unwrap());
     assert!(
         !wal_path.exists() && !shm_path.exists(),
         "expected no WAL sidecars after clean close (wal_exists={}, shm_exists={})",

@@ -10,10 +10,11 @@
 
 use std::f64::consts::PI;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use flac_codec::encode::{FlacSampleWriter, Options};
 use mqd_core::detectors::mqa::MQA_SYNC_WORD;
@@ -129,8 +130,10 @@ fn embed_mqa(pcm: &mut [i32], bit_plane: usize, offset_frame: usize) {
     }
 }
 
-/// Spawn `mqa-detector mcp --db <db_path>`, send all JSON-RPC messages, and return parsed responses.
-fn call_mcp_stdio(db_path: &Path, requests: &[Value]) -> Vec<Value> {
+/// Spawn `mqa-detector mcp --db <db_path>`, stream raw bytes into stdin while draining stdout
+/// and stderr on dedicated threads (preventing pipe-buffer deadlock), enforce a timeout, and
+/// return parsed JSON-RPC responses.
+fn call_mcp_stdio_raw(db_path: &Path, input: &[u8]) -> Vec<Value> {
     let bin = env!("CARGO_BIN_EXE_mqa-detector");
     let mut child = Command::new(bin)
         .args(["--db", db_path.to_str().unwrap(), "mcp"])
@@ -140,26 +143,64 @@ fn call_mcp_stdio(db_path: &Path, requests: &[Value]) -> Vec<Value> {
         .spawn()
         .expect("failed to spawn mqa-detector mcp");
 
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        for req in requests {
-            writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).unwrap();
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).unwrap();
+        buf
+    });
+    let payload = input.to_vec();
+    let stdin_handle = std::thread::spawn(move || {
+        let _ = stdin.write_all(&payload);
+        // Dropping `stdin` sends EOF to the server.
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().expect("try_wait on mcp child failed") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("mqa-detector mcp child process timed out after 30 s");
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
         }
-    }
-    let output = child.wait_with_output().unwrap();
+    };
+
+    let _ = stdin_handle.join();
+    let stdout_bytes = stdout_handle.join().expect("stdout reader thread panicked");
+    let stderr_bytes = stderr_handle.join().expect("stderr reader thread panicked");
     assert!(
-        output.status.success(),
-        "mcp process failed (status={:?}): stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+        status.success(),
+        "mcp process failed (status={status:?}): stderr={}",
+        String::from_utf8_lossy(&stderr_bytes)
     );
 
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    stdout
+    let stdout_str = String::from_utf8(stdout_bytes).unwrap();
+    stdout_str
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC line"))
         .collect()
+}
+
+/// Spawn `mqa-detector mcp --db <db_path>`, send all JSON-RPC messages, and return parsed responses.
+fn call_mcp_stdio(db_path: &Path, requests: &[Value]) -> Vec<Value> {
+    let mut input = Vec::new();
+    for req in requests {
+        input.extend_from_slice(serde_json::to_string(req).unwrap().as_bytes());
+        input.push(b'\n');
+    }
+    call_mcp_stdio_raw(db_path, &input)
 }
 
 fn parse_tool_payload(resp: &Value) -> (bool, Value) {
@@ -299,9 +340,8 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stats","arguments":{"role":"primary","top":5}}}),
-            // Paginated search_tracks: page 1 (limit=1) and page 2 (cursor="1")
+            // Paginated search_tracks: page 1 (limit=1) returns filter-bound next_cursor
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_tracks","arguments":{"detector":"mqa_signal","limit":1}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_tracks","arguments":{"detector":"mqa_signal","limit":1,"cursor":"1"}}}),
             // explain_track on one MQA track
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"explain_track","arguments":{"file":"01_alpha.flac"}}}),
             // list_flagged --only mqa
@@ -310,7 +350,7 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_recommendations","arguments":{"album_only":true,"detector":"mqa"}}}),
         ],
     );
-    assert_eq!(resps.len(), 8);
+    assert_eq!(resps.len(), 7);
 
     // 1. status
     let (err, st) = parse_tool_payload(&resps[1]);
@@ -330,13 +370,17 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
     assert!(!err);
     assert_eq!(p1["total"], 2);
     assert_eq!(p1["returned"], 1);
-    assert!(
-        p1["next_cursor"].as_str().is_some_and(|c| c.starts_with("1:")),
-        "expected filter-bound cursor starting with '1:', got {:?}",
-        p1["next_cursor"]
-    );
+    let cursor = p1["next_cursor"].as_str().unwrap_or_else(|| {
+        panic!("expected filter-bound cursor starting with '1:', got {:?}", p1["next_cursor"])
+    });
+    assert!(cursor.starts_with("1:"), "expected filter-bound cursor starting with '1:', got {cursor}");
 
-    let (err, p2) = parse_tool_payload(&resps[4]);
+    let page2_resps = call_mcp_stdio(
+        &db_path,
+        &[json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_tracks","arguments":{"detector":"mqa_signal","limit":1,"cursor":cursor}}})],
+    );
+    assert_eq!(page2_resps.len(), 1);
+    let (err, p2) = parse_tool_payload(&page2_resps[0]);
     assert!(!err);
     assert_eq!(p2["total"], 2);
     assert_eq!(p2["returned"], 1);
@@ -344,7 +388,7 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
     assert_ne!(p1["items"][0]["rel_path"], p2["items"][0]["rel_path"]);
 
     // 4. explain_track
-    let (err, exp) = parse_tool_payload(&resps[5]);
+    let (err, exp) = parse_tool_payload(&resps[4]);
     assert!(!err);
     assert_eq!(exp["file"]["rel_path"], "MqaAlbum/01_alpha.flac");
     assert!(exp["score"]["score"].as_f64().unwrap() < 85.0);
@@ -358,13 +402,13 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
     assert!(!exp["recommendations"].as_array().unwrap().is_empty());
 
     // 5. list_flagged(only="mqa")
-    let (err, flg) = parse_tool_payload(&resps[6]);
+    let (err, flg) = parse_tool_payload(&resps[5]);
     assert!(!err);
     assert_eq!(flg["total"], 2);
     assert!(flg["items"].as_array().unwrap().iter().all(|it| it["has_better_replacement"] == true));
 
     // 6. list_recommendations(album_only=true, detector="mqa") -> answers "which albums are MQA and have a better replacement?"
-    let (err, recs) = parse_tool_payload(&resps[7]);
+    let (err, recs) = parse_tool_payload(&resps[6]);
     assert!(!err);
     assert_eq!(recs["total"], 1);
     let item = &recs["items"][0];
@@ -374,24 +418,33 @@ fn mcp_all_six_tools_pagination_and_mqa_album_replacement_query() {
     assert!(item["delta"].as_f64().unwrap() >= 15.0);
     assert!(item["current_flags"].as_array().unwrap().iter().any(|f| f == "mqa_signal"));
 
-    // Verify DB was never modified (full SHA-256) and no -wal/-shm sidecars were created by MCP
+    // Verify DB was never modified (full SHA-256) and zero WAL frames were written.
+    // Note: SYS-5 WAL MVCC read-only opens create `-shm` and a 0-byte `-wal` lock sidecar on
+    // writable directories (without modifying DB bytes or writing WAL frames).
     let db_sha_after = mqd_core::hash::compute_file_identity(&db_path)
         .unwrap()
         .file_sha256;
     assert_eq!(db_sha_before, db_sha_after, "MCP must never mutate the SQLite DB bytes");
+    assert_eq!(
+        fs::metadata(dir.path().join("library.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0),
+        0,
+        "MCP must never write frames to the -wal sidecar"
+    );
     let mut db_dir_after: Vec<String> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name != "library.db-shm" && name != "library.db-wal")
         .collect();
     db_dir_after.sort();
-    assert_eq!(db_dir_before, db_dir_after, "MCP must not create -wal/-shm or other files in DB dir");
+    assert_eq!(db_dir_before, db_dir_after, "MCP must not create unexpected files in DB dir");
 }
 
 #[test]
 fn mcp_m26_m27_malformed_stdio_negotiation_and_db_sha256_unchanged() {
     let dir = TempDir::new("m26_m27");
     let db_path = dir.path().join("library.db");
-    let bin = env!("CARGO_BIN_EXE_mqa-detector");
 
     // Initialize an empty database and capture its SHA-256 before launching MCP
     {
@@ -401,63 +454,29 @@ fn mcp_m26_m27_malformed_stdio_negotiation_and_db_sha256_unchanged() {
         .unwrap()
         .file_sha256;
 
-    let mut child = Command::new(bin)
-        .args(["--db", db_path.to_str().unwrap(), "mcp"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn mqa-detector mcp");
-
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        // Raw invalid UTF-8 line followed by malformed JSON, batch, missing method,
-        // bad arg type, unknown tool, protocol negotiation, and valid status/search_tracks
-        stdin.write_all(b"\xff\xfeinvalid\n").unwrap();
-        stdin.write_all(b"{bad json\n").unwrap();
-        stdin
-            .write_all(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]\n")
-            .unwrap();
-        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5}\n").unwrap();
-        stdin
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tracks\",\"arguments\":{\"min_score\":\"70\"}}}\n",
-            )
-            .unwrap();
-        stdin
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}\n",
-            )
-            .unwrap();
-        stdin
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
-            )
-            .unwrap();
-        stdin
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{}}}\n",
-            )
-            .unwrap();
-        stdin
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tracks\",\"arguments\":{\"min_score\":70}}}\n",
-            )
-            .unwrap();
-    }
-
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "mcp failed after malformed input: stderr={}",
-        String::from_utf8_lossy(&output.stderr)
+    // Raw invalid UTF-8 line followed by malformed JSON, batch, missing method,
+    // bad arg type, unknown tool, protocol negotiation, and valid status/search_tracks
+    let mut input = Vec::new();
+    input.extend_from_slice(b"\xff\xfeinvalid\n");
+    input.extend_from_slice(b"{bad json\n");
+    input.extend_from_slice(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]\n");
+    input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":5}\n");
+    input.extend_from_slice(
+        b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tracks\",\"arguments\":{\"min_score\":\"70\"}}}\n",
     );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let resps: Vec<Value> = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC line"))
-        .collect();
+    input.extend_from_slice(
+        b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}\n",
+    );
+    input.extend_from_slice(
+        b"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+    );
+    input.extend_from_slice(
+        b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{}}}\n",
+    );
+    input.extend_from_slice(
+        b"{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tracks\",\"arguments\":{\"min_score\":70}}}\n",
+    );
+    let resps = call_mcp_stdio_raw(&db_path, &input);
     assert_eq!(resps.len(), 9);
     assert_eq!(resps[0]["error"]["code"], -32700); // invalid UTF-8
     assert_eq!(resps[1]["error"]["code"], -32700); // malformed JSON
