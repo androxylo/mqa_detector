@@ -78,6 +78,9 @@ pub fn classify_log_header(prefix: &str) -> &'static str {
 }
 
 fn sniff_log_file(path: &Path) -> Option<&'static str> {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let mut buf = vec![0u8; MAX_LOG_SNIFF_BYTES];
     let mut read_total = 0usize;
@@ -144,14 +147,20 @@ pub fn inspect_encoder_provenance(track_path: &Path, header: &FlacHeaderInfo) ->
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string());
                 match (ext.as_deref(), name) {
-                    (Some("cue"), Some(n)) => cue_files.push(n),
-                    (Some("log"), Some(n)) => {
-                        if let Some(tool) = sniff_log_file(&path) {
-                            if !rip_log_tools.contains(&tool) {
-                                rip_log_tools.push(tool);
-                            }
+                    (Some("cue"), Some(n)) => {
+                        if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                            cue_files.push(n);
                         }
-                        log_files.push(n);
+                    }
+                    (Some("log"), Some(n)) => {
+                        if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                            if let Some(tool) = sniff_log_file(&path) {
+                                if !rip_log_tools.contains(&tool) {
+                                    rip_log_tools.push(tool);
+                                }
+                            }
+                            log_files.push(n);
+                        }
                     }
                     _ => {}
                 }

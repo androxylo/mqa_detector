@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hash::bytes_to_hex;
-use crate::types::{DetectionRecord, DetectorVerdict, QualityGrade};
+use crate::types::{DetectionRecord, DetectorVerdict, QualityGrade, serde_finite};
 
 /// Maximum score assigned to any track hitting a hard gate (H3: ensures gated Grade-F tracks
 /// never outscore clean tracks numerically).
@@ -156,10 +156,15 @@ fn safe_bound(val: f64, lo: f64, hi: f64) -> f64 {
 /// Per-dimension score breakdown stored in SQLite `scores.dims_json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DimensionScores {
+    #[serde(with = "serde_finite::f64_val")]
     pub source_authenticity: f64,
+    #[serde(with = "serde_finite::f64_val")]
     pub dynamics: f64,
+    #[serde(with = "serde_finite::f64_val")]
     pub mastering_defects: f64,
+    #[serde(with = "serde_finite::f64_val")]
     pub channel_authenticity: f64,
+    #[serde(with = "serde_finite::f64_val")]
     pub resolution: f64,
 }
 
@@ -167,12 +172,14 @@ pub struct DimensionScores {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Deduction {
     pub label: String,
+    #[serde(with = "serde_finite::f64_val")]
     pub points: f64,
 }
 
 /// Complete scoring output for a single file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreResult {
+    #[serde(with = "serde_finite::f64_val")]
     pub score: f64,
     pub grade: QualityGrade,
     pub hard_gate: Option<String>,

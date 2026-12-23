@@ -61,7 +61,11 @@ impl DetectionRecord {
         Self {
             detector: detector.into(),
             verdict,
-            confidence: confidence.clamp(0.0, 1.0),
+            confidence: if confidence.is_nan() {
+                0.0
+            } else {
+                confidence.clamp(0.0, 1.0)
+            },
             detail,
         }
     }
@@ -129,11 +133,129 @@ impl FlacHeaderInfo {
     }
 }
 
+pub(crate) mod serde_finite {
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    use serde::de::{MapAccess, SeqAccess, Visitor};
+    use serde::ser::{SerializeMap, SerializeSeq};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub mod f64_val {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(val: &f64, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_f64(if val.is_finite() { *val } else { 0.0 })
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+            match Option::<f64>::deserialize(d)? {
+                Some(v) if v.is_finite() => Ok(v),
+                _ => Ok(0.0),
+            }
+        }
+    }
+
+    pub mod f64_map {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            map: &BTreeMap<String, f64>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            let finite_len = map.values().filter(|v| v.is_finite()).count();
+            let mut sm = s.serialize_map(Some(finite_len))?;
+            for (k, v) in map {
+                if v.is_finite() {
+                    sm.serialize_entry(k, v)?;
+                }
+            }
+            sm.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<BTreeMap<String, f64>, D::Error> {
+            struct FiniteMapVisitor;
+
+            impl<'de> Visitor<'de> for FiniteMapVisitor {
+                type Value = BTreeMap<String, f64>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a map of string keys to numeric or null values")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    mut access: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = BTreeMap::new();
+                    while let Some((k, v)) = access.next_entry::<String, Option<f64>>()? {
+                        if let Some(num) = v {
+                            if num.is_finite() {
+                                out.insert(k, num);
+                            }
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+
+            d.deserialize_map(FiniteMapVisitor)
+        }
+    }
+
+    pub mod f32_vec {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(vals: &[f32], s: S) -> Result<S::Ok, S::Error> {
+            let finite_len = vals.iter().filter(|v| v.is_finite()).count();
+            let mut seq = s.serialize_seq(Some(finite_len))?;
+            for v in vals {
+                if v.is_finite() {
+                    seq.serialize_element(v)?;
+                }
+            }
+            seq.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+            struct FiniteVecVisitor;
+
+            impl<'de> Visitor<'de> for FiniteVecVisitor {
+                type Value = Vec<f32>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a sequence of numeric or null values")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut access: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(v) = access.next_element::<Option<f32>>()? {
+                        if let Some(num) = v {
+                            if num.is_finite() {
+                                out.push(num);
+                            }
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+
+            d.deserialize_seq(FiniteVecVisitor)
+        }
+    }
+}
+
 /// Complete single-pass analysis output for one FLAC track.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackAnalysis {
     pub header: FlacHeaderInfo,
     pub decoded_frames: u64,
+    #[serde(with = "serde_finite::f64_val")]
     pub duration_s: f64,
     /// RFC 9639 §8.2 audio MD5 computed over decoded integer samples (only on clean EOF).
     pub audio_md5: Option<String>,
@@ -142,10 +264,12 @@ pub struct TrackAnalysis {
     /// Fatal decode/CRC error message if the stream failed to decode cleanly.
     pub decode_error: Option<String>,
     /// Flat numeric metric table stored in SQLite `metrics`.
+    #[serde(with = "serde_finite::f64_map")]
     pub metrics: BTreeMap<String, f64>,
     /// Structured detector verdicts stored in SQLite `detections`.
     pub detections: Vec<DetectionRecord>,
     /// Compact 1-second RMS envelope in dBFS for same-master vs remaster comparison.
+    #[serde(with = "serde_finite::f32_vec")]
     pub loudness_envelope_db: Vec<f32>,
     /// Downsampled 11,025 Hz mono PCM (first 120 s) ready for Chromaprint fingerprinting.
     #[serde(skip)]

@@ -519,9 +519,10 @@ fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -
     detections.push(ar_det.finalize(&header));
     detections.push(provenance::inspect_encoder_provenance(path, &header));
 
-    // M3: When decoding stopped early due to a frame error, never grade non-integrity detectors
-    // on partial audio at full confidence — downgrade them to Inconclusive and scale confidence.
-    if decode_error.is_some() {
+    // M3: When decoding stopped early due to a frame error or truncation, never grade
+    // non-integrity detectors on partial audio at full confidence — downgrade them to
+    // Inconclusive and scale confidence.
+    if decode_error.is_some() || truncated {
         apply_partial_decode_downgrade(&mut detections, decoded_frames, header.total_samples);
     }
 

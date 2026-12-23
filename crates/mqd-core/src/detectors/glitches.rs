@@ -50,7 +50,7 @@ impl ChannelDropoutState {
         let ctx_len = ((sr * 50) / 1000).max(64);
         let edge_len = ((sr * 2) / 1000).max(16);
         let min_zero_len = edge_len;
-        let max_zero_len = (sr / 2).max(min_zero_len + 1); // 500 ms
+        let max_zero_len = ((sr * 150) / 1000).max(min_zero_len + 1); // 150 ms
         Self {
             seen_active: false,
             in_zero_run: false,
@@ -102,7 +102,8 @@ impl ChannelDropoutState {
                     let post_edge_rms_sq = p.post_edge_sq_sum / (self.edge_len as f64);
                     if p.pre_ok
                         && post_rms_sq >= CONTEXT_RMS_SQ_MIN
-                        && (p.pre_edge_ok || post_edge_rms_sq >= EDGE_RMS_SQ_MIN)
+                        && p.pre_edge_ok
+                        && post_edge_rms_sq >= EDGE_RMS_SQ_MIN
                     {
                         self.confirmed_dropouts += 1;
                     }
@@ -247,36 +248,28 @@ impl ChannelSpikeState {
     }
 }
 
-fn fnv1a_sector(samples: &[i32]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &s in samples {
-        for b in s.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
-}
-
-fn is_active_varied_sector(samples: &[i32]) -> bool {
+fn is_active_varied_pairs(pairs: &[(i32, i32)]) -> bool {
     let mut peak = 0u32;
     let mut distinct = [0i32; 8];
     let mut distinct_len = 0usize;
-    for &s in samples {
-        let mag = s.unsigned_abs();
-        if mag > peak {
-            peak = mag;
-        }
-        if distinct_len < 8 && !distinct[..distinct_len].contains(&s) {
-            distinct[distinct_len] = s;
-            distinct_len += 1;
+    for &(l, r) in pairs {
+        for s in [l, r] {
+            let mag = s.unsigned_abs();
+            if mag > peak {
+                peak = mag;
+            }
+            if distinct_len < 8 && !distinct[..distinct_len].contains(&s) {
+                distinct[distinct_len] = s;
+                distinct_len += 1;
+            }
         }
     }
     peak >= 64 && distinct_len >= 8
 }
 
 /// Streaming O(1)-memory glitch detector covering digital zero dropouts, stuck 588-sample
-/// CD read sectors, and isolated single-sample impulsive spikes.
+/// CD read sectors (shift-invariant across offset-corrected rips), and isolated single-sample
+/// impulsive spikes.
 #[derive(Debug, Clone)]
 pub struct GlitchDetector {
     is_mono: bool,
@@ -285,10 +278,10 @@ pub struct GlitchDetector {
     drop_r: ChannelDropoutState,
     spike_l: ChannelSpikeState,
     spike_r: ChannelSpikeState,
-    curr_sector: Vec<i32>,
-    prev_sector: Vec<i32>,
-    prev_sector_hash: u64,
-    has_prev_sector: bool,
+    sector_ring: Vec<(i32, i32)>,
+    sector_pos: usize,
+    sector_filled: usize,
+    sector_match_run: usize,
     stuck_sector_repeats: u64,
 }
 
@@ -296,10 +289,10 @@ impl GlitchDetector {
     pub fn new(sample_rate: u32, _bits_per_sample: u16, channels: u8) -> Self {
         let is_mono = channels == 1;
         let check_sectors = sample_rate == 44_100 && channels == 2;
-        let sector_cap = if check_sectors {
-            CD_SECTOR_FRAMES * 2
+        let sector_ring = if check_sectors {
+            vec![(0, 0); CD_SECTOR_FRAMES]
         } else {
-            0
+            Vec::new()
         };
         Self {
             is_mono,
@@ -308,10 +301,10 @@ impl GlitchDetector {
             drop_r: ChannelDropoutState::new(sample_rate),
             spike_l: ChannelSpikeState::default(),
             spike_r: ChannelSpikeState::default(),
-            curr_sector: Vec::with_capacity(sector_cap),
-            prev_sector: Vec::with_capacity(sector_cap),
-            prev_sector_hash: 0,
-            has_prev_sector: false,
+            sector_ring,
+            sector_pos: 0,
+            sector_filled: 0,
+            sector_match_run: 0,
             stuck_sector_repeats: 0,
         }
     }
@@ -341,32 +334,27 @@ impl GlitchDetector {
                 self.spike_r.push_norm(right[i]);
 
                 if self.check_sectors {
-                    self.curr_sector.push(rl);
-                    self.curr_sector.push(rr);
-                    if self.curr_sector.len() == CD_SECTOR_FRAMES * 2 {
-                        self.flush_sector();
+                    if self.sector_filled == CD_SECTOR_FRAMES {
+                        if (rl, rr) == self.sector_ring[self.sector_pos] {
+                            self.sector_match_run += 1;
+                        } else {
+                            self.sector_match_run = 0;
+                        }
+                    }
+                    self.sector_ring[self.sector_pos] = (rl, rr);
+                    self.sector_pos = (self.sector_pos + 1) % CD_SECTOR_FRAMES;
+                    if self.sector_filled < CD_SECTOR_FRAMES {
+                        self.sector_filled += 1;
+                    }
+                    if self.sector_match_run == CD_SECTOR_FRAMES {
+                        if is_active_varied_pairs(&self.sector_ring) {
+                            self.stuck_sector_repeats += 1;
+                        }
+                        self.sector_match_run = 0;
                     }
                 }
             }
         }
-    }
-
-    fn flush_sector(&mut self) {
-        if is_active_varied_sector(&self.curr_sector) {
-            let h = fnv1a_sector(&self.curr_sector);
-            if self.has_prev_sector
-                && h == self.prev_sector_hash
-                && self.curr_sector == self.prev_sector
-            {
-                self.stuck_sector_repeats += 1;
-            }
-            std::mem::swap(&mut self.prev_sector, &mut self.curr_sector);
-            self.prev_sector_hash = h;
-            self.has_prev_sector = true;
-        } else {
-            self.has_prev_sector = false;
-        }
-        self.curr_sector.clear();
     }
 
     pub fn finalize(

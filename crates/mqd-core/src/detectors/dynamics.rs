@@ -172,6 +172,7 @@ fn bs1770_channel_weights(channels: u8, channel_mask: u32) -> Vec<f64> {
         return vec![1.0];
     }
     if channel_mask != 0 {
+        let has_side_surrounds = (channel_mask & 0x0600) != 0;
         let mut weights = Vec::with_capacity(ch);
         let mut mask = channel_mask;
         for bit in 0..32u32 {
@@ -182,14 +183,15 @@ fn bs1770_channel_weights(channels: u8, channel_mask: u32) -> Vec<f64> {
             if (mask & flag) != 0 {
                 mask &= !flag;
                 let g = match flag {
-                    0x01 | 0x02 | 0x04 => 1.0,
-                    0x08 => 0.0,
-                    _ => 1.41,
+                    0x0008 => 0.0,
+                    0x0200 | 0x0400 => 1.41,
+                    0x0010 | 0x0020 if !has_side_surrounds => 1.41,
+                    _ => 1.0,
                 };
                 weights.push(g);
             }
         }
-        weights.resize(ch, 1.41);
+        weights.resize(ch, 1.0);
         return weights;
     }
     match ch {
@@ -198,11 +200,11 @@ fn bs1770_channel_weights(channels: u8, channel_mask: u32) -> Vec<f64> {
         3 => vec![1.0, 1.0, 1.0],
         4 => vec![1.0, 1.0, 1.41, 1.41],
         5 => vec![1.0, 1.0, 1.0, 1.41, 1.41],
+        6 => vec![1.0, 1.0, 1.0, 0.0, 1.41, 1.41],
+        7 => vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.41, 1.41],
+        8 => vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.41, 1.41],
         _ => {
-            let mut w = vec![1.41; ch];
-            w[0] = 1.0;
-            w[1] = 1.0;
-            w[2] = 1.0;
+            let mut w = vec![1.0; ch];
             w[3] = 0.0;
             w
         }
@@ -287,21 +289,30 @@ const FLAT_CEIL_MIN_LINEAR: f64 = 0.707_945_784_384_137_9;
 /// Per-channel flat-top run tracker (M7) that records `>= 3` consecutive flat samples at
 /// high amplitudes (`>= -3 dBFS`) bucketed in 0.05 dB bins so clipping at 16-in-24 positive
 /// full scale (`0x7FFF00`) or brickwall ceilings (e.g. -0.1 / -0.3 dBFS) is detected cleanly
-/// once the channel's observed peak is known at finalize().
+/// once the channel's observed peak is known at finalize(), while rejecting smooth bass crests
+/// via tight per-step tolerance and an edge corner-discontinuity check (DSP-3).
 #[derive(Debug, Clone)]
 struct ChannelFlatRunTracker {
     tol: f64,
+    corner_thresh: f64,
     anchor: f64,
+    prev_sample: f64,
+    has_prev: bool,
+    pre_run_sample: Option<f64>,
     run_len: u32,
     runs_by_bin: [u32; FLAT_CEIL_BINS],
     samples_by_bin: [u64; FLAT_CEIL_BINS],
 }
 
 impl ChannelFlatRunTracker {
-    fn new(tol: f64) -> Self {
+    fn new(lsb: f64) -> Self {
         Self {
-            tol,
+            tol: 1.05 * lsb,
+            corner_thresh: (16.0 * lsb).max(0.0005),
             anchor: 0.0,
+            prev_sample: 0.0,
+            has_prev: false,
+            pre_run_sample: None,
             run_len: 0,
             runs_by_bin: [0; FLAT_CEIL_BINS],
             samples_by_bin: [0; FLAT_CEIL_BINS],
@@ -315,31 +326,53 @@ impl ChannelFlatRunTracker {
             if self.run_len > 0
                 && (x.is_sign_positive() == self.anchor.is_sign_positive())
                 && (x - self.anchor).abs() <= self.tol
+                && (x - self.prev_sample).abs() <= self.tol
             {
                 self.run_len += 1;
+                self.prev_sample = x;
+                self.has_prev = true;
                 return;
             }
-            self.flush();
+            self.flush_with_next(Some(x));
             self.anchor = x;
+            self.pre_run_sample = self.has_prev.then_some(self.prev_sample);
             self.run_len = 1;
         } else if self.run_len > 0 {
-            self.flush();
+            self.flush_with_next(Some(x));
         }
+        self.prev_sample = x;
+        self.has_prev = true;
     }
 
     #[inline]
     fn flush(&mut self) {
+        self.flush_with_next(None);
+    }
+
+    #[inline]
+    fn flush_with_next(&mut self, next_x: Option<f64>) {
         if self.run_len >= 3 {
-            let db = 20.0 * self.anchor.abs().min(1.0).log10(); // <= 0.0
-            let bin = ((-db) * 20.0).floor() as isize;
-            if bin >= 0 && (bin as usize) < FLAT_CEIL_BINS {
-                let b = bin as usize;
-                self.runs_by_bin[b] = self.runs_by_bin[b].saturating_add(1);
-                self.samples_by_bin[b] = self.samples_by_bin[b].saturating_add(u64::from(self.run_len));
+            let entry_jump = self
+                .pre_run_sample
+                .map_or(0.0, |p| (self.anchor - p).abs());
+            let exit_jump = next_x.map_or(0.0, |n| (n - self.prev_sample).abs());
+            if entry_jump >= self.corner_thresh
+                || exit_jump >= self.corner_thresh
+                || self.run_len >= 16
+            {
+                let db = 20.0 * self.anchor.abs().min(1.0).log10(); // <= 0.0
+                let bin = ((-db) * 20.0).floor() as isize;
+                if bin >= 0 && (bin as usize) < FLAT_CEIL_BINS {
+                    let b = bin as usize;
+                    self.runs_by_bin[b] = self.runs_by_bin[b].saturating_add(1);
+                    self.samples_by_bin[b] =
+                        self.samples_by_bin[b].saturating_add(u64::from(self.run_len));
+                }
             }
         }
         self.run_len = 0;
         self.anchor = 0.0;
+        self.pre_run_sample = None;
     }
 
     /// Count flat runs within `<= 0.10 dB` of this channel's observed sample peak.
@@ -451,9 +484,9 @@ impl DynamicsAnalyzer {
         let fs = sample_rate.max(8_000) as f64;
         let bits = container_bits.clamp(8, 32);
         let lsb = 1.0 / ((1_u64 << (bits - 1)) as f64);
-        let clip_thresh = (1.0 - 2.5 * lsb).max(0.99);
+        let clip_thresh = (1.0 - 1.5 * lsb).max(0.99);
         let lsb_16 = 1.0 / 32_768.0;
-        let clip_thresh_16 = 1.0 - 2.5 * lsb_16;
+        let clip_thresh_16 = 1.0 - 1.5 * lsb_16;
         let track_16_secondary = bits > 16;
         let (mc_weights, mc_k_shelf, mc_k_hp, mc_tp) = if ch >= 3 {
             let n = usize::from(ch);
@@ -521,10 +554,10 @@ impl DynamicsAnalyzer {
             clip_run_r_16: 0,
             clipped_runs_16: 0,
             clipped_run_samples_16: 0,
-            flat_l: ChannelFlatRunTracker::new(2.5 * lsb),
-            flat_r: ChannelFlatRunTracker::new(2.5 * lsb),
-            flat_l_16: track_16_secondary.then(|| ChannelFlatRunTracker::new(2.5 * lsb_16)),
-            flat_r_16: track_16_secondary.then(|| ChannelFlatRunTracker::new(2.5 * lsb_16)),
+            flat_l: ChannelFlatRunTracker::new(lsb),
+            flat_r: ChannelFlatRunTracker::new(lsb),
+            flat_l_16: track_16_secondary.then(|| ChannelFlatRunTracker::new(lsb_16)),
+            flat_r_16: track_16_secondary.then(|| ChannelFlatRunTracker::new(lsb_16)),
             active_samples: 0,
             amp_hist: [0u64; HIST_BINS],
         }
@@ -561,8 +594,9 @@ impl DynamicsAnalyzer {
         }
     }
 
-    /// Streaming multichannel update: uses BS.1770-4 Table 3 channel weights (ignoring LFE)
-    /// for integrated loudness, loudness range, sample peak, and 4× true peak across all channels.
+    /// Streaming multichannel update: uses BS.1770-4 channel weights (excluding LFE from loudness
+    /// only) for integrated loudness and loudness range, while updating sample peak, 4x true peak,
+    /// and inter-sample overs across every channel including LFE (DSP-6).
     pub fn push_multichannel(
         &mut self,
         interleaved: &[i32],
@@ -586,17 +620,16 @@ impl DynamicsAnalyzer {
             let frame = &interleaved[i * ch..(i + 1) * ch];
             let mut frame_energy = 0.0;
             for c in 0..ch {
-                let w = self.mc_weights[c];
-                if w <= 0.0 {
-                    continue;
-                }
                 let s = (frame[c] as f64) * scale;
                 self.sample_peak_linear = self.sample_peak_linear.max(s.abs());
                 let (pk, ov) = self.mc_tp[c].push(s);
                 self.true_peak_meter.peak = self.true_peak_meter.peak.max(pk);
                 self.true_peak_meter.intersample_overs += ov;
-                let kc = self.mc_k_hp[c].process(self.mc_k_shelf[c].process(s));
-                frame_energy += w * kc * kc;
+                let w = self.mc_weights[c];
+                if w > 0.0 {
+                    let kc = self.mc_k_hp[c].process(self.mc_k_shelf[c].process(s));
+                    frame_energy += w * kc * kc;
+                }
             }
             self.push_r128_energy(frame_energy);
         }
@@ -1408,12 +1441,18 @@ mod tests {
         );
         assert!((m_ls["true_peak_dbtp"] - m_c["true_peak_dbtp"]).abs() < 0.05);
 
-        // LFE (idx 3, G=0.0) contributes nothing to LUFS or TP even at full scale
+        // LFE (idx 3, G=0.0) contributes nothing to LUFS, but IS included in sample peak and TP.
         let m_lfe = run_single_ch(3, 0.9);
         assert!(!m_lfe.contains_key("lufs_i"), "LFE must not produce lufs_i: {m_lfe:?}");
+        let expected_db = 20.0 * 0.9_f64.log10();
         assert!(
-            m_lfe["true_peak_dbtp"] < -100.0,
-            "LFE must not contribute to true_peak_dbtp: {}",
+            (m_lfe["sample_peak_dbfs"] - expected_db).abs() < 0.15,
+            "LFE must contribute to sample_peak_dbfs: {} vs {expected_db}",
+            m_lfe["sample_peak_dbfs"]
+        );
+        assert!(
+            (m_lfe["true_peak_dbtp"] - expected_db).abs() < 0.15,
+            "LFE must contribute to true_peak_dbtp: {} vs {expected_db}",
             m_lfe["true_peak_dbtp"]
         );
     }
@@ -1440,5 +1479,34 @@ mod tests {
             "expected >99% in 0.5 dB shelf window, got {}",
             m["limiter_pct_05db"]
         );
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// DSP-7: BS.1770-4 gives 1.41 only to surround channels at 60..120 deg azimuth (side/
+    /// "surround" L/R); back L/R (~135-150 deg), back centre and front-of-centre get 1.0.
+    /// 7.1 mask 0x63F = FL FR FC LFE BL BR SL SR.
+    #[test]
+    fn review_dsp7_bs1770_weights_for_7_1_back_channels() {
+        let w = bs1770_channel_weights(8, 0x63F);
+        assert_eq!(w, vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.41, 1.41], "7.1 weights");
+    }
+
+    #[test]
+    fn review_dsp7_bs1770_weights_back_centre_is_unity() {
+        // 6.1: FL FR FC LFE BC SL SR = 0x60F | 0x100 -> 0x70F
+        let w = bs1770_channel_weights(7, 0x70F);
+        assert_eq!(w, vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.41, 1.41], "6.1 weights (BC must be 1.0)");
+    }
+
+    /// Fix check: 5.1 (side or back mask) keeps the 1.41 surround weighting and ignores LFE.
+    #[test]
+    fn review_fixcheck_bs1770_weights_5_1_masks() {
+        assert_eq!(bs1770_channel_weights(6, 0x3F), vec![1.0, 1.0, 1.0, 0.0, 1.41, 1.41]);
+        assert_eq!(bs1770_channel_weights(6, 0x60F), vec![1.0, 1.0, 1.0, 0.0, 1.41, 1.41]);
+        assert_eq!(bs1770_channel_weights(2, 0x3), vec![1.0, 1.0]);
     }
 }

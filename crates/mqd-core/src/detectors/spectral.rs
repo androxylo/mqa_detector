@@ -626,12 +626,9 @@ impl SpectralAnalyzer {
             && hf_dead_85_pct >= 15.0
             && hf_mid_p05_db <= -100.0
             && (hf_mid_p90_db - hf_mid_p05_db) >= 40.0;
-        // Combined AAC-in-24-bit-FLAC transcode: FFmpeg Lavf 24-bit 44.1/48k with exact 1024-sample
-        // AAC frame alignment AND measurable per-frame MDCT HF dropouts.
-        let aac_lavf24_confirmed = aac_frame_aligned
-            && is_lavf_24bit
-            && self.aac_active_frames >= 50
-            && (hf_dead_85_pct >= 1.0 || hf_dead_75_pct >= 2.0);
+        // Combined AAC-in-24-bit-FLAC suspicion: FFmpeg Lavf 24-bit 44.1/48k with exact
+        // 1024-sample AAC frame alignment stays Inconclusive unless bimodal MDCT dropouts,
+        // confirmed frame-grid sparsity, or a <= 17 kHz brickwall cliff also fire (DSP-8).
         let aac_lavf24_suspected = aac_frame_aligned && is_lavf_24bit;
 
         // Offset-aligned full-band MDCT frame-grid scan (MP3 576 / AAC 1024).
@@ -737,7 +734,6 @@ impl SpectralAnalyzer {
                 // M2: Metadata tags must NEVER lower the spectral threshold to Positive (hard gate).
                 if (fc_hz <= 17_000 && steep >= 30.0 && floor_rel >= 54.0)
                     || mdct_bimodal_lossy
-                    || aac_lavf24_confirmed
                     || frame_grid_confirmed
                 {
                     (
@@ -757,8 +753,6 @@ impl SpectralAnalyzer {
                 (DetectorVerdict::Positive, 0.90, None, 0.0)
             } else if frame_grid_confirmed {
                 (DetectorVerdict::Positive, 0.91, None, 0.0)
-            } else if aac_lavf24_confirmed {
-                (DetectorVerdict::Positive, 0.88, None, 0.0)
             } else if frame_grid_suspected {
                 (DetectorVerdict::Inconclusive, 0.68, None, 0.0)
             } else if aac_lavf24_suspected {
@@ -1007,8 +1001,48 @@ fn detect_dsd_tags(header: &FlacHeaderInfo) -> bool {
     })
 }
 
-/// Exact fast Type-IV MDCT over `2N` samples using two `RealFft(2N)` transforms and a sine window
-/// (`w[n] = sin(pi * (n + 0.5) / (2N))`), producing `N` MDCT coefficients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdctWindow {
+    Sine,
+    KbdAlpha4,
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..60 {
+        let r = x / (2.0 * (k as f64));
+        term *= r * r;
+        sum += term;
+    }
+    sum
+}
+
+/// ISO/IEC 13818-7 / 14496-3 AAC long-block Kaiser-Bessel-Derived (KBD) window of length `2N`.
+fn kbd_window(half_n: usize, alpha: f64) -> Vec<f64> {
+    let n = half_n;
+    let mut kaiser = Vec::with_capacity(n + 1);
+    let mut total = 0.0;
+    for j in 0..=n {
+        let r = 2.0 * (j as f64) / (n as f64) - 1.0;
+        let v = bessel_i0(PI * alpha * (1.0 - r * r).max(0.0).sqrt());
+        kaiser.push(v);
+        total += v;
+    }
+    let mut w = vec![0.0; 2 * n];
+    let mut acc = 0.0;
+    for i in 0..n {
+        acc += kaiser[i];
+        let val = (acc / total).sqrt();
+        w[i] = val;
+        w[2 * n - 1 - i] = val;
+    }
+    w
+}
+
+/// Exact fast Type-IV MDCT over `2N` samples using two `RealFft(2N)` transforms with either a
+/// sine window (`w[n] = sin(pi * (n + 0.5) / (2N))`) or a KBD (`alpha = 4`) window, producing
+/// `N` MDCT coefficients.
 struct MdctPlan {
     half_n: usize,
     fft_len: usize,
@@ -1025,16 +1059,31 @@ struct MdctPlan {
 }
 
 impl MdctPlan {
+    #[cfg(test)]
     fn new(planner: &mut RealFftPlanner<f64>, half_n: usize) -> Self {
+        Self::new_with_window(planner, half_n, MdctWindow::Sine)
+    }
+
+    fn new_with_window(
+        planner: &mut RealFftPlanner<f64>,
+        half_n: usize,
+        window: MdctWindow,
+    ) -> Self {
         let fft_len = half_n * 2;
         let r2c = planner.plan_fft_forward(fft_len);
         let n_f = half_n as f64;
         let two_n = fft_len as f64;
 
+        let win_vals: Vec<f64> = match window {
+            MdctWindow::Sine => (0..fft_len)
+                .map(|n| (PI * ((n as f64) + 0.5) / two_n).sin())
+                .collect(),
+            MdctWindow::KbdAlpha4 => kbd_window(half_n, 4.0),
+        };
+
         let mut pre_cos = Vec::with_capacity(fft_len);
         let mut pre_sin = Vec::with_capacity(fft_len);
-        for n in 0..fft_len {
-            let w = (PI * ((n as f64) + 0.5) / two_n).sin();
+        for (n, &w) in win_vals.iter().enumerate() {
             let ang = PI * (n as f64) / two_n;
             pre_cos.push(w * ang.cos());
             pre_sin.push(-w * ang.sin());
@@ -1199,6 +1248,7 @@ fn scan_frame_grid_for_codec(
     signal: &[f64],
     sample_rate: u32,
     half_n: usize,
+    window: MdctWindow,
     codec: &'static str,
 ) -> Option<FrameGridResult> {
     if signal.len() < 28 * half_n {
@@ -1216,13 +1266,13 @@ fn scan_frame_grid_for_codec(
     let sfb21_lo = ((16_000.0 / freq_per_bin).floor() as usize).clamp(1, max_bin);
     let sfb21_hi = ((hf_upper / freq_per_bin).ceil() as usize).clamp(sfb21_lo, max_bin);
 
-    let mut plan = MdctPlan::new(planner, half_n);
+    let mut plan = MdctPlan::new_with_window(planner, half_n, window);
     let mut coeffs = vec![0.0; half_n];
     // Start at `half_n` so every tested frame has full two-sided TDAC overlap-add coverage.
     let start_base = half_n;
 
-    // Stage 1: Exact scan of EVERY offset `0..half_n` over 2 active frames (TDAC creates a
-    // 1-sample-wide Kronecker delta peak strictly at the true codec boundary).
+    // Stage 1: Fast scan of EVERY offset `0..half_n` over 2 active frames purely to pick the
+    // top 3 candidate offsets (never used for the baseline contrast/MAD — DSP-1).
     let mut stage1: Vec<(usize, f64)> = Vec::with_capacity(half_n);
     for off in 0..half_n {
         if let Some((sp, _)) = evaluate_grid_offset(
@@ -1246,12 +1296,6 @@ fn scan_frame_grid_for_codec(
     if stage1.len() < 16 {
         return None;
     }
-
-    let mut sp_vals: Vec<f64> = stage1.iter().map(|c| c.1).collect();
-    let med_sp = median_slice(&mut sp_vals);
-    let mut abs_devs: Vec<f64> = stage1.iter().map(|c| (c.1 - med_sp).abs()).collect();
-    let mad = median_slice(&mut abs_devs);
-    let scale = (1.4826 * mad).max(0.005);
 
     stage1.sort_by(|a, b| b.1.total_cmp(&a.1));
 
@@ -1280,18 +1324,23 @@ fn scan_frame_grid_for_codec(
     }
     let (best_offset, best_sparsity, best_toggle_pct) = best?;
 
-    // Baseline sfb21 toggling median across 16 evenly spaced offsets (12 frames each).
-    let base_step = (half_n / 16).max(1);
-    let mut tog_vals: Vec<f64> = Vec::with_capacity(16);
-    for idx in 0..16 {
+    // Baseline sparsity and sfb21 toggling across 32 evenly spaced offsets using the exact same
+    // frame count and start_base as Stage 2 so non-stationary lossless audio never spikes contrast.
+    let base_step = (half_n / 32).max(1);
+    let mut base_sp_vals: Vec<f64> = Vec::with_capacity(32);
+    let mut base_tog_vals: Vec<f64> = Vec::with_capacity(32);
+    for idx in 0..32 {
         let off = idx * base_step;
-        if let Some((_, tog)) = evaluate_grid_offset(
+        if off == best_offset || off >= half_n {
+            continue;
+        }
+        if let Some((sp, tog)) = evaluate_grid_offset(
             signal,
             &mut plan,
             &mut coeffs,
             start_base,
             off,
-            12,
+            FRAME_GRID_MAX_FRAMES,
             8,
             mid_lo,
             mid_hi,
@@ -1300,10 +1349,19 @@ fn scan_frame_grid_for_codec(
             sfb21_lo,
             sfb21_hi,
         ) {
-            tog_vals.push(tog);
+            base_sp_vals.push(sp);
+            base_tog_vals.push(tog);
         }
     }
-    let med_tog = median_slice(&mut tog_vals);
+    if base_sp_vals.len() < 8 {
+        return None;
+    }
+
+    let med_sp = median_slice(&mut base_sp_vals);
+    let mut abs_devs: Vec<f64> = base_sp_vals.iter().map(|&v| (v - med_sp).abs()).collect();
+    let mad = median_slice(&mut abs_devs);
+    let scale = (1.4826 * mad).max(0.005);
+    let med_tog = median_slice(&mut base_tog_vals);
 
     let alignment_contrast = (best_sparsity - med_sp).max(0.0);
     let alignment_z = alignment_contrast / scale;
@@ -1321,22 +1379,31 @@ fn scan_frame_grid_for_codec(
     })
 }
 
+/// Scan candidate MDCT frame grids across MP3 (576-point) and AAC (1024-point, sine and KBD
+/// alpha=4 windows).
+///
+/// Note: MP3 Layer III actually uses a 32-band PQMF followed by 18-point MDCTs (hybrid
+/// filterbank) rather than a single 576-point MDCT of the PCM, so `mp3_576` only detects plain
+/// 576-point sine-window MDCT alignment.
 fn analyze_best_frame_grid(signal: &[f64], sample_rate: u32) -> Option<FrameGridResult> {
     let mut planner = RealFftPlanner::<f64>::new();
-    let mp3 = scan_frame_grid_for_codec(&mut planner, signal, sample_rate, 576, "mp3_576");
-    let aac = scan_frame_grid_for_codec(&mut planner, signal, sample_rate, 1024, "aac_1024");
-    match (mp3, aac) {
-        (Some(m), Some(a)) => {
-            if m.alignment_contrast >= a.alignment_contrast {
-                Some(m)
-            } else {
-                Some(a)
-            }
-        }
-        (Some(m), None) => Some(m),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
-    }
+    let candidates = [
+        scan_frame_grid_for_codec(&mut planner, signal, sample_rate, 576, MdctWindow::Sine, "mp3_576"),
+        scan_frame_grid_for_codec(&mut planner, signal, sample_rate, 1024, MdctWindow::Sine, "aac_1024"),
+        scan_frame_grid_for_codec(
+            &mut planner,
+            signal,
+            sample_rate,
+            1024,
+            MdctWindow::KbdAlpha4,
+            "aac_1024_kbd",
+        ),
+    ];
+    candidates.into_iter().flatten().max_by(|a, b| {
+        a.alignment_contrast
+            .total_cmp(&b.alignment_contrast)
+            .then_with(|| a.alignment_z.total_cmp(&b.alignment_z))
+    })
 }
 
 #[cfg(test)]
@@ -1682,5 +1749,186 @@ mod tests {
         assert_eq!(fh.verdict, DetectorVerdict::Positive, "fh={}", fh.detail);
         assert_eq!(fh.detail["using_side_psd"], true);
         assert_eq!(fh.detail["effective_bandwidth_hz"], 22_050);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn uni(&mut self) -> f64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            ((x >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+        }
+    }
+
+    /// Dark lossless program: tones only below 3 kHz (HF 12-20.5 kHz far below -60 dB re 1-8 kHz).
+    fn dark_program(len: usize, fs: f64) -> Vec<f64> {
+        let tones = [
+            (110.0, 0.20, 0.3),
+            (220.0, 0.12, 1.1),
+            (440.0, 0.08, 2.0),
+            (1_250.0, 0.05, 0.7),
+            (1_900.0, 0.03, 2.9),
+            (2_600.0, 0.02, 1.7),
+        ];
+        (0..len)
+            .map(|i| {
+                let t = i as f64 / fs;
+                let env = 0.8 + 0.2 * (2.0 * PI * 0.7 * t).sin();
+                env * tones
+                    .iter()
+                    .map(|&(f, a, ph)| a * (2.0 * PI * f * t + ph).sin())
+                    .sum::<f64>()
+            })
+            .collect()
+    }
+
+    /// DSP-1: a short broadband onset followed by dark lossless program must not create an
+    /// apparent MDCT frame-grid alignment (stage-1 baseline uses only the first 2 frames).
+    #[test]
+    fn review_dsp1_bright_onset_then_dark_program_has_no_grid_contrast() {
+        let fs = 44_100u32;
+        let len = FRAME_GRID_CAPTURE_LEN;
+        let dark = dark_program(len, fs as f64);
+        let fg_dark = analyze_best_frame_grid(&dark, fs).expect("grid result (dark only)");
+
+        let mut rng = Rng(0xC1A5);
+        let onset = (0.110 * fs as f64) as usize;
+        let sig: Vec<f64> = (0..len)
+            .map(|i| if i < onset { 0.6 * rng.uni() } else { dark[i] })
+            .collect();
+        let fg = analyze_best_frame_grid(&sig, fs).expect("grid result");
+        let confirmed = fg.best_sparsity >= 0.45 && fg.alignment_contrast >= 0.18 && fg.alignment_z >= 5.0;
+        assert!(
+            !confirmed && fg.alignment_contrast < 0.18,
+            "non-codec signal reads as a confirmed codec grid: {fg:?} (dark-only control: {fg_dark:?})"
+        );
+    }
+
+    fn lossy_verdict(sig: &[f64], fs: u32) -> DetectionRecord {
+        let mut sa = SpectralAnalyzer::new(fs, true);
+        for c in sig.chunks(4096) {
+            sa.push_stereo(c, c);
+        }
+        let mut m = BTreeMap::new();
+        let mut d = Vec::new();
+        let hdr = FlacHeaderInfo { channels: 2, sample_rate: fs, bits_per_sample: 16, ..Default::default() };
+        sa.finalize(&hdr, sig.len() as u64, sig.len() as f64 / fs as f64, Some(8.0), false, &mut m, &mut d);
+        d.into_iter().find(|x| x.detector == "lossy_origin").unwrap()
+    }
+
+    /// DSP-1 end to end: the onset+dark track must not be a lossy_origin Positive (hard gate)
+    /// when the same dark program without the onset is not.
+    #[test]
+    fn review_dsp1_end_to_end_lossy_origin_not_positive() {
+        let fs = 44_100u32;
+        let len = fs as usize * 10;
+        let dark = dark_program(len, fs as f64);
+        let dark_only = lossy_verdict(&dark, fs);
+        let mut rng = Rng(0xC1A5);
+        let onset = (0.110 * fs as f64) as usize;
+        let sig: Vec<f64> = (0..len).map(|i| if i < onset { 0.6 * rng.uni() } else { dark[i] }).collect();
+        let v = lossy_verdict(&sig, fs);
+        assert!(
+            !(v.verdict == DetectorVerdict::Positive && dark_only.verdict != DetectorVerdict::Positive),
+            "bright onset flips lossy_origin to Positive: {} ; dark-only: {:?} {}",
+            v.detail, dark_only.verdict, dark_only.detail
+        );
+    }
+
+    fn sine_window(half_n: usize) -> Vec<f64> {
+        (0..2 * half_n)
+            .map(|n| (PI * (n as f64 + 0.5) / (2 * half_n) as f64).sin())
+            .collect()
+    }
+
+    /// Direct windowed MDCT -> keep loudest 15% of 12-20.5 kHz bins -> IMDCT, overlap-add.
+    /// The same window is used for analysis and synthesis (Princen-Bradley).
+    fn quantise_with_window(src: &[f64], fs: f64, half_n: usize, offset: usize, win: &[f64]) -> Vec<f64> {
+        let n = half_n;
+        let two_n = 2 * n;
+        let n0 = (n as f64 + 1.0) * 0.5;
+        let cos_tab: Vec<f64> = (0..two_n * n)
+            .map(|idx| {
+                let (i, k) = (idx / n, idx % n);
+                (PI * (i as f64 + n0) * (k as f64 + 0.5) / n as f64).cos()
+            })
+            .collect();
+        let bin_hz = fs * 0.5 / n as f64;
+        let hf_lo = (12_000.0 / bin_hz).floor() as usize;
+        let hf_hi = ((20_500.0 / bin_hz).ceil() as usize).min(n - 1);
+        let mut out = vec![0.0; src.len()];
+        let mut coeffs = vec![0.0; n];
+        let mut pos = offset;
+        while pos + two_n <= src.len() {
+            for (k, c) in coeffs.iter_mut().enumerate() {
+                let mut acc = 0.0;
+                for i in 0..two_n {
+                    acc += win[i] * src[pos + i] * cos_tab[i * n + k];
+                }
+                *c = acc;
+            }
+            let mut mags: Vec<(usize, f64)> = (hf_lo..=hf_hi).map(|k| (k, coeffs[k].abs())).collect();
+            mags.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for &(k, _) in &mags[..(mags.len() * 85) / 100] {
+                coeffs[k] = 0.0;
+            }
+            for i in 0..two_n {
+                let mut acc = 0.0;
+                for (k, &c) in coeffs.iter().enumerate() {
+                    acc += c * cos_tab[i * n + k];
+                }
+                out[pos + i] += (2.0 / n as f64) * win[i] * acc;
+            }
+            pos += n;
+        }
+        out
+    }
+
+    fn to_16bit(x: &[f64]) -> Vec<f64> {
+        x.iter().map(|v| (v * 32768.0).round().clamp(-32768.0, 32767.0) / 32768.0).collect()
+    }
+
+    /// DSP-2: KBD-windowed AAC quantisation (same quantiser that the sine-window fixture uses)
+    /// must still be found by the frame-grid scan.
+    #[test]
+    fn review_dsp2_kbd_window_aac_quantisation_is_detected() {
+        let fs = 44_100u32;
+        let half_n = 1024usize;
+        let offset = 319usize;
+        let mut rng = Rng(2026);
+        let noise: Vec<f64> = (0..FRAME_GRID_CAPTURE_LEN).map(|_| 0.5 * rng.uni()).collect();
+
+        let sine = to_16bit(&quantise_with_window(&noise, fs as f64, half_n, offset, &sine_window(half_n)));
+        let fg_sine = analyze_best_frame_grid(&sine, fs).expect("sine grid");
+        assert!(
+            fg_sine.alignment_contrast >= 0.18 && fg_sine.alignment_z >= 5.0,
+            "control: sine-window quantisation should be detected: {fg_sine:?}"
+        );
+
+        let kbd = to_16bit(&quantise_with_window(&noise, fs as f64, half_n, offset, &kbd_window(half_n, 4.0)));
+        let fg = analyze_best_frame_grid(&kbd, fs).expect("kbd grid");
+        assert!(
+            fg.best_sparsity >= 0.45 && fg.alignment_contrast >= 0.18 && fg.alignment_z >= 5.0,
+            "KBD-window AAC quantisation missed: {fg:?} (sine control: {fg_sine:?})"
+        );
+    }
+
+    /// Self-check of the test's KBD MDCT: without quantisation the KBD TDAC is perfect.
+    #[test]
+    fn review_kbd_window_satisfies_princen_bradley() {
+        let n = 1024;
+        let w = kbd_window(n, 4.0);
+        for i in 0..n {
+            let s = w[i] * w[i] + w[i + n] * w[i + n];
+            assert!((s - 1.0).abs() < 1e-12, "PB violated at {i}: {s}");
+        }
     }
 }

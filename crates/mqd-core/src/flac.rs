@@ -422,7 +422,12 @@ fn parse_cuesheet_toc(cuesheet: &Cuesheet) -> Option<CuesheetToc> {
         if track.number.is_none() {
             lead_out_samples = track.offset;
         } else if !track.non_audio {
-            track_offsets_samples.push(track.offset);
+            let index01_rel = track
+                .index_points
+                .iter()
+                .find(|p| p.number == 1)
+                .map_or(0, |p| p.offset);
+            track_offsets_samples.push(track.offset.saturating_add(index01_rel));
         }
     }
     if track_offsets_samples.is_empty() && lead_out_samples == 0 {
@@ -511,5 +516,63 @@ mod tests {
             assert_eq!(decoded, samples);
             assert_eq!(reader.computed_md5(), Some(expected_md5.as_str()));
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::detectors::accuraterip::compute_disc_id;
+
+    const CUE_PREGAPS: &str = "FILE \"disc.wav\" WAVE
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    INDEX 00 03:00:00
+    INDEX 01 03:02:00
+  TRACK 03 AUDIO
+    INDEX 00 06:10:30
+    INDEX 01 06:12:30
+";
+
+    /// DSP-4: the AccurateRip/CDDB TOC must use INDEX 01 (track start), not INDEX 00 (pregap).
+    #[test]
+    fn review_dsp4_cuesheet_toc_uses_index01_not_pregap() {
+        let total = 588u64 * 75 * 60 * 9; // 9 minutes
+        let cs = Cuesheet::parse(total, CUE_PREGAPS).expect("parse cue");
+        let toc = parse_cuesheet_toc(&cs).expect("toc");
+        let f = |m: u64, s: u64, fr: u64| ((m * 60 + s) * 75 + fr) * 588;
+        assert_eq!(
+            toc.track_offsets_samples,
+            vec![0, f(3, 2, 0), f(6, 12, 30)],
+            "TOC took the INDEX 00 pregap offsets"
+        );
+
+        // Equivalent disc without pregaps (INDEX 01 at the same positions) must give the same ID.
+        let no_gap = "FILE \"disc.wav\" WAVE
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    INDEX 01 03:02:00
+  TRACK 03 AUDIO
+    INDEX 01 06:12:30
+";
+        let toc2 = parse_cuesheet_toc(&Cuesheet::parse(total, no_gap).unwrap()).unwrap();
+        assert_eq!(
+            compute_disc_id(&toc).map(|d| d.formatted),
+            compute_disc_id(&toc2).map(|d| d.formatted),
+            "AccurateRip disc id changes when pregaps are present"
+        );
+    }
+
+    /// Roundtrip: CUESHEET text -> flac-codec Cuesheet -> CuesheetToc keeps lead-out and CD-DA flag
+    /// and every offset stays on a 588-sample CD frame boundary.
+    #[test]
+    fn review_cuesheet_toc_lead_out_and_frame_alignment() {
+        let total = 588u64 * 75 * 60 * 9;
+        let toc = parse_cuesheet_toc(&Cuesheet::parse(total, CUE_PREGAPS).unwrap()).unwrap();
+        assert!(toc.is_cdda);
+        assert_eq!(toc.lead_out_samples, total);
+        assert!(toc.track_offsets_samples.iter().all(|o| o % 588 == 0));
     }
 }
