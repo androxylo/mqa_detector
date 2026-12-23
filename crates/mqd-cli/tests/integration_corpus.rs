@@ -556,8 +556,10 @@ fn cli_scan_retag_md5_scoped_stale_purge_and_role_guard() {
         .unwrap();
     assert!(out3.status.success());
     let s3 = String::from_utf8_lossy(&out3.stdout);
-    assert!(s3.contains("Stale code purged:   1"), "M1 should purge ONLY scanned root's stale row:\n{s3}");
-    assert!(s3.contains("Missing purged:      1"), "stdout:\n{s3}");
+    // SYS-2: `stale_in_primary.flac` is absent from disk, so it is purged via the H2-guarded
+    // missing-file purge alongside deleted `track2`, while `other_root`'s stale row survives (M1).
+    assert!(s3.contains("Stale code purged:   0"), "SYS-2 defers absent stale rows to missing purge:\n{s3}");
+    assert!(s3.contains("Missing purged:      2"), "stdout:\n{s3}");
 
     // The other root's stale row must still exist until explicit global `purge`
     {

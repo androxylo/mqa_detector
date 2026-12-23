@@ -127,9 +127,18 @@ pub fn now_utc_rfc3339_and_epoch() -> (String, i64) {
 }
 
 /// Normalize a relative path to POSIX `/` separators for cross-platform DB consistency.
+/// On Unix, literal `\` characters inside filenames are preserved untouched.
 /// Preserves leading/trailing spaces inside path components (only strips leading `./` or `/`).
 pub fn normalize_rel_path(raw: &str) -> String {
-    let mut s = raw.replace('\\', "/");
+    normalize_rel_path_impl(raw, cfg!(windows))
+}
+
+fn normalize_rel_path_impl(raw: &str, convert_backslashes: bool) -> String {
+    let mut s = if convert_backslashes {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    };
     while let Some(rest) = s.strip_prefix("./") {
         s = rest.to_string();
     }
@@ -137,6 +146,22 @@ pub fn normalize_rel_path(raw: &str) -> String {
         s = rest.to_string();
     }
     s
+}
+
+fn is_old_rel_absent_on_disk(root_dir: &Path, old_rel: &str) -> bool {
+    let rel_native = old_rel.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let rel_path = Path::new(&rel_native);
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return false;
+    }
+    matches!(root_dir.join(rel_path).try_exists(), Ok(false))
 }
 
 /// One analyzed or failed file queued for batched transactional DB persistence (H1).
@@ -489,8 +514,18 @@ impl Database {
         detector_version: u32,
         code_checksum: &str,
         present_rel_paths: &HashSet<String>,
+        partial_scan_root: Option<&Path>,
     ) -> rusqlite::Result<Option<i64>> {
         let new_rel = normalize_rel_path(new_rel_path);
+        let is_old_rel_absent = |old_rel: &str| -> bool {
+            if present_rel_paths.contains(old_rel) {
+                return false;
+            }
+            match partial_scan_root {
+                None => true,
+                Some(root_dir) => is_old_rel_absent_on_disk(root_dir, old_rel),
+            }
+        };
 
         // 1. Exact file_sha256 move match
         {
@@ -516,7 +551,7 @@ impl Database {
 
             let unreferenced: Vec<(i64, String)> = candidates
                 .into_iter()
-                .filter(|(_, old_rel)| !present_rel_paths.contains(old_rel))
+                .filter(|(_, old_rel)| *old_rel != new_rel && is_old_rel_absent(old_rel))
                 .collect();
 
             if unreferenced.len() == 1 {
@@ -566,7 +601,7 @@ impl Database {
                     .into_iter()
                     .filter(|(_, old_rel, old_dur)| {
                         (old_dur - dur).abs() <= 0.2
-                            && (*old_rel == new_rel || !present_rel_paths.contains(old_rel))
+                            && (*old_rel == new_rel || is_old_rel_absent(old_rel))
                     })
                     .map(|(id, _, _)| id)
                     .collect();
@@ -761,14 +796,18 @@ impl Database {
         Ok(file_id)
     }
 
-    /// M1 + M20: Purge stale-code records ONLY within `root_id`, preserving any rows under
-    /// `protected_prefixes` (unreadable, excluded, or symlinked subtrees).
+    /// M1 + M20 + SYS-2: Purge stale-code records ONLY within `root_id`, preserving any rows
+    /// under `protected_prefixes` (unreadable, excluded, symlinked, or errored entries). When
+    /// `present_rel_paths` is `Some`, only rows present in that set are purged here so absent rows
+    /// go through `purge_missing_in_root_safe` and its H2/20% guard.
+    #[allow(clippy::too_many_arguments)]
     pub fn purge_stale_code_in_root_protected(
         &mut self,
         root_id: i64,
         detector_version: u32,
         code_checksum: &str,
         protected_prefixes: &[String],
+        present_rel_paths: Option<&HashSet<String>>,
         dry_run: bool,
     ) -> rusqlite::Result<PurgeReport> {
         if protected_prefixes.iter().any(|p| p.is_empty()) {
@@ -793,7 +832,10 @@ impl Database {
 
         let stale_ids: Vec<i64> = stale_rows
             .into_iter()
-            .filter(|(_, rel)| !rel_under_any_prefix(rel, protected_prefixes))
+            .filter(|(_, rel)| {
+                !rel_under_any_prefix(rel, protected_prefixes)
+                    && present_rel_paths.is_none_or(|present| present.contains(rel))
+            })
             .map(|(id, _)| id)
             .collect();
         let stale_code_files = stale_ids.len();
@@ -871,6 +913,7 @@ impl Database {
             detector_version,
             code_checksum,
             &[],
+            None,
             dry_run,
         )
     }
@@ -2501,4 +2544,25 @@ fn map_file_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
         status: r.get(22)?,
         error_message: r.get(23)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_rel_path_impl;
+
+    #[test]
+    fn normalize_rel_path_preserves_backslashes_on_unix_and_converts_on_windows() {
+        assert_eq!(
+            normalize_rel_path_impl(r"AC\DC - Back.flac", false),
+            r"AC\DC - Back.flac"
+        );
+        assert_eq!(
+            normalize_rel_path_impl(r"./Band/AC\DC - Back.flac", false),
+            r"Band/AC\DC - Back.flac"
+        );
+        assert_eq!(
+            normalize_rel_path_impl(r"Artist\Album\01.flac", true),
+            "Artist/Album/01.flac"
+        );
+    }
 }

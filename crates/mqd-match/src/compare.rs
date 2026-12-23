@@ -838,6 +838,16 @@ fn find_best_match(
     find_ranked_matches(pri, index, opts).into_iter().next()
 }
 
+fn match_method_rank(method: &str) -> u8 {
+    match method {
+        "mbid" => 4,
+        "isrc" => 3,
+        "chromaprint" => 2,
+        "normalized_tags" => 1,
+        _ => 0,
+    }
+}
+
 /// Assign matched alternative tracks one-to-one within each primary album directory so two
 /// tracks on the same album cannot claim the same alternative file, while duplicate copies in
 /// different primary albums may still match the same pristine alternative.
@@ -864,8 +874,9 @@ fn assign_one_to_one_per_album(
         edges.sort_by(|a, b| {
             b.2.can_recommend
                 .cmp(&a.2.can_recommend)
-                .then_with(|| b.2.confidence.total_cmp(&a.2.confidence))
+                .then_with(|| match_method_rank(b.2.method).cmp(&match_method_rank(a.2.method)))
                 .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.confidence.total_cmp(&a.2.confidence))
                 .then_with(|| primaries[a.0].view.file.id.cmp(&primaries[b.0].view.file.id))
         });
 

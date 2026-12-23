@@ -628,6 +628,7 @@ mod tests {
                 DETECTOR_VERSION,
                 CURRENT_CODE_CHECKSUM,
                 &present,
+                None,
             )
             .unwrap();
         assert_eq!(rekeyed, Some(x_row_id));

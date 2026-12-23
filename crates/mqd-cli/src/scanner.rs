@@ -607,6 +607,22 @@ fn process_queued_task(
     }
 }
 
+fn has_symlink_component(base: &Path, rel: &Path) -> bool {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            if std::fs::symlink_metadata(&cur)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn scan_folder(
     db: &mut Database,
     folder: &Path,
@@ -635,7 +651,12 @@ pub fn scan_folder(
     // Warn (non-fatal) if the scanned root is strictly nested inside or contains another root.
     if let Ok(existing_roots) = db.list_roots() {
         let norm_cmp = |p: &str| -> String {
-            let s = p.replace('\\', "/").trim_end_matches('/').to_string();
+            let s = if cfg!(windows) {
+                p.replace('\\', "/")
+            } else {
+                p.to_string()
+            };
+            let s = s.trim_end_matches('/').to_string();
             if cfg!(windows) {
                 s.to_ascii_lowercase()
             } else {
@@ -677,29 +698,39 @@ pub fn scan_folder(
     let mut discovered: Vec<(PathBuf, String)> = Vec::new();
     let mut failed_prefixes: Vec<String> = Vec::new();
     let mut protected_prefixes: Vec<String> = Vec::new();
+    let scan_root_canon = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     if let Some(list_path) = &opts.file_list {
         let raw = std::fs::read_to_string(list_path).map_err(|e| {
             format!("failed to read --file-list '{}': {e}", list_path.display())
         })?;
-        let canon_root = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-        let canon_root_norm = canon_root
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string();
-        let canon_root_cmp = if cfg!(windows) {
-            canon_root_norm.to_ascii_lowercase()
-        } else {
-            canon_root_norm.clone()
-        };
+        let canon_root = std::fs::canonicalize(folder).map_err(|e| {
+            format!("failed to canonicalize scan root '{}': {e}", folder.display())
+        })?;
         let mut seen_rel: HashSet<String> = HashSet::new();
         for line in raw.lines() {
             let trimmed = line.trim().trim_start_matches('\u{feff}');
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let p = PathBuf::from(trimmed);
-            let abs = if p.is_absolute() { p } else { folder.join(p) };
+            let raw_path = if cfg!(windows) {
+                PathBuf::from(trimmed.replace('/', "\\"))
+            } else {
+                PathBuf::from(trimmed)
+            };
+            if raw_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                eprintln!(
+                    "warning: --file-list entry contains '..' and was skipped: '{trimmed}'"
+                );
+                continue;
+            }
+            let abs = if raw_path.is_absolute() {
+                raw_path.clone()
+            } else {
+                folder.join(&raw_path)
+            };
             let is_flac = abs
                 .extension()
                 .and_then(|e| e.to_str())
@@ -707,27 +738,73 @@ pub fn scan_folder(
             if !is_flac {
                 continue;
             }
-            if !abs.is_file() {
-                eprintln!("warning: --file-list path not found: '{}'", abs.display());
+            let meta = match std::fs::symlink_metadata(&abs) {
+                Ok(m) => m,
+                Err(_) => {
+                    eprintln!("warning: --file-list path not found: '{}'", abs.display());
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                eprintln!(
+                    "warning: --file-list symlink skipped: '{}'",
+                    abs.display()
+                );
                 continue;
             }
-            let canon_abs = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-            let abs_norm = canon_abs.to_string_lossy().replace('\\', "/");
-            let abs_cmp = if cfg!(windows) {
-                abs_norm.to_ascii_lowercase()
+            if !meta.file_type().is_file() {
+                eprintln!(
+                    "warning: --file-list non-regular file skipped: '{}'",
+                    abs.display()
+                );
+                continue;
+            }
+            let has_symlink_ancestor = if !raw_path.is_absolute() {
+                has_symlink_component(folder, &raw_path)
+            } else if let Ok(rel_in) = raw_path.strip_prefix(folder) {
+                has_symlink_component(folder, rel_in)
+            } else if let Ok(rel_in) = raw_path.strip_prefix(&canon_root) {
+                has_symlink_component(&canon_root, rel_in)
             } else {
-                abs_norm.clone()
+                false
             };
-            let prefix_slash = format!("{canon_root_cmp}/");
-            let rel = if abs_cmp.starts_with(&prefix_slash) {
-                normalize_rel_path(&abs_norm[canon_root_norm.len() + 1..])
-            } else {
-                normalize_rel_path(
-                    &abs.strip_prefix(folder).unwrap_or(&abs).to_string_lossy(),
-                )
+            if has_symlink_ancestor {
+                eprintln!(
+                    "warning: --file-list entry traverses symlink and was skipped: '{}'",
+                    abs.display()
+                );
+                continue;
+            }
+            let canon_abs = match std::fs::canonicalize(&abs) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!(
+                        "warning: failed to canonicalize --file-list path '{}': {e}",
+                        abs.display()
+                    );
+                    continue;
+                }
             };
+            let rel_path = match canon_abs.strip_prefix(&canon_root) {
+                Ok(r) if !r.as_os_str().is_empty() => r,
+                _ => {
+                    eprintln!(
+                        "warning: --file-list path outside scan root skipped: '{}'",
+                        abs.display()
+                    );
+                    continue;
+                }
+            };
+            let Some(rel_str) = rel_path.to_str() else {
+                eprintln!(
+                    "warning: skipping non-UTF-8 --file-list path '{}' (cannot represent losslessly in UTF-8 database)",
+                    abs.display()
+                );
+                continue;
+            };
+            let rel = normalize_rel_path(rel_str);
             if seen_rel.insert(rel.clone()) {
-                discovered.push((abs, rel));
+                discovered.push((canon_abs, rel));
             }
         }
     } else {
@@ -812,6 +889,7 @@ pub fn scan_folder(
         db,
         root.id,
         run_id,
+        &scan_root_canon,
         opts,
         discovered,
         &present_rel,
@@ -838,6 +916,7 @@ fn run_scan_body(
     db: &mut Database,
     root_id: i64,
     run_id: i64,
+    scan_root: &Path,
     opts: &ScanOptions,
     discovered: Vec<(PathBuf, String)>,
     present_rel: &HashSet<String>,
@@ -856,6 +935,7 @@ fn run_scan_body(
 
     // 3. Fast stat + DB freshness filter (zero full-file hashing on main thread!).
     let mut queue: Vec<QueuedTask> = Vec::new();
+    let mut errored_rel: Vec<String> = Vec::new();
     for (abs_path, rel_path) in discovered {
         if CANCEL_REQUESTED.load(Ordering::Relaxed) {
             summary.cancelled = true;
@@ -865,6 +945,7 @@ fn run_scan_body(
             Ok(v) => v,
             Err(e) => {
                 eprintln!("warning: {e}");
+                errored_rel.push(rel_path);
                 summary.errors += 1;
                 continue;
             }
@@ -1014,6 +1095,11 @@ fn run_scan_body(
                 } => {
                     // H1: Never abort the scan or drop pending_batch on a re-key DB error;
                     // log a warning and seamlessly fall back to full analysis.
+                    let partial_scan_root = if opts.file_list.is_some() {
+                        Some(scan_root)
+                    } else {
+                        None
+                    };
                     let rekeyed = match db.try_rekey_moved_or_retagged_file(
                         root_id,
                         &rel_path,
@@ -1024,6 +1110,7 @@ fn run_scan_body(
                         DETECTOR_VERSION,
                         CURRENT_CODE_CHECKSUM,
                         present_rel,
+                        partial_scan_root,
                     ) {
                         Ok(id_opt) => id_opt,
                         Err(e) => {
@@ -1085,6 +1172,7 @@ fn run_scan_body(
                     error_message,
                 } => {
                     eprintln!("warning: failed to hash '{rel_path}': {error_message}");
+                    errored_rel.push(rel_path);
                     summary.errors += 1;
                 }
             }
@@ -1140,19 +1228,24 @@ fn run_scan_body(
         }
     }
 
-    // 5. M1 + M20: Purge leftover stale-code rows ONLY after a full, non-cancelled scan finishes
-    // (never during `--sample`, `--file-list`, cancelled runs, or empty/unmounted roots).
+    // 5. M1 + M20 + SYS-2: Purge leftover stale-code rows ONLY after a full, non-cancelled scan
+    // finishes (never during `--sample`, `--file-list`, cancelled runs, or empty/unmounted roots),
+    // and only for files that were actually rediscovered and did not error this run. Absent rows
+    // are deferred to `purge_missing_in_root_safe` so the H2/20% guard always sees them.
     if !summary.cancelled
         && opts.sample.is_none()
         && opts.file_list.is_none()
         && (!present_rel.is_empty() || opts.force)
     {
+        let mut stale_protected: Vec<String> = protected_prefixes.to_vec();
+        stale_protected.extend(errored_rel);
         let stale_report = db
             .purge_stale_code_in_root_protected(
                 root_id,
                 DETECTOR_VERSION,
                 CURRENT_CODE_CHECKSUM,
-                protected_prefixes,
+                &stale_protected,
+                Some(present_rel),
                 false,
             )
             .map_err(|e| format!("failed to purge stale code records: {e}"))?;
