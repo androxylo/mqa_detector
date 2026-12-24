@@ -3,13 +3,19 @@
 
 [package]
 name = "mqa-detector"
-description = "Read-only Free Lossless Audio Codec (FLAC) library scanner for Master Quality Authenticated (MQA) encoding, surround bitstreams, dynamic range, audio defects, and quality ranking"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Read-only FLAC library scanner: detects MQA encoding and surround bitstreams, measures dynamic range and defects, ranks quality, exposes results over MCP"
+readme = "README.md"
+keywords = ["flac", "mqa", "audio-quality", "dynamic-range", "scanner"]
+categories = ["multimedia::audio", "command-line-utilities"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [[bin]]
 name = "mqa-detector"
@@ -22,9 +28,9 @@ system-sqlite = ["mqa-detector-db/system-sqlite", "mqa-detector-match/system-sql
 
 [dependencies]
 mqa-detector-core.workspace = true
-mqa-detector-db = { path = "../mqa-detector-db", default-features = false }
-mqa-detector-match = { path = "../mqa-detector-match", default-features = false }
-mqa-detector-mcp = { path = "../mqa-detector-mcp", default-features = false }
+mqa-detector-db = { workspace = true }
+mqa-detector-match = { workspace = true }
+mqa-detector-mcp = { workspace = true }
 clap.workspace = true
 rayon.workspace = true
 serde.workspace = true

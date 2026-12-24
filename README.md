@@ -112,11 +112,22 @@ Every analyzed track in SQLite records:
 - `file_sha256` (full-file Secure Hash Algorithm 256-bit [SHA-256] hex digest at analysis time)
 - `streaminfo_md5` and recomputed RFC 9639 `audio_md5` (Message-Digest 5 integrity verification and retag fast path)
 - `head_hash` (Fowler–Noll–Vo 1a [FNV-1a] 128-bit hash of the first 4 kibibytes)
-- `code_checksum` (compile-time SHA-256 over `crates/mqa-detector-core/src`, `Cargo.toml`, and locked DSP crate versions) and `detector_version`
+- `code_checksum` (compile-time SHA-256 over `crates/mqa-detector-core/src`, `Cargo.toml`, and locked DSP crate versions; a crates.io build of the same commit yields the same value because the published crate's `Cargo.toml.orig` and `Cargo.lock` are hashed) and `detector_version`
 
 When detector code changes, `code_checksum` changes automatically on rebuild:
 - `scan` automatically purges stale-code records **scoped to the root being scanned**, skips unchanged files, re-keys moved or retagged files via `file_sha256` / `streaminfo_md5` without re-decoding audio, and safely purges missing files (skipping unreadable subtrees and guarding against >20% sudden disappearance unless `--force` is given).
 - `purge` defaults to `--stale-code` only; `--missing` is opt-in and automatically skips unmounted/inaccessible roots.
+
+## Installing from crates.io
+
+Rust 1.88+ is the only prerequisite (SQLite is bundled by default):
+
+```bash
+cargo install mqa-detector --locked
+mqa-detector --help
+```
+
+Use `cargo install mqa-detector --locked --no-default-features --features system-sqlite` to link the system SQLite instead.
 
 ## Building
 

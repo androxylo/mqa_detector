@@ -3,7 +3,8 @@
 
 //! Build script computing a deterministic SHA-256 checksum (`MQD_CODE_CHECKSUM`) over all
 //! detector/decoder source files in `crates/mqa-detector-core/src`, `crates/mqa-detector-core/Cargo.toml`,
-//! and the locked codec/FFT dependency versions in the workspace `Cargo.lock`.
+//! and the locked codec/FFT dependency versions in the workspace `Cargo.lock` (or, for a
+//! published crate, the packaged `Cargo.toml.orig` and `Cargo.lock`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -269,7 +270,22 @@ fn update_normalized(hasher: &mut Sha256, bytes: &[u8]) {
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let src_dir = manifest_dir.join("src");
-    let workspace_lock = manifest_dir.join("..").join("..").join("Cargo.lock");
+    // Published crates (crates.io / `cargo install`) carry their own `Cargo.lock` (cargo >= 1.84
+    // packages it for every crate) and the original manifest as `Cargo.toml.orig` (`Cargo.toml` is
+    // rewritten by `cargo package`). Prefer those so a crates.io build of a given commit yields the
+    // SAME checksum as a git-checkout build and does not needlessly purge scanned records.
+    let packaged_lock = manifest_dir.join("Cargo.lock");
+    let workspace_lock = if packaged_lock.is_file() {
+        packaged_lock
+    } else {
+        manifest_dir.join("..").join("..").join("Cargo.lock")
+    };
+    let manifest_orig = manifest_dir.join("Cargo.toml.orig");
+    let manifest_file = if manifest_orig.is_file() {
+        manifest_orig
+    } else {
+        manifest_dir.join("Cargo.toml")
+    };
 
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
@@ -282,7 +298,7 @@ fn main() {
     files.sort();
 
     let mut hasher = Sha256::new();
-    if let Ok(cargo_toml) = fs::read(manifest_dir.join("Cargo.toml")) {
+    if let Ok(cargo_toml) = fs::read(&manifest_file) {
         hasher.update(b"Cargo.toml\0");
         update_normalized(&mut hasher, &cargo_toml);
         hasher.update(b"\0");

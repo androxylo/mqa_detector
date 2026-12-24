@@ -3,13 +3,19 @@
 
 [package]
 name = "mqa-detector-core"
-description = "FLAC streaming decoder, checksums, audio quality detectors, and scoring engine"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "FLAC streaming decoder, checksums, audio-quality detectors (MQA, surround, clipping, upsampling, dynamic range) and scoring engine for mqa-detector"
+readme = "README.md"
+keywords = ["flac", "mqa", "audio-quality", "dynamic-range", "audio"]
+categories = ["multimedia::audio"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [dependencies]
 flac-codec.workspace = true

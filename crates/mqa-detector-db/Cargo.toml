@@ -3,13 +3,19 @@
 
 [package]
 name = "mqa-detector-db"
-description = "SQLite database layer with track checksums, analysis timestamps, and stale-record purging"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "SQLite storage for mqa-detector: track checksums, analysis timestamps and stale-record purging"
+readme = "README.md"
+keywords = ["flac", "sqlite", "audio", "music-library", "mqa"]
+categories = ["multimedia::audio", "database"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [features]
 default = ["bundled-sqlite"]

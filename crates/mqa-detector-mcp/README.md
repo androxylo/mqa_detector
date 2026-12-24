@@ -1,0 +1,11 @@
+# mqa-detector-mcp
+
+[![crates.io](https://img.shields.io/crates/v/mqa-detector-mcp.svg)](https://crates.io/crates/mqa-detector-mcp) [![docs.rs](https://docs.rs/mqa-detector-mcp/badge.svg)](https://docs.rs/mqa-detector-mcp)
+
+Read-only Model Context Protocol (MCP) stdio server for querying mqa-detector scan results.
+
+Part of [mqa_detector](https://github.com/androxylo/mqa_detector); published so that the end-user binaries can be installed from crates.io. Its API follows the application's needs and is not yet stable.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
