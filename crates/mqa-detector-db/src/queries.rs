@@ -1558,6 +1558,14 @@ impl Database {
                 std::fs::canonicalize(trimmed)
                     .ok()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
+            } else if cfg!(windows) && is_local_drive_path_with_short_segment(&q_norm, &roots) {
+                std::fs::canonicalize(trimmed)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|c| {
+                        !c.to_ascii_lowercase().starts_with("//?/unc/")
+                            && path_norm_matches_registered_root(strip_verbatim_prefix(c), &roots)
+                    })
             } else {
                 None
             }
@@ -2596,6 +2604,39 @@ fn strip_verbatim_prefix(norm: &str) -> &str {
     norm.strip_prefix("//?/").unwrap_or(norm)
 }
 
+fn path_norm_matches_registered_root(path_cmp: &str, roots: &[RootRow]) -> bool {
+    roots.iter().any(|r| {
+        let r_norm = r.path.replace('\\', "/");
+        let r_cmp = strip_verbatim_prefix(&r_norm).trim_end_matches('/');
+        if cfg!(windows) {
+            let q_lo = path_cmp.to_ascii_lowercase();
+            let r_lo = r_cmp.to_ascii_lowercase();
+            q_lo == r_lo || q_lo.starts_with(&format!("{r_lo}/"))
+        } else {
+            path_cmp == r_cmp || path_cmp.starts_with(&format!("{r_cmp}/"))
+        }
+    })
+}
+
+fn is_local_drive_path_with_short_segment(norm: &str, roots: &[RootRow]) -> bool {
+    let bytes = norm.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'/' {
+        return false;
+    }
+    let q_drive = bytes[0].to_ascii_lowercase();
+    let same_drive = roots.iter().any(|r| {
+        let r_norm = r.path.replace('\\', "/");
+        let r_cmp = strip_verbatim_prefix(&r_norm);
+        let rb = r_cmp.as_bytes();
+        rb.len() >= 3 && rb[0].to_ascii_lowercase() == q_drive && rb[1] == b':' && rb[2] == b'/'
+    });
+    if !same_drive {
+        return false;
+    }
+    let rest = &norm[3..];
+    !rest.split('/').any(|s| s == "..") && rest.split('/').any(|s| s.contains('~'))
+}
+
 fn query_matches_registered_root(trimmed: &str, q_norm: &str, roots: &[RootRow]) -> bool {
     if is_unc_like_path(trimmed) {
         return false;
@@ -2613,17 +2654,7 @@ fn query_matches_registered_root(trimmed: &str, q_norm: &str, roots: &[RootRow])
             .any(|r| Path::new(&r.path).join(trimmed).exists());
     }
     let q_cmp = strip_verbatim_prefix(q_norm);
-    roots.iter().any(|r| {
-        let r_norm = r.path.replace('\\', "/");
-        let r_cmp = strip_verbatim_prefix(&r_norm).trim_end_matches('/');
-        if cfg!(windows) {
-            let q_lo = q_cmp.to_ascii_lowercase();
-            let r_lo = r_cmp.to_ascii_lowercase();
-            q_lo == r_lo || q_lo.starts_with(&format!("{r_lo}/"))
-        } else {
-            q_cmp == r_cmp || q_cmp.starts_with(&format!("{r_cmp}/"))
-        }
-    })
+    path_norm_matches_registered_root(q_cmp, roots)
 }
 
 fn join_root_rel_posix(root: &str, rel: &str) -> String {
@@ -2672,7 +2703,10 @@ fn map_file_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_rel_path_impl;
+    use super::{
+        RootRole, RootRow, is_local_drive_path_with_short_segment, normalize_rel_path_impl,
+        path_norm_matches_registered_root,
+    };
 
     #[test]
     fn normalize_rel_path_preserves_backslashes_on_unix_and_converts_on_windows() {
@@ -2688,5 +2722,43 @@ mod tests {
             normalize_rel_path_impl(r"Artist\Album\01.flac", true),
             "Artist/Album/01.flac"
         );
+    }
+
+    #[test]
+    fn windows_short_segment_gate_and_root_matching() {
+        let roots = vec![RootRow {
+            id: 1,
+            path: r"\\?\C:\Users\runneradmin\AppData\Local\Temp\primary".to_string(),
+            role: RootRole::Primary,
+            created_at: String::new(),
+        }];
+        assert!(is_local_drive_path_with_short_segment(
+            "C:/Users/RUNNER~1/AppData/Local/Temp/primary/AlbumOne/01.flac",
+            &roots
+        ));
+        assert!(!is_local_drive_path_with_short_segment(
+            "//server/share/RUNNER~1/01.flac",
+            &roots
+        ));
+        assert!(!is_local_drive_path_with_short_segment(
+            "C:/Users/RUNNER~1/../secret/01.flac",
+            &roots
+        ));
+        assert!(!is_local_drive_path_with_short_segment(
+            "D:/Users/RUNNER~1/AppData/Local/Temp/primary/01.flac",
+            &roots
+        ));
+        assert!(!is_local_drive_path_with_short_segment(
+            "C:/Users/other/AppData/Local/Temp/primary/01.flac",
+            &roots
+        ));
+        assert!(path_norm_matches_registered_root(
+            "C:/Users/runneradmin/AppData/Local/Temp/primary/AlbumOne/01.flac",
+            &roots
+        ));
+        assert!(!path_norm_matches_registered_root(
+            "C:/Users/other/AppData/Local/Temp/primary/AlbumOne/01.flac",
+            &roots
+        ));
     }
 }
