@@ -1566,6 +1566,15 @@ impl Database {
                         !c.to_ascii_lowercase().starts_with("//?/unc/")
                             && path_norm_matches_registered_root(strip_verbatim_prefix(c), &roots)
                     })
+            } else if cfg!(unix) && is_unix_abs_path_without_parent_dir(trimmed) {
+                // On Unix, symlinked ancestor directories (e.g. macOS /var -> /private/var)
+                // mean an uncanonicalized absolute query may not textually start with the
+                // canonicalized root stored by `scan`. Reject `..` traversal and verify the
+                // canonicalized target lands under a registered root.
+                std::fs::canonicalize(trimmed)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|c| path_norm_matches_registered_root(strip_verbatim_prefix(c), &roots))
             } else {
                 None
             }
@@ -2637,6 +2646,10 @@ fn is_local_drive_path_with_short_segment(norm: &str, roots: &[RootRow]) -> bool
     !rest.split('/').any(|s| s == "..") && rest.split('/').any(|s| s.contains('~'))
 }
 
+fn is_unix_abs_path_without_parent_dir(trimmed: &str) -> bool {
+    trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.split('/').any(|s| s == "..")
+}
+
 fn query_matches_registered_root(trimmed: &str, q_norm: &str, roots: &[RootRow]) -> bool {
     if is_unc_like_path(trimmed) {
         return false;
@@ -2704,7 +2717,8 @@ fn map_file_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RootRole, RootRow, is_local_drive_path_with_short_segment, normalize_rel_path_impl,
+        RootRole, RootRow, is_local_drive_path_with_short_segment,
+        is_unix_abs_path_without_parent_dir, normalize_rel_path_impl,
         path_norm_matches_registered_root,
     };
 
@@ -2760,5 +2774,137 @@ mod tests {
             "C:/Users/other/AppData/Local/Temp/primary/AlbumOne/01.flac",
             &roots
         ));
+    }
+
+    #[test]
+    fn unix_abs_path_gate_rejects_traversal_unc_and_relative() {
+        assert!(is_unix_abs_path_without_parent_dir(
+            "/var/folders/td/T/primary/AlbumOne/01_track.flac"
+        ));
+        assert!(is_unix_abs_path_without_parent_dir(
+            "/var/folders/a..b/01_track.flac"
+        ));
+        assert!(!is_unix_abs_path_without_parent_dir(
+            "//server/share/01_track.flac"
+        ));
+        assert!(!is_unix_abs_path_without_parent_dir(
+            "/var/folders/../etc/passwd"
+        ));
+        assert!(!is_unix_abs_path_without_parent_dir(
+            "AlbumOne/01_track.flac"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlinked_ancestor_resolves_only_within_registered_root() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use mqa_detector_core::types::{
+            DetectionRecord, DetectorVerdict, FileIdentity, FlacHeaderInfo, TrackAnalysis,
+        };
+        use mqa_detector_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION};
+
+        use super::Database;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("mqd_unix_sym_{}_{}", std::process::id(), nonce));
+        let real_root = base.join("real_root");
+        let outside_dir = base.join("outside");
+        let album = real_root.join("AlbumOne");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let track = album.join("01_track.flac");
+        let outside_file = outside_dir.join("01_track.flac");
+        std::fs::write(&track, b"flac").unwrap();
+        std::fs::write(&outside_file, b"other").unwrap();
+
+        let root_link = base.join("root_link");
+        let outside_link = base.join("outside_link");
+        symlink(&real_root, &root_link).unwrap();
+        symlink(&outside_dir, &outside_link).unwrap();
+
+        let canon_root = std::fs::canonicalize(&real_root).unwrap();
+        let mut db = Database::open_in_memory().unwrap();
+        let root = db
+            .upsert_root(&canon_root.to_string_lossy(), RootRole::Primary, false)
+            .unwrap();
+        let id = FileIdentity {
+            size: 4,
+            mtime: 0,
+            created_at: None,
+            file_sha256: "a".repeat(64),
+            head_hash: "b".repeat(32),
+        };
+        let analysis = TrackAnalysis {
+            header: FlacHeaderInfo {
+                channels: 2,
+                channel_mask: 3,
+                sample_rate: 48_000,
+                bits_per_sample: 24,
+                tags: vec![("TITLE".into(), "t".into())],
+                ..Default::default()
+            },
+            decoded_frames: 48_000,
+            duration_s: 1.0,
+            audio_md5: None,
+            md5_matches: None,
+            decode_error: None,
+            metrics: BTreeMap::new(),
+            detections: vec![DetectionRecord::new(
+                "mqa_signal",
+                DetectorVerdict::Negative,
+                0.0,
+                serde_json::json!({}),
+            )],
+            loudness_envelope_db: Vec::new(),
+            chromaprint_pcm_11025: Vec::new(),
+        };
+        db.upsert_track_analysis(
+            root.id,
+            "AlbumOne/01_track.flac",
+            &id,
+            &analysis,
+            None,
+            None,
+            DETECTOR_VERSION,
+            CURRENT_CODE_CHECKSUM,
+        )
+        .unwrap();
+
+        let link_query = root_link
+            .join("AlbumOne")
+            .join("01_track.flac")
+            .to_string_lossy()
+            .into_owned();
+        let found = db.find_file_by_query(&link_query).unwrap();
+        assert!(
+            found.is_some(),
+            "expected symlinked path under root to match: {link_query}"
+        );
+        assert_eq!(found.unwrap().rel_path, "AlbumOne/01_track.flac");
+
+        let found_no_fs = db.find_file_by_query_no_fs(&link_query).unwrap();
+        assert!(
+            found_no_fs.is_none(),
+            "no_fs lookup must not resolve symlinks via filesystem"
+        );
+
+        let outside_query = outside_link
+            .join("01_track.flac")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            db.find_file_by_query(&outside_query).unwrap().is_none(),
+            "symlink outside registered root must not match"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
