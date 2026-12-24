@@ -99,11 +99,11 @@ Tracks are scored from **0 to 100** across five dimensions (**Source Authenticit
 
 ## Workspace Layout
 
-- `crates/mqd-core` — Streaming multichannel (1–8 channel) Request for Comments 9639 (RFC 9639) Free Lossless Audio Codec (FLAC) decoder, full-file Secure Hash Algorithm 256-bit (SHA-256) and decoded-audio Message-Digest 5 (MD5) checksums, compile-time source checksum (`MQD_CODE_CHECKSUM` via `build.rs` covering source, `Cargo.toml`, and Digital Signal Processing [DSP] dependency lock versions), all 27 audio quality detectors, and the two-tier scoring engine.
-- `crates/mqd-db` — SQLite database layer (schema v4, including operating-system `file_created_at`) with transactional forward migrations, foreign-database and downgrade guards (`PRAGMA application_id`), batched `BEGIN IMMEDIATE` writes, `STREAMINFO` MD5 move/retag fast path, scoped/safe stale-record purging (`ON DELETE CASCADE`), paged search, library statistics, date-cohort trend analysis, and the shared plain-English defect/metric glossary (`glossary.rs`).
-- `crates/mqd-match` — Pure-Rust Chromaprint acoustic fingerprinting (`rusty-chromaprint`), Unicode/whole-word tag normalization, shift-aligned same-master vs. remaster loudness-envelope comparison, and track/album replacement recommendations with strict Dynamic Range and source-authenticity protection.
-- `crates/mqd-mcp` — Strictly read-only standard input/output (stdio) Model Context Protocol (MCP) server (protocol `2025-11-25`, compatible down to `2024-11-05`) exposing server-level plain-English instructions and 6 tools (`status`, `stats`, `search_tracks`, `explain_track`, `list_flagged`, `list_recommendations`) with bounded `limit`/`cursor` pagination.
-- `crates/mqd-cli` — `mqa-detector` command-line binary (`scan`, `stats`, `trends`, `purge`, `rank`, `compare`, `report`, `explain`, `status`, `mcp`).
+- `crates/mqa-detector-core` — Streaming multichannel (1–8 channel) Request for Comments 9639 (RFC 9639) Free Lossless Audio Codec (FLAC) decoder, full-file Secure Hash Algorithm 256-bit (SHA-256) and decoded-audio Message-Digest 5 (MD5) checksums, compile-time source checksum (`MQD_CODE_CHECKSUM` via `build.rs` covering source, `Cargo.toml`, and Digital Signal Processing [DSP] dependency lock versions), all 27 audio quality detectors, and the two-tier scoring engine.
+- `crates/mqa-detector-db` — SQLite database layer (schema v4, including operating-system `file_created_at`) with transactional forward migrations, foreign-database and downgrade guards (`PRAGMA application_id`), batched `BEGIN IMMEDIATE` writes, `STREAMINFO` MD5 move/retag fast path, scoped/safe stale-record purging (`ON DELETE CASCADE`), paged search, library statistics, date-cohort trend analysis, and the shared plain-English defect/metric glossary (`glossary.rs`).
+- `crates/mqa-detector-match` — Pure-Rust Chromaprint acoustic fingerprinting (`rusty-chromaprint`), Unicode/whole-word tag normalization, shift-aligned same-master vs. remaster loudness-envelope comparison, and track/album replacement recommendations with strict Dynamic Range and source-authenticity protection.
+- `crates/mqa-detector-mcp` — Strictly read-only standard input/output (stdio) Model Context Protocol (MCP) server (protocol `2025-11-25`, compatible down to `2024-11-05`) exposing server-level plain-English instructions and 6 tools (`status`, `stats`, `search_tracks`, `explain_track`, `list_flagged`, `list_recommendations`) with bounded `limit`/`cursor` pagination.
+- `crates/mqa-detector` — `mqa-detector` command-line binary (`scan`, `stats`, `trends`, `purge`, `rank`, `compare`, `report`, `explain`, `status`, `mcp`).
 
 ## Timestamps, Checksums & Stale-Record Purging
 
@@ -112,7 +112,7 @@ Every analyzed track in SQLite records:
 - `file_sha256` (full-file Secure Hash Algorithm 256-bit [SHA-256] hex digest at analysis time)
 - `streaminfo_md5` and recomputed RFC 9639 `audio_md5` (Message-Digest 5 integrity verification and retag fast path)
 - `head_hash` (Fowler–Noll–Vo 1a [FNV-1a] 128-bit hash of the first 4 kibibytes)
-- `code_checksum` (compile-time SHA-256 over `crates/mqd-core/src`, `Cargo.toml`, and locked DSP crate versions) and `detector_version`
+- `code_checksum` (compile-time SHA-256 over `crates/mqa-detector-core/src`, `Cargo.toml`, and locked DSP crate versions) and `detector_version`
 
 When detector code changes, `code_checksum` changes automatically on rebuild:
 - `scan` automatically purges stale-code records **scoped to the root being scanned**, skips unchanged files, re-keys moved or retagged files via `file_sha256` / `streaminfo_md5` without re-decoding audio, and safely purges missing files (skipping unreadable subtrees and guarding against >20% sudden disappearance unless `--force` is given).

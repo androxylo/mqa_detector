@@ -300,22 +300,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "mqd-cli"
+name = "mqa-detector"
 version = "0.1.0"
 dependencies = [
  "clap",
  "flac-codec",
- "mqd-core",
- "mqd-db",
- "mqd-match",
- "mqd-mcp",
+ "mqa-detector-core",
+ "mqa-detector-db",
+ "mqa-detector-match",
+ "mqa-detector-mcp",
  "rayon",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "mqd-core"
+name = "mqa-detector-core"
 version = "0.1.0"
 dependencies = [
  "flac-codec",
@@ -326,21 +326,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqd-db"
+name = "mqa-detector-db"
 version = "0.1.0"
 dependencies = [
- "mqd-core",
+ "mqa-detector-core",
  "rusqlite",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "mqd-match"
+name = "mqa-detector-match"
 version = "0.1.0"
 dependencies = [
- "mqd-core",
- "mqd-db",
+ "mqa-detector-core",
+ "mqa-detector-db",
  "rayon",
  "rusty-chromaprint",
  "serde",
@@ -349,11 +349,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqd-mcp"
+name = "mqa-detector-mcp"
 version = "0.1.0"
 dependencies = [
- "mqd-core",
- "mqd-db",
+ "mqa-detector-core",
+ "mqa-detector-db",
  "serde",
  "serde_json",
 ]

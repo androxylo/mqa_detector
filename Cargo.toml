@@ -4,11 +4,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/mqd-core",
-    "crates/mqd-db",
-    "crates/mqd-match",
-    "crates/mqd-mcp",
-    "crates/mqd-cli",
+    "crates/mqa-detector-core",
+    "crates/mqa-detector-db",
+    "crates/mqa-detector-match",
+    "crates/mqa-detector-mcp",
+    "crates/mqa-detector",
 ]
 
 [workspace.package]
@@ -20,7 +20,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/androxylo/mqa_detector"
 
 [workspace.dependencies]
-mqd-core = { path = "crates/mqd-core" }
+mqa-detector-core = { path = "crates/mqa-detector-core" }
 flac-codec = "1.3"
 realfft = "3.4"
 rusqlite = { version = "0.32", default-features = false, features = ["modern_sqlite"] }
@@ -35,7 +35,7 @@ clap = { version = "4.5", default-features = false, features = ["std", "derive",
 [profile.dev.package."*"]
 opt-level = 3
 
-[profile.dev.package.mqd-core]
+[profile.dev.package.mqa-detector-core]
 opt-level = 2
 
 [profile.release]

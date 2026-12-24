@@ -1,0 +1,339 @@
+// Review stage 3 (T3-SYS): end-to-end scan tests for --file-list, stale-code purge guard, and
+// on-disk path <-> rel_path roundtrips (SYS-2, SYS-3, SYS-4, T3-SYS-5).
+
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use flac_codec::encode::{FlacSampleWriter, Options};
+use mqa_detector_core::DETECTOR_VERSION;
+use mqa_detector_core::types::{FileIdentity, FlacHeaderInfo, TrackAnalysis};
+use mqa_detector_db::Database;
+use mqa_detector_db::models::RootRole;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "mqd_review_scan_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        // Canonicalise off Windows (macOS /var -> /private/var) while avoiding \\?\ prefixes on Windows.
+        #[cfg(not(windows))]
+        let p = fs::canonicalize(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_flac(path: &Path, seed: f64) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let sr = 44_100u32;
+    let n = sr as usize * 3;
+    let mut pcm = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let t = i as f64 / sr as f64;
+        let env = if i % (sr as usize / 2) < 600 {
+            0.8
+        } else {
+            0.08
+        };
+        let l = env
+            * (0.5 * (2.0 * PI * (330.0 + seed) * t).sin() + 0.2 * (2.0 * PI * 9_000.0 * t).sin());
+        let r = env
+            * (0.5 * (2.0 * PI * (331.0 + seed) * t).cos() + 0.2 * (2.0 * PI * 11_000.0 * t).sin());
+        pcm.push((l * 30_000.0) as i32);
+        pcm.push((r * 30_000.0) as i32);
+    }
+    let opts = Options::fast()
+        .no_seektable()
+        .overwrite()
+        .tag("TITLE", "t")
+        .tag("ARTIST", "a");
+    let mut w = FlacSampleWriter::create(path, opts, sr, 16, 2, Some(pcm.len() as u64)).unwrap();
+    w.write(&pcm).unwrap();
+    w.finalize().unwrap();
+}
+
+fn run(db: &Path, args: &[&str]) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_mqa-detector"))
+        .arg("--db")
+        .arg(db)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn rel_paths(db: &Path) -> Vec<String> {
+    let db = Database::open_readonly(db).unwrap();
+    let mut v: Vec<String> = db
+        .list_all_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| f.rel_path)
+        .collect();
+    v.sort();
+    v
+}
+
+/// SYS-4: --file-list entries outside the scan root must not be stored under that root
+/// (every stored rel_path must resolve to an existing file inside the root).
+#[test]
+fn review_sys4_file_list_rejects_paths_outside_root() {
+    let dir = TempDir::new("sys4");
+    let root = dir.0.join("primary");
+    write_flac(&root.join("In/01.flac"), 0.0);
+    let outside = dir.0.join("alt/A/01.flac");
+    write_flac(&outside, 7.0);
+    let list = dir.0.join("list.txt");
+    fs::write(
+        &list,
+        format!("{}\n../alt/A/01.flac\nIn/01.flac\n", outside.display()),
+    )
+    .unwrap();
+    let db = dir.0.join("lib.db");
+    run(
+        &db,
+        &[
+            "scan",
+            root.to_str().unwrap(),
+            "--role",
+            "primary",
+            "--file-list",
+            list.to_str().unwrap(),
+        ],
+    );
+    let canon_root = fs::canonicalize(&root).unwrap();
+    let rels = rel_paths(&db);
+    let bad: Vec<&String> = rels
+        .iter()
+        .filter(|r| {
+            let p = root.join(r.replace('/', std::path::MAIN_SEPARATOR_STR));
+            !(p.is_file()
+                && fs::canonicalize(&p)
+                    .map(|c| c.starts_with(&canon_root))
+                    .unwrap_or(false))
+        })
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "rows whose rel_path does not resolve inside the root: {bad:?} (all rows: {rels:?})"
+    );
+    assert_eq!(rels, vec!["In/01.flac".to_string()]);
+}
+
+/// SYS-3: a --file-list scan must not treat unlisted-but-present files as absent and steal their
+/// row through the move/retag fast path.
+#[test]
+fn review_sys3_file_list_copy_does_not_steal_present_row() {
+    let dir = TempDir::new("sys3");
+    let root = dir.0.join("music");
+    write_flac(&root.join("a/x.flac"), 0.0);
+    write_flac(&root.join("other/z.flac"), 3.0);
+    let db = dir.0.join("lib.db");
+    run(&db, &["scan", root.to_str().unwrap(), "--role", "primary"]);
+    assert_eq!(
+        rel_paths(&db),
+        vec!["a/x.flac".to_string(), "other/z.flac".to_string()]
+    );
+    // Copy (not move) into a compilation folder, then scan only the new file.
+    fs::create_dir_all(root.join("b")).unwrap();
+    fs::copy(root.join("a/x.flac"), root.join("b/y.flac")).unwrap();
+    let list = dir.0.join("new.txt");
+    fs::write(&list, "b/y.flac\n").unwrap();
+    run(
+        &db,
+        &[
+            "scan",
+            root.to_str().unwrap(),
+            "--role",
+            "primary",
+            "--file-list",
+            list.to_str().unwrap(),
+        ],
+    );
+    let rels = rel_paths(&db);
+    assert!(root.join("a/x.flac").is_file());
+    assert!(
+        rels.contains(&"a/x.flac".to_string()) && rels.contains(&"b/y.flac".to_string()),
+        "present file a/x.flac lost its row to the copy: {rels:?}"
+    );
+}
+
+/// SYS-3 companion: when a file is genuinely moved (old path removed), --file-list still rekeys
+/// the existing DB row in place and preserves `files.id`.
+#[test]
+fn review_sys3_file_list_real_move_still_rekeys() {
+    let dir = TempDir::new("sys3_move");
+    let root = dir.0.join("music");
+    write_flac(&root.join("a/x.flac"), 0.0);
+    let db_path = dir.0.join("lib.db");
+    run(
+        &db_path,
+        &["scan", root.to_str().unwrap(), "--role", "primary"],
+    );
+    let old_id = {
+        let db = Database::open_readonly(&db_path).unwrap();
+        let files = db.list_all_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, "a/x.flac");
+        files[0].id
+    };
+
+    fs::create_dir_all(root.join("b")).unwrap();
+    fs::rename(root.join("a/x.flac"), root.join("b/y.flac")).unwrap();
+    assert!(!root.join("a/x.flac").exists());
+    let list = dir.0.join("moved.txt");
+    fs::write(&list, "b/y.flac\n").unwrap();
+    run(
+        &db_path,
+        &[
+            "scan",
+            root.to_str().unwrap(),
+            "--role",
+            "primary",
+            "--file-list",
+            list.to_str().unwrap(),
+        ],
+    );
+
+    let db = Database::open_readonly(&db_path).unwrap();
+    let files = db.list_all_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].rel_path, "b/y.flac");
+    assert_eq!(
+        files[0].id, old_id,
+        "real move in --file-list mode should preserve files.id"
+    );
+}
+
+/// SYS-2 end-to-end: after a binary upgrade changes the code checksum, a full scan that sees an
+/// empty `NAS/` directory must NOT delete stale-checksum `NAS/*` rows in the stale-code purge step;
+/// instead they must reach `purge_missing_in_root_safe` and trip the H2 >20% guard.
+#[test]
+fn review_sys2_post_scan_stale_purge_respects_missing_guard() {
+    let dir = TempDir::new("sys2");
+    let root = dir.0.join("music");
+    for i in 0..3 {
+        write_flac(&root.join(format!("local/{i}.flac")), i as f64);
+    }
+    fs::create_dir_all(root.join("NAS")).unwrap();
+    let db_path = dir.0.join("lib.db");
+    let canon_root = fs::canonicalize(&root)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    {
+        let mut db = Database::open(&db_path).unwrap();
+        let root_rec = db
+            .upsert_root(&canon_root, RootRole::Primary, false)
+            .unwrap();
+        let analysis = TrackAnalysis {
+            header: FlacHeaderInfo {
+                channels: 2,
+                channel_mask: 3,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                ..Default::default()
+            },
+            decoded_frames: 44_100,
+            duration_s: 1.0,
+            audio_md5: None,
+            md5_matches: None,
+            decode_error: None,
+            metrics: BTreeMap::from([("dr".to_string(), 12.0)]),
+            detections: Vec::new(),
+            loudness_envelope_db: Vec::new(),
+            chromaprint_pcm_11025: Vec::new(),
+        };
+        for i in 0..8u64 {
+            let identity = FileIdentity {
+                size: 1000 + i,
+                mtime: 100 + i as i64,
+                created_at: None,
+                file_sha256: format!("{i:064x}"),
+                head_hash: format!("{i:032x}"),
+            };
+            db.upsert_track_analysis(
+                root_rec.id,
+                &format!("NAS/{i}.flac"),
+                &identity,
+                &analysis,
+                None,
+                None,
+                DETECTOR_VERSION,
+                "old-binary",
+            )
+            .unwrap();
+        }
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mqa-detector"))
+        .arg("--db")
+        .arg(&db_path)
+        .args(["scan", root.to_str().unwrap(), "--role", "primary"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "scan should refuse to purge 8/11 missing stale rows; stdout={}\nstderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("refusing to purge"),
+        "expected H2 missing-purge guard message in stderr, got: {stderr}"
+    );
+    let nas_rows = rel_paths(&db_path)
+        .into_iter()
+        .filter(|r| r.starts_with("NAS/"))
+        .count();
+    assert_eq!(nas_rows, 8, "all 8 NAS stale rows must survive");
+}
+
+/// T3-SYS-5: on Unix a backslash is an ordinary filename character, but normalize_rel_path turns it
+/// into '/', so the stored rel_path no longer names the file. `purge --missing` then deletes the
+/// row of a file that is present on disk (and explain/report/MCP show a non-existent path).
+#[cfg(unix)]
+#[test]
+fn review_backslash_filename_rel_path_roundtrip_unix() {
+    let dir = TempDir::new("bslash");
+    let root = dir.0.join("music");
+    for i in 0..5 {
+        write_flac(&root.join(format!("ok/{i}.flac")), i as f64);
+    }
+    let odd = root.join("AC\\DC - Back.flac");
+    write_flac(&odd, 9.0);
+    assert!(odd.is_file());
+    let db = dir.0.join("lib.db");
+    run(&db, &["scan", root.to_str().unwrap(), "--role", "primary"]);
+    let rels = rel_paths(&db);
+    assert_eq!(rels.len(), 6, "{rels:?}");
+    let unresolvable: Vec<&String> = rels.iter().filter(|r| !root.join(r).is_file()).collect();
+    // Also exercise the user-visible consequence before asserting.
+    run(&db, &["purge", "--missing"]);
+    let after = rel_paths(&db);
+    assert!(
+        unresolvable.is_empty() && after.len() == 6,
+        "stored rel_paths that do not resolve to the scanned file: {unresolvable:?}; rows after `purge --missing`: {after:?}"
+    );
+}

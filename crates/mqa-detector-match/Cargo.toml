@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 androxylo
+
+[package]
+name = "mqa-detector-match"
+description = "Audio fingerprinting, tag normalization, master grouping, and replacement recommendations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["mqa-detector-db/bundled-sqlite"]
+system-sqlite = ["mqa-detector-db/system-sqlite"]
+
+[dependencies]
+mqa-detector-core.workspace = true
+mqa-detector-db = { path = "../mqa-detector-db", default-features = false }
+rayon.workspace = true
+rusty-chromaprint.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true
