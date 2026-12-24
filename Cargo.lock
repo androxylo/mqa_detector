@@ -301,7 +301,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mqa-detector"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "flac-codec",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "mqa-detector-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flac-codec",
  "realfft",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "mqa-detector-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mqa-detector-core",
  "rusqlite",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "mqa-detector-match"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mqa-detector-core",
  "mqa-detector-db",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "mqa-detector-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mqa-detector-core",
  "mqa-detector-db",
