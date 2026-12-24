@@ -6,6 +6,10 @@ FLAC streaming decoder, checksums, audio-quality detectors (MQA, surround, clipp
 
 Part of [mqa_detector](https://github.com/androxylo/mqa_detector); published so that the end-user binaries can be installed from crates.io. Its API follows the application's needs and is not yet stable.
 
+## Usage
+
+Call `mqa_detector_core::detectors::analyze_flac_file(path)` to analyse a FLAC file in a single streaming pass (checksums, metrics, detections) and the scoring engine to turn the results into a 0-100 score and A-F grade.
+
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](https://github.com/androxylo/mqa_detector/blob/main/LICENSE).
