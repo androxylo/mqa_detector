@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "FLAC streaming decoder, checksums, audio-quality detectors (MQA, surround, clipping, upsampling, dynamic range) and scoring engine for mqa-detector"
 readme = "README.md"

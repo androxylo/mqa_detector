@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Audio fingerprinting, tag normalization, master grouping and replacement recommendations for mqa-detector"
 readme = "README.md"

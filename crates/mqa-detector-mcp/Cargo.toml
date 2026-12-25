@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Read-only Model Context Protocol (MCP) stdio server for querying mqa-detector scan results"
 readme = "README.md"

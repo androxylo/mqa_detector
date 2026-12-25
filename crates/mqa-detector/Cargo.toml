@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Read-only FLAC library scanner: detects MQA encoding and surround bitstreams, measures dynamic range and defects, ranks quality, exposes results over MCP"
 readme = "README.md"

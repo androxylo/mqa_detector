@@ -10,6 +10,10 @@ Part of [mqa_detector](https://github.com/androxylo/mqa_detector); published so 
 
 Fingerprints tracks with Chromaprint and compares recordings of the same master to recommend better track or album replacements.
 
+## Community
+
+Official support forum: [diyAudio — roomfir Open-Source Crossover and Convolution Filter MCP AI Companion](https://www.diyaudio.com/community/threads/roomfir-open-source-crossover-and-convolution-filter-mcp-ai-companion.446986/)
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](https://github.com/androxylo/mqa_detector/blob/main/LICENSE).

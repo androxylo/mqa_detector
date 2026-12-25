@@ -70,6 +70,7 @@ Independent of the other tools below (no shared crates): [audiophile-player](htt
 
 - [Full README](https://github.com/androxylo/mqa_detector#readme)
 - [Defect and metric glossary](https://github.com/androxylo/mqa_detector/blob/main/docs/GLOSSARY.md)
+- Forum: [diyAudio thread](https://www.diyaudio.com/community/threads/roomfir-open-source-crossover-and-convolution-filter-mcp-ai-companion.446986/)
 
 ## License
 

@@ -18,6 +18,7 @@ rust-version = "1.88"
 authors = ["androxylo"]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/androxylo/mqa_detector"
+homepage = "https://www.diyaudio.com/community/threads/roomfir-open-source-crossover-and-convolution-filter-mcp-ai-companion.446986/"
 
 [workspace.dependencies]
 mqa-detector-core = { version = "0.1.1", path = "crates/mqa-detector-core" }

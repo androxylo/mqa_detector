@@ -149,6 +149,10 @@ During `initialize`, the server returns plain-English `instructions` expanding a
 | `list_flagged` | Mirrors `report --only flagged\|mqa\|replace` (`mqa` = Master Quality Authenticated) with bounded pagination (`limit`/`cursor`) |
 | `list_recommendations` | Track-level and album-level better-quality replacements (`album_only`, `include_partial_albums`, `detector`, `min_delta`, `limit`/`cursor`) |
 
+## Community
+
+Official support forum: [diyAudio — roomfir Open-Source Crossover and Convolution Filter MCP AI Companion](https://www.diyaudio.com/community/threads/roomfir-open-source-crossover-and-convolution-filter-mcp-ai-companion.446986/)
+
 ## License
 
 GPL-3.0-or-later (see [LICENSE](LICENSE)).
