@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 authors = ["androxylo"]
@@ -21,10 +21,10 @@ repository = "https://github.com/androxylo/mqa_detector"
 homepage = "https://www.diyaudio.com/community/threads/roomfir-open-source-crossover-and-convolution-filter-mcp-ai-companion.446986/"
 
 [workspace.dependencies]
-mqa-detector-core = { version = "0.1.1", path = "crates/mqa-detector-core" }
-mqa-detector-db = { version = "0.1.1", path = "crates/mqa-detector-db", default-features = false }
-mqa-detector-match = { version = "0.1.1", path = "crates/mqa-detector-match", default-features = false }
-mqa-detector-mcp = { version = "0.1.1", path = "crates/mqa-detector-mcp", default-features = false }
+mqa-detector-core = { version = "0.1.2", path = "crates/mqa-detector-core" }
+mqa-detector-db = { version = "0.1.2", path = "crates/mqa-detector-db", default-features = false }
+mqa-detector-match = { version = "0.1.2", path = "crates/mqa-detector-match", default-features = false }
+mqa-detector-mcp = { version = "0.1.2", path = "crates/mqa-detector-mcp", default-features = false }
 flac-codec = "1.3"
 realfft = "3.4"
 rusqlite = { version = "0.32", default-features = false, features = ["modern_sqlite"] }
