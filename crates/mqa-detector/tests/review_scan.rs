@@ -337,3 +337,197 @@ fn review_backslash_filename_rel_path_roundtrip_unix() {
         "stored rel_paths that do not resolve to the scanned file: {unresolvable:?}; rows after `purge --missing`: {after:?}"
     );
 }
+
+fn write_flac_with_tags(path: &Path, seed: f64, tags: &[(&str, &str)]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let sr = 44_100u32;
+    let n = sr as usize * 3;
+    let mut pcm = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let t = i as f64 / sr as f64;
+        let env = if i % (sr as usize / 2) < 600 {
+            0.8
+        } else {
+            0.08
+        };
+        let l = env
+            * (0.5 * (2.0 * PI * (330.0 + seed) * t).sin() + 0.2 * (2.0 * PI * 9_000.0 * t).sin());
+        let r = env
+            * (0.5 * (2.0 * PI * (331.0 + seed) * t).cos() + 0.2 * (2.0 * PI * 11_000.0 * t).sin());
+        pcm.push((l * 30_000.0) as i32);
+        pcm.push((r * 30_000.0) as i32);
+    }
+    let mut opts = Options::fast().no_seektable().overwrite();
+    for &(k, v) in tags {
+        opts = opts.tag(k, v);
+    }
+    let mut w = FlacSampleWriter::create(path, opts, sr, 16, 2, Some(pcm.len() as u64)).unwrap();
+    w.write(&pcm).unwrap();
+    w.finalize().unwrap();
+}
+
+/// P2 #1: Retagging a file with identical PCM/MD5 that changes detector-relevant tags
+/// (e.g. removing `MQAENCODER` / `ENCODER=LAME3.100`) must refresh detections & score instead of
+/// keeping stale verdicts on the retag fast path; benign tag edits (e.g. `GENRE`) still use the
+/// fast path.
+#[test]
+fn retag_changing_detector_relevant_tags_refreshes_verdict_and_score() {
+    let dir = TempDir::new("retag_verdict");
+    let root = dir.0.join("music");
+    let track = root.join("Album").join("01_track.flac");
+    let db_path = dir.0.join("lib.db");
+
+    // 1. Initial scan with MQAENCODER + LAME encoder tag -> mqa_tag Positive & lossy_origin Positive.
+    write_flac_with_tags(
+        &track,
+        5.0,
+        &[
+            ("ARTIST", "Artist"),
+            ("MQAENCODER", "MQAEncode v1.1"),
+            ("ENCODER", "LAME3.100"),
+        ],
+    );
+    run(
+        &db_path,
+        &["scan", root.to_str().unwrap(), "--role", "primary"],
+    );
+
+    let (score_bad, mqa_tag_v1, prov_lossy_v1) = {
+        let db = Database::open_readonly(&db_path).unwrap();
+        let f = db.list_all_files().unwrap().into_iter().next().unwrap();
+        let view = db
+            .load_full_view(f, mqa_detector_core::RANKING_VERSION)
+            .unwrap();
+        let mqa = view
+            .detections
+            .iter()
+            .find(|d| d.detector == "mqa_tag")
+            .unwrap()
+            .verdict;
+        let prov = view
+            .detections
+            .iter()
+            .find(|d| d.detector == "encoder_provenance")
+            .unwrap();
+        let prov_lossy = prov.detail["lossy_encoder_tag"].as_bool().unwrap_or(false);
+        (view.score.unwrap().score, mqa, prov_lossy)
+    };
+    assert_eq!(
+        mqa_tag_v1,
+        mqa_detector_core::types::DetectorVerdict::Positive
+    );
+    assert!(
+        prov_lossy_v1,
+        "expected LAME3.100 to set lossy_encoder_tag=true"
+    );
+
+    // 2. Retag in-place with identical PCM (same STREAMINFO MD5), removing the bad tags!
+    write_flac_with_tags(&track, 5.0, &[("ARTIST", "Artist"), ("GENRE", "Jazz")]);
+    let out_retag = run(
+        &db_path,
+        &["scan", root.to_str().unwrap(), "--role", "primary"],
+    );
+    let stdout_retag = String::from_utf8_lossy(&out_retag.stdout);
+    assert!(
+        stdout_retag.contains("Analyzed (ok):       1"),
+        "detector-relevant retag must fall back to full analysis, stdout={stdout_retag}"
+    );
+
+    let (score_clean, mqa_tag_v2, prov_lossy_v2) = {
+        let db = Database::open_readonly(&db_path).unwrap();
+        let f = db.list_all_files().unwrap().into_iter().next().unwrap();
+        let view = db
+            .load_full_view(f, mqa_detector_core::RANKING_VERSION)
+            .unwrap();
+        let mqa = view
+            .detections
+            .iter()
+            .find(|d| d.detector == "mqa_tag")
+            .unwrap()
+            .verdict;
+        let prov = view
+            .detections
+            .iter()
+            .find(|d| d.detector == "encoder_provenance")
+            .unwrap();
+        let prov_lossy = prov.detail["lossy_encoder_tag"].as_bool().unwrap_or(false);
+        (view.score.unwrap().score, mqa, prov_lossy)
+    };
+    assert_eq!(
+        mqa_tag_v2,
+        mqa_detector_core::types::DetectorVerdict::Negative
+    );
+    assert!(
+        !prov_lossy_v2,
+        "removing ENCODER=LAME3.100 must clear lossy_encoder_tag"
+    );
+    assert!(
+        score_clean > score_bad + 2.0,
+        "clearing MQA+LAME tags must improve score: before={score_bad}, after={score_clean}"
+    );
+
+    // 3. Benign retag (GENRE only, identical PCM & MD5) still takes the fast path!
+    write_flac_with_tags(&track, 5.0, &[("ARTIST", "Artist"), ("GENRE", "Blues")]);
+    let out_benign = run(
+        &db_path,
+        &["scan", root.to_str().unwrap(), "--role", "primary"],
+    );
+    let stdout_benign = String::from_utf8_lossy(&out_benign.stdout);
+    assert!(
+        stdout_benign.contains("Moved/retagged:      1"),
+        "benign GENRE-only retag should still hit fast path, stdout={stdout_benign}"
+    );
+}
+
+/// P3 #6: Write commands (`purge`, `rank`, `compare`) must refuse an existing DB located inside a
+/// registered music root BEFORE opening it read-write (no WAL/SHM sidecars created, and no
+/// in-place schema migration applied).
+#[test]
+fn write_commands_refuse_db_inside_root_before_wal_or_migration() {
+    let dir = TempDir::new("db_in_root_preflight");
+    let music_root = dir.0.join("music");
+    fs::create_dir_all(&music_root).unwrap();
+    write_flac(&music_root.join("track.flac"), 1.0);
+
+    // First create a legitimate DB outside the root, scan `music_root`, then move the DB file
+    // (checkpointed, without WAL) inside `music_root` to simulate a user misplacing their DB.
+    let outside_db = dir.0.join("outside.db");
+    run(
+        &outside_db,
+        &["scan", music_root.to_str().unwrap(), "--role", "primary"],
+    );
+
+    let inside_db = music_root.join("misplaced.db");
+    fs::copy(&outside_db, &inside_db).unwrap();
+    let wal = music_root.join("misplaced.db-wal");
+    let shm = music_root.join("misplaced.db-shm");
+    assert!(!wal.exists() && !shm.exists());
+    let before_bytes = fs::read(&inside_db).unwrap();
+
+    for args in [vec!["purge", "--stale-code"], vec!["rank"], vec!["compare"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mqa-detector"))
+            .arg("--db")
+            .arg(&inside_db)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "command {args:?} must refuse DB inside music root"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("refusing to write to database"),
+            "command {args:?}: unexpected stderr={stderr}"
+        );
+        assert!(
+            !wal.exists() && !shm.exists(),
+            "command {args:?} created WAL/SHM sidecars inside music root before refusing!"
+        );
+        assert_eq!(
+            fs::read(&inside_db).unwrap(),
+            before_bytes,
+            "command {args:?} modified misplaced DB bytes inside music root!"
+        );
+    }
+}

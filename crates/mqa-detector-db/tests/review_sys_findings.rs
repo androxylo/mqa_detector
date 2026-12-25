@@ -714,3 +714,122 @@ fn review_fixcheck_purge_dry_run_no_double_count() {
         "dry run must not delete"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_lookup_prefers_case_sensitive_and_preserves_literal_backslash() {
+    let mut db = Database::open_in_memory().unwrap();
+    let root = db.upsert_root("/music", RootRole::Primary, false).unwrap();
+    db.upsert_track_analysis(
+        root.id,
+        "Album/Track.flac",
+        &identity(1),
+        &analysis(10.0),
+        None,
+        None,
+        DETECTOR_VERSION,
+        CURRENT_CODE_CHECKSUM,
+    )
+    .unwrap();
+    db.upsert_track_analysis(
+        root.id,
+        "album/track.flac",
+        &identity(2),
+        &analysis(11.0),
+        None,
+        None,
+        DETECTOR_VERSION,
+        CURRENT_CODE_CHECKSUM,
+    )
+    .unwrap();
+    db.upsert_track_analysis(
+        root.id,
+        "A/b\\c.flac",
+        &identity(3),
+        &analysis(12.0),
+        None,
+        None,
+        DETECTOR_VERSION,
+        CURRENT_CODE_CHECKSUM,
+    )
+    .unwrap();
+
+    // Case-only-different files are unambiguously distinguished by exact case on Unix.
+    let m1 = db
+        .find_file_by_query("/music/Album/Track.flac")
+        .unwrap()
+        .unwrap();
+    assert_eq!(m1.rel_path, "Album/Track.flac");
+    let m2 = db
+        .find_file_by_query("/music/album/track.flac")
+        .unwrap()
+        .unwrap();
+    assert_eq!(m2.rel_path, "album/track.flac");
+
+    // Literal backslash in Unix filename is preserved (not turned into '/').
+    let m3 = db
+        .find_file_by_query("/music/A/b\\c.flac")
+        .unwrap()
+        .unwrap();
+    assert_eq!(m3.rel_path, "A/b\\c.flac");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_lookup_resolves_junction_pointing_to_registered_root() {
+    let base = std::env::temp_dir().join(format!("mqd_win_junction_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_root = base.join("real_music");
+    let link_root = base.join("music_junction");
+    std::fs::create_dir_all(real_root.join("Album")).unwrap();
+    let track = real_root.join("Album").join("song.flac");
+    std::fs::write(&track, b"dummy").unwrap();
+
+    // Create an NTFS directory junction via `cmd /c mklink /J` (no admin elevation required).
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            link_root.to_str().unwrap(),
+            real_root.to_str().unwrap(),
+        ])
+        .output();
+    let Ok(out) = status else {
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+
+    let canon_root = std::fs::canonicalize(&real_root).unwrap();
+    let mut db = Database::open_in_memory().unwrap();
+    let root = db
+        .upsert_root(canon_root.to_str().unwrap(), RootRole::Primary, false)
+        .unwrap();
+    db.upsert_track_analysis(
+        root.id,
+        "Album/song.flac",
+        &identity(1),
+        &analysis(10.0),
+        None,
+        None,
+        DETECTOR_VERSION,
+        CURRENT_CODE_CHECKSUM,
+    )
+    .unwrap();
+
+    let via_junction = link_root.join("Album").join("song.flac");
+    let found = db
+        .find_file_by_query(via_junction.to_str().unwrap())
+        .expect("junction lookup should not error")
+        .expect("junction path must resolve to registered root file");
+    assert_eq!(found.rel_path, "Album/song.flac");
+
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "rmdir", link_root.to_str().unwrap()])
+        .output();
+    let _ = std::fs::remove_dir_all(&base);
+}

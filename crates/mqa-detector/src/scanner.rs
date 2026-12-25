@@ -369,6 +369,7 @@ enum WorkerOutcome {
         streaminfo_md5: Option<String>,
         duration_s: Option<f64>,
         tags: Option<Vec<(String, String)>>,
+        vendor_string: Option<Option<String>>,
     },
     /// Full analysis succeeded (with PCM buffer already freed!).
     Analyzed {
@@ -547,6 +548,7 @@ fn process_queued_task(
                                 streaminfo_md5: hdr.streaminfo_md5,
                                 duration_s: dur,
                                 tags: Some(hdr.tags),
+                                vendor_string: Some(hdr.vendor_string),
                             };
                         }
                     }
@@ -563,6 +565,7 @@ fn process_queued_task(
                     streaminfo_md5: None,
                     duration_s: None,
                     tags: None,
+                    vendor_string: None,
                 };
             }
             // M8 + M18 move + retag fast path: STREAMINFO MD5 header match verified against decoded audio
@@ -585,6 +588,7 @@ fn process_queued_task(
                                 streaminfo_md5: hdr.streaminfo_md5,
                                 duration_s: dur,
                                 tags: Some(hdr.tags),
+                                vendor_string: Some(hdr.vendor_string),
                             };
                         }
                     }
@@ -605,6 +609,31 @@ fn process_queued_task(
             identity,
             error_message,
         },
+    }
+}
+
+fn run_queued_task_isolated(
+    task: &QueuedTask,
+    fresh_sha256s: &HashSet<String>,
+    fresh_md5s: &HashSet<String>,
+) -> WorkerOutcome {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+        process_queued_task(task, fresh_sha256s, fresh_md5s)
+    })) {
+        Ok(outcome) => outcome,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            WorkerOutcome::HashError {
+                rel_path: task.rel_path.clone(),
+                error_message: format!("scan worker panicked: {msg}"),
+            }
+        }
     }
 }
 
@@ -997,7 +1026,7 @@ fn run_scan_body(
                     if CANCEL_REQUESTED.load(Ordering::Relaxed) {
                         return;
                     }
-                    let outcome = process_queued_task(task, &sha_ref, &md5_ref);
+                    let outcome = run_queued_task_isolated(task, &sha_ref, &md5_ref);
                     let _ = sender.send(outcome);
                 });
             };
@@ -1098,6 +1127,7 @@ fn run_scan_body(
                     streaminfo_md5,
                     duration_s,
                     tags,
+                    vendor_string,
                 } => {
                     // H1: Never abort the scan or drop pending_batch on a re-key DB error;
                     // log a warning and seamlessly fall back to full analysis.
@@ -1106,13 +1136,16 @@ fn run_scan_body(
                     } else {
                         None
                     };
-                    let rekeyed = match db.try_rekey_moved_or_retagged_file(
+                    let vendor_opt = vendor_string.as_ref().map(|v| v.as_deref());
+                    let rekeyed = match db.try_rekey_moved_or_retagged_file_checked(
                         root_id,
                         &rel_path,
                         &identity,
                         streaminfo_md5.as_deref(),
                         duration_s,
                         tags.as_deref(),
+                        vendor_opt,
+                        Some(&abs_path),
                         DETECTOR_VERSION,
                         CURRENT_CODE_CHECKSUM,
                         present_rel,
@@ -1230,10 +1263,17 @@ fn run_scan_body(
         if write_err.is_some() {
             CANCEL_REQUESTED.store(true, Ordering::SeqCst);
         }
-        let _ = producer.join();
+        let producer_panicked = producer.join().is_err();
 
         if let Some(err) = write_err {
             return Err(err);
+        }
+        if producer_panicked {
+            eprintln!(
+                "warning: scan worker pool panicked; marking scan incomplete and skipping purges"
+            );
+            summary.cancelled = true;
+            summary.errors += 1;
         }
         if CANCEL_REQUESTED.load(Ordering::Relaxed) {
             summary.cancelled = true;
@@ -1277,4 +1317,48 @@ fn run_scan_body(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod worker_panic_tests {
+    use super::*;
+
+    fn isolate_with<F: FnOnce() -> WorkerOutcome>(rel_path: &str, f: F) -> WorkerOutcome {
+        match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+            Ok(o) => o,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                WorkerOutcome::HashError {
+                    rel_path: rel_path.to_string(),
+                    error_message: format!("scan worker panicked: {msg}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_panic_maps_to_hash_error_instead_of_aborting_pool() {
+        let outcome = isolate_with("Album/bad.flac", || {
+            panic!("simulated metadata parser panic");
+        });
+        match outcome {
+            WorkerOutcome::HashError {
+                rel_path,
+                error_message,
+            } => {
+                assert_eq!(rel_path, "Album/bad.flac");
+                assert!(
+                    error_message.contains("simulated metadata parser panic"),
+                    "got: {error_message}"
+                );
+            }
+            _ => panic!("expected WorkerOutcome::HashError on worker panic"),
+        }
+    }
 }

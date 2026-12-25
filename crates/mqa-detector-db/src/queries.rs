@@ -505,7 +505,9 @@ impl Database {
     /// 1. Matches an unmodified moved file by exact `file_sha256`.
     /// 2. Matches a retagged (or retagged + moved) file by unique non-empty `streaminfo_md5` +
     ///    matching duration (`±0.2 s`), refreshing `rel_path`, `size`, `mtime`, `file_sha256`,
-    ///    `head_hash`, and Vorbis `tags` without re-decoding audio.
+    ///    `head_hash`, and Vorbis `tags` without re-decoding audio — EXCEPT when detector-relevant
+    ///    tags, FLAC vendor string, or sibling `.log`/`.cue` provenance changed, in which case
+    ///    `Ok(None)` is returned so the caller falls back to full analysis.
     #[allow(clippy::too_many_arguments)]
     pub fn try_rekey_moved_or_retagged_file(
         &mut self,
@@ -515,6 +517,40 @@ impl Database {
         streaminfo_md5: Option<&str>,
         duration_s: Option<f64>,
         refreshed_tags: Option<&[(String, String)]>,
+        detector_version: u32,
+        code_checksum: &str,
+        present_rel_paths: &HashSet<String>,
+        partial_scan_root: Option<&Path>,
+    ) -> rusqlite::Result<Option<i64>> {
+        self.try_rekey_moved_or_retagged_file_checked(
+            root_id,
+            new_rel_path,
+            identity,
+            streaminfo_md5,
+            duration_s,
+            refreshed_tags,
+            None,
+            None,
+            detector_version,
+            code_checksum,
+            present_rel_paths,
+            partial_scan_root,
+        )
+    }
+
+    /// Extended retag/move fast path that also verifies FLAC `vendor_string` and sibling
+    /// `.log`/`.cue` provenance when moving across directories or retagging.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_rekey_moved_or_retagged_file_checked(
+        &mut self,
+        root_id: i64,
+        new_rel_path: &str,
+        identity: &FileIdentity,
+        streaminfo_md5: Option<&str>,
+        duration_s: Option<f64>,
+        refreshed_tags: Option<&[(String, String)]>,
+        refreshed_vendor: Option<Option<&str>>,
+        new_abs_path: Option<&Path>,
         detector_version: u32,
         code_checksum: &str,
         present_rel_paths: &HashSet<String>,
@@ -559,7 +595,14 @@ impl Database {
                 .collect();
 
             if unreferenced.len() == 1 {
-                let id = unreferenced[0].0;
+                let (id, ref old_rel) = unreferenced[0];
+                if rel_parent_dir(old_rel) != rel_parent_dir(&new_rel) {
+                    if let Some(abs_p) = new_abs_path {
+                        if self.sibling_provenance_changed(id, abs_p)? {
+                            return Ok(None);
+                        }
+                    }
+                }
                 retry_on_busy(|| {
                     let tx = self
                         .conn
@@ -601,17 +644,37 @@ impl Database {
                 };
 
                 // Candidate must either be the SAME rel_path (in-place retag) or no longer present on disk (retag + move).
-                let matching: Vec<i64> = candidates
+                let matching: Vec<(i64, String)> = candidates
                     .into_iter()
                     .filter(|(_, old_rel, old_dur)| {
                         (old_dur - dur).abs() <= 0.2
                             && (*old_rel == new_rel || is_old_rel_absent(old_rel))
                     })
-                    .map(|(id, _, _)| id)
+                    .map(|(id, old_rel, _)| (id, old_rel))
                     .collect();
 
                 if matching.len() == 1 {
-                    let id = matching[0];
+                    let (id, ref old_rel) = matching[0];
+                    // Refuse the retag fast path if any detector-relevant tag, FLAC vendor string,
+                    // or sibling .log/.cue provenance changed so detections & scores stay accurate.
+                    if let Some(new_tags) = refreshed_tags {
+                        let old_tags = self.load_tags(id)?;
+                        if analysis_relevant_tags(&old_tags) != analysis_relevant_tags(new_tags) {
+                            return Ok(None);
+                        }
+                    }
+                    if let Some(new_vendor) = refreshed_vendor {
+                        if self.vendor_string_changed(id, new_vendor)? {
+                            return Ok(None);
+                        }
+                    }
+                    if rel_parent_dir(old_rel) != rel_parent_dir(&new_rel) {
+                        if let Some(abs_p) = new_abs_path {
+                            if self.sibling_provenance_changed(id, abs_p)? {
+                                return Ok(None);
+                            }
+                        }
+                    }
                     retry_on_busy(|| {
                         let tx = self
                             .conn
@@ -652,6 +715,68 @@ impl Database {
         }
 
         Ok(None)
+    }
+
+    fn load_provenance_detail(&self, file_id: i64) -> rusqlite::Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT detail_json FROM detections WHERE file_id = ?1 AND detector = 'encoder_provenance'",
+                params![file_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()))
+    }
+
+    fn vendor_string_changed(
+        &self,
+        file_id: i64,
+        new_vendor: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        let Some(detail) = self.load_provenance_detail(file_id)? else {
+            return Ok(false);
+        };
+        let old_vendor = detail
+            .get("vendor_string")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_norm = new_vendor.map(str::trim).filter(|s| !s.is_empty());
+        Ok(old_vendor != new_norm)
+    }
+
+    fn sibling_provenance_changed(
+        &self,
+        file_id: i64,
+        new_abs_path: &Path,
+    ) -> rusqlite::Result<bool> {
+        let Some(detail) = self.load_provenance_detail(file_id)? else {
+            return Ok(false);
+        };
+        let old_log = detail
+            .get("has_log_file")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let old_cue = detail
+            .get("has_cue_file")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (mut new_log, mut new_cue) = (false, false);
+        if let Some(parent) = new_abs_path.parent() {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for entry in rd.flatten() {
+                    if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+                        if ext.eq_ignore_ascii_case("log") {
+                            new_log = true;
+                        } else if ext.eq_ignore_ascii_case("cue") {
+                            new_cue = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(old_log != new_log || old_cue != new_cue)
     }
 
     /// Store a batch of analyzed/failed files inside a single `BEGIN IMMEDIATE` transaction (H1 + M14).
@@ -1549,16 +1674,29 @@ impl Database {
             return Err("file query cannot be empty".into());
         }
 
-        let q_norm = trimmed.replace('\\', "/");
+        let q_norm = if cfg!(windows) {
+            trimmed.replace('\\', "/")
+        } else {
+            trimmed.to_string()
+        };
         let q_cmp = strip_verbatim_prefix(&q_norm);
         let files = self.list_all_files().map_err(|e| format!("{e}"))?;
         let q_canon = if allow_fs_canonicalize && !is_unc_like_path(trimmed) {
             let roots = self.list_roots().map_err(|e| format!("{e}"))?;
             if query_matches_registered_root(trimmed, &q_norm, &roots) {
-                std::fs::canonicalize(trimmed)
-                    .ok()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-            } else if cfg!(windows) && is_local_drive_path_with_short_segment(&q_norm, &roots) {
+                std::fs::canonicalize(trimmed).ok().map(|p| {
+                    let s = p.to_string_lossy();
+                    if cfg!(windows) {
+                        s.replace('\\', "/")
+                    } else {
+                        s.into_owned()
+                    }
+                })
+            } else if cfg!(windows) && is_local_drive_path_without_parent_dir(&q_norm) {
+                // On Windows, 8.3 short aliases, junctions, `subst` drives, and directory
+                // symlinks may not textually start with the canonicalized root stored by `scan`.
+                // Reject `..` traversal and UNC targets, and require the canonicalized path to
+                // land under a registered root.
                 std::fs::canonicalize(trimmed)
                     .ok()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -1573,7 +1711,7 @@ impl Database {
                 // canonicalized target lands under a registered root.
                 std::fs::canonicalize(trimmed)
                     .ok()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .map(|p| p.to_string_lossy().into_owned())
                     .filter(|c| path_norm_matches_registered_root(strip_verbatim_prefix(c), &roots))
             } else {
                 None
@@ -1582,7 +1720,31 @@ impl Database {
             None
         };
 
-        // 1. Exact path / canonical path / exact rel_path match
+        // 1. Exact path / canonical path / exact rel_path match.
+        //    On Unix, prefer exact case-sensitive match first so case-only-different files
+        //    (e.g. `Album/Track.flac` vs `album/track.flac`) are never spuriously ambiguous;
+        //    fall back to ASCII case-insensitive matching only when no exact match exists.
+        if !cfg!(windows) {
+            let exact_cs: Vec<FileRecord> = files
+                .iter()
+                .filter(|f| {
+                    let full = join_root_rel_posix(&f.root_path, &f.rel_path);
+                    let full_cmp = strip_verbatim_prefix(&full);
+                    full == q_norm
+                        || full_cmp == q_cmp
+                        || q_canon.as_deref().is_some_and(|c| {
+                            let c_cmp = strip_verbatim_prefix(c);
+                            full == c || full_cmp == c_cmp
+                        })
+                        || f.rel_path == q_norm
+                })
+                .cloned()
+                .collect();
+            if !exact_cs.is_empty() {
+                return Ok(exact_cs);
+            }
+        }
+
         let exact: Vec<FileRecord> = files
             .iter()
             .filter(|f| {
@@ -2627,23 +2789,90 @@ fn path_norm_matches_registered_root(path_cmp: &str, roots: &[RootRow]) -> bool 
     })
 }
 
-fn is_local_drive_path_with_short_segment(norm: &str, roots: &[RootRow]) -> bool {
+fn is_local_drive_path_without_parent_dir(norm: &str) -> bool {
     let bytes = norm.as_bytes();
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'/' {
         return false;
     }
-    let q_drive = bytes[0].to_ascii_lowercase();
-    let same_drive = roots.iter().any(|r| {
-        let r_norm = r.path.replace('\\', "/");
-        let r_cmp = strip_verbatim_prefix(&r_norm);
-        let rb = r_cmp.as_bytes();
-        rb.len() >= 3 && rb[0].to_ascii_lowercase() == q_drive && rb[1] == b':' && rb[2] == b'/'
-    });
-    if !same_drive {
-        return false;
-    }
     let rest = &norm[3..];
-    !rest.split('/').any(|s| s == "..") && rest.split('/').any(|s| s.contains('~'))
+    !rest.split('/').any(|s| s == "..")
+}
+
+fn rel_parent_dir(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn is_detector_relevant_tag(key_upper: &str, val_trimmed: &str) -> bool {
+    let key_match = matches!(
+        key_upper,
+        "ENCODER"
+            | "ENCODED_BY"
+            | "ENCODEDBY"
+            | "ENCODING"
+            | "ENCODER_SETTINGS"
+            | "TOOL"
+            | "SOFTWARE"
+            | "WRITING_APPLICATION"
+            | "WRITING_LIBRARY"
+            | "MEDIA"
+            | "SOURCEMEDIA"
+            | "SOURCE"
+            | "COMMENT"
+            | "COMMENTS"
+            | "DESCRIPTION"
+            | "NOTES"
+            | "INFO"
+            | "ORIGINALSAMPLERATE"
+            | "ORIGINAL_SAMPLE_RATE"
+            | "RIPPING_TOOL"
+            | "RIPPER"
+            | "FORMAT"
+            | "CODEC"
+            | "SURROUND"
+            | "ATMOS"
+            | "DOLBY"
+            | "DSD"
+            | "SACD"
+            | "HDCD"
+            | "PRE_EMPHASIS"
+            | "PREEMPHASIS"
+            | "LOG"
+            | "CUE"
+    ) || key_upper.starts_with("MQA")
+        || key_upper.starts_with("ACCURATERIP")
+        || key_upper.starts_with("RIP");
+    if key_match {
+        return true;
+    }
+    let vl = val_trimmed.to_ascii_lowercase();
+    vl.contains("mqa")
+        || vl.contains("dolby surround")
+        || vl.contains("pro logic")
+        || vl.contains("dolby atmos")
+        || vl.contains("spatial audio")
+        || vl.contains("sacd")
+        || vl.contains("dsd")
+        || vl.contains("lame")
+        || vl.contains("lavf")
+        || vl.contains("lossy")
+        || vl.contains("transcode")
+}
+
+fn analysis_relevant_tags(tags: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = tags
+        .iter()
+        .filter_map(|(k, v)| {
+            let ku = k.trim().to_ascii_uppercase();
+            let vt = v.trim();
+            if is_detector_relevant_tag(&ku, vt) {
+                Some((ku, vt.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 fn is_unix_abs_path_without_parent_dir(trimmed: &str) -> bool {
@@ -2671,7 +2900,11 @@ fn query_matches_registered_root(trimmed: &str, q_norm: &str, roots: &[RootRow])
 }
 
 fn join_root_rel_posix(root: &str, rel: &str) -> String {
-    let r = root.replace('\\', "/");
+    let r = if cfg!(windows) {
+        root.replace('\\', "/")
+    } else {
+        root.to_string()
+    };
     let r = r.trim_end_matches('/');
     let p = rel.trim_start_matches('/');
     format!("{r}/{p}")
@@ -2717,7 +2950,7 @@ fn map_file_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RootRole, RootRow, is_local_drive_path_with_short_segment,
+        RootRole, RootRow, is_local_drive_path_without_parent_dir,
         is_unix_abs_path_without_parent_dir, normalize_rel_path_impl,
         path_norm_matches_registered_root,
     };
@@ -2739,33 +2972,26 @@ mod tests {
     }
 
     #[test]
-    fn windows_short_segment_gate_and_root_matching() {
+    fn windows_local_drive_gate_and_root_matching() {
         let roots = vec![RootRow {
             id: 1,
             path: r"\\?\C:\Users\runneradmin\AppData\Local\Temp\primary".to_string(),
             role: RootRole::Primary,
             created_at: String::new(),
         }];
-        assert!(is_local_drive_path_with_short_segment(
+        assert!(is_local_drive_path_without_parent_dir(
             "C:/Users/RUNNER~1/AppData/Local/Temp/primary/AlbumOne/01.flac",
-            &roots
         ));
-        assert!(!is_local_drive_path_with_short_segment(
+        assert!(is_local_drive_path_without_parent_dir(
+            "D:/MusicJunction/AlbumOne/01.flac",
+        ));
+        assert!(!is_local_drive_path_without_parent_dir(
             "//server/share/RUNNER~1/01.flac",
-            &roots
         ));
-        assert!(!is_local_drive_path_with_short_segment(
+        assert!(!is_local_drive_path_without_parent_dir(
             "C:/Users/RUNNER~1/../secret/01.flac",
-            &roots
         ));
-        assert!(!is_local_drive_path_with_short_segment(
-            "D:/Users/RUNNER~1/AppData/Local/Temp/primary/01.flac",
-            &roots
-        ));
-        assert!(!is_local_drive_path_with_short_segment(
-            "C:/Users/other/AppData/Local/Temp/primary/01.flac",
-            &roots
-        ));
+        assert!(!is_local_drive_path_without_parent_dir("AlbumOne/01.flac",));
         assert!(path_norm_matches_registered_root(
             "C:/Users/runneradmin/AppData/Local/Temp/primary/AlbumOne/01.flac",
             &roots

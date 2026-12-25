@@ -423,7 +423,22 @@ fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -
 
     let decoded_frames = reader.decoded_frames();
     let duration_s = (decoded_frames as f64) / (sr.max(1) as f64);
-    let audio_md5 = reader.computed_md5().map(str::to_string);
+    let mut audio_md5 = reader.computed_md5().map(str::to_string);
+    let mut trailing_benign_bytes: Option<u64> = None;
+
+    // For pipe-encoded streams with unknown STREAMINFO `total_samples` (`None`), a sync error
+    // after >= 1 good frame may be caused solely by benign trailing ID3v1/APEv2/zero padding.
+    // Re-verify the exact file minus the detected trailer; only clear `decode_error` if every
+    // preceding frame decodes cleanly to EOF with the identical frame count.
+    if header.total_samples.is_none() && decoded_frames > 0 && decode_error.is_some() {
+        if let Some((trailer_len, verified_md5)) =
+            FlacStreamReader::<BufReader<File>>::verify_benign_trailer_at_path(path, decoded_frames)
+        {
+            decode_error = None;
+            audio_md5 = verified_md5;
+            trailing_benign_bytes = Some(trailer_len);
+        }
+    }
 
     let md5_matches = match (&header.streaminfo_md5, &audio_md5) {
         (Some(expected), Some(actual)) => Some(expected.eq_ignore_ascii_case(actual)),
@@ -433,12 +448,14 @@ fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -
     let truncated = header
         .total_samples
         .is_some_and(|expected| expected > 0 && decoded_frames < expected);
+    let length_unverifiable = header.total_samples.is_none();
 
     let mut metrics = BTreeMap::new();
     let mut detections = Vec::new();
 
     let integrity_bad = decode_error.is_some() || md5_matches == Some(false) || truncated;
-    let integrity_inconclusive = !integrity_bad && header.streaminfo_md5.is_none();
+    let integrity_inconclusive =
+        !integrity_bad && (header.streaminfo_md5.is_none() || length_unverifiable);
     let integrity_verdict = if integrity_bad {
         DetectorVerdict::Positive
     } else if integrity_inconclusive {
@@ -455,6 +472,8 @@ fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -
             "streaminfo_md5_unset": header.streaminfo_md5.is_none(),
             "md5_matches": md5_matches,
             "truncated": truncated,
+            "length_unverifiable": length_unverifiable,
+            "trailing_benign_bytes": trailing_benign_bytes,
             "expected_frames": header.total_samples,
             "decoded_frames": decoded_frames,
         }),

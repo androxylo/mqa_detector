@@ -376,3 +376,80 @@ fn review_real_v2_db_migrates_and_roundtrips_all_rows() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
     let _ = std::fs::remove_dir_all(fresh_path.parent().unwrap());
 }
+
+/// Proposal 13: v3 -> v4 schema migration fixture (v2 plus v2->v3 index changes, before
+/// `files.file_created_at` was added in v4) produces identical schema & indexes to a fresh DB.
+#[test]
+fn migration_v3_fixture_equals_fresh() {
+    let path = temp_db("v3");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA_V2_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_rec_candidate ON recommendations(candidate_file_id);
+             CREATE INDEX IF NOT EXISTS idx_rec_members_file ON recording_members(file_id);
+             DROP INDEX IF EXISTS idx_files_root_rel;
+             PRAGMA application_id = 0x4D514431;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', '3')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO roots (path, role, created_at) VALUES ('/music', 'primary', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files (root_id, rel_path, size, mtime, file_sha256, head_hash, channels, sample_rate, bits_per_sample, total_samples, duration_s, analyzed_at, analyzed_at_epoch, detector_version, code_checksum, status)
+             VALUES (1, 'Album/v3_track.flac', 4096, 1700000000, 'abcd1234', '1234', 2, 44100, 16, 44100, 1.0, '2026-01-01T00:00:00Z', 1700000000, 1, 'old', 'ok')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.schema_outcome,
+        SchemaInitOutcome::MigratedForward {
+            from_version: 3,
+            to_version: DB_SCHEMA_VERSION,
+        }
+    );
+    let files = db.list_all_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].rel_path, "Album/v3_track.flac");
+    assert_eq!(files[0].file_created_at, None);
+    drop(db);
+
+    let fresh_path = temp_db("v3_fresh");
+    drop(Database::open(&fresh_path).unwrap());
+    let mig = Connection::open(&path).unwrap();
+    let fresh = Connection::open(&fresh_path).unwrap();
+    for t in [
+        "meta",
+        "schema_migrations",
+        "roots",
+        "runs",
+        "files",
+        "tags",
+        "metrics",
+        "detections",
+        "fingerprints",
+        "scores",
+        "recordings",
+        "recording_members",
+        "recommendations",
+    ] {
+        assert_eq!(
+            table_info(&mig, t),
+            table_info(&fresh, t),
+            "table {t} differs after v3->v4 migration"
+        );
+    }
+    assert_eq!(index_names(&mig), index_names(&fresh));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let _ = std::fs::remove_dir_all(fresh_path.parent().unwrap());
+}

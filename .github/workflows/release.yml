@@ -15,7 +15,7 @@ permissions:
 jobs:
   publish-crates:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 150
     # crates.io Trusted Publishing (OIDC), no long-lived token secret. Configure EVERY crate on
     # crates.io -> Settings -> Trusted Publishing: repo androxylo/mqa_detector,
     # workflow release.yml, environment crates-io.

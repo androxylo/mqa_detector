@@ -77,6 +77,119 @@ pub fn skip_id3v2_prefix<R: Read + Seek>(reader: &mut R) -> Result<u64, String> 
     Ok(total_skipped)
 }
 
+/// Inspect the end of `path` for benign trailing metadata/padding that is commonly appended to
+/// pipe-encoded (`total_samples == 0`) FLAC streams: 128-byte ID3v1 `TAG`, APEv2 `APETAGEX`
+/// tag (body + footer + optional 32-byte header), and/or trailing `0x00` padding bytes.
+/// Returns candidate total trailer byte lengths (ordered most-likely first).
+pub(crate) fn detect_benign_trailer_candidates(path: &Path) -> Vec<u64> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Vec::new();
+    }
+
+    let mut end = file_len;
+    let mut matched_any = false;
+    let mut stripped_zeroes = false;
+
+    for _ in 0..4 {
+        let prev_end = end;
+
+        // 1. Exact 128-byte ID3v1 tag at `end - 128`.
+        if end >= 128 && file.seek(SeekFrom::Start(end - 128)).is_ok() {
+            let mut hdr = [0u8; 3];
+            if file.read_exact(&mut hdr).is_ok() && &hdr == b"TAG" {
+                end -= 128;
+                matched_any = true;
+                continue;
+            }
+        }
+
+        // 2. Exact 32-byte APEv2 footer (`APETAGEX`) at `end - 32`.
+        if end >= 32 && file.seek(SeekFrom::Start(end - 32)).is_ok() {
+            let mut footer = [0u8; 32];
+            if file.read_exact(&mut footer).is_ok() && &footer[0..8] == b"APETAGEX" {
+                let version = u32::from_le_bytes([footer[8], footer[9], footer[10], footer[11]]);
+                let tag_size = u64::from(u32::from_le_bytes([
+                    footer[12], footer[13], footer[14], footer[15],
+                ]));
+                let flags = u32::from_le_bytes([footer[20], footer[21], footer[22], footer[23]]);
+                if (version == 1000 || version == 2000) && tag_size >= 32 {
+                    let has_header = (flags & (1 << 31)) != 0;
+                    let total_ape = tag_size.saturating_add(if has_header { 32 } else { 0 });
+                    if total_ape <= end {
+                        end -= total_ape;
+                        matched_any = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 3. Trailing zero padding (which may follow an internally zero-padded ID3v1 tag).
+        if end > 0 {
+            let probe_len = end.min(64 * 1024) as usize;
+            let probe_start = end - (probe_len as u64);
+            if file.seek(SeekFrom::Start(probe_start)).is_ok() {
+                let mut buf = vec![0u8; probe_len];
+                if file.read_exact(&mut buf).is_ok() {
+                    let mut zeroes = 0usize;
+                    while zeroes < buf.len() && buf[buf.len() - 1 - zeroes] == 0 {
+                        zeroes += 1;
+                    }
+                    if zeroes > 0 {
+                        let nz_pos = buf.len() - zeroes;
+                        let search_lo = nz_pos.saturating_sub(128);
+                        let mut id3_start = None;
+                        for pos in search_lo..nz_pos {
+                            if pos + 3 <= buf.len()
+                                && &buf[pos..pos + 3] == b"TAG"
+                                && pos + 128 <= buf.len()
+                                && pos + 128 >= nz_pos
+                            {
+                                id3_start = Some(pos);
+                                break;
+                            }
+                        }
+                        if let Some(pos) = id3_start {
+                            end = probe_start + (pos as u64);
+                            matched_any = true;
+                            continue;
+                        }
+                        end -= zeroes as u64;
+                        matched_any = true;
+                        stripped_zeroes = true;
+                    }
+                }
+            }
+        }
+
+        if end == prev_end {
+            break;
+        }
+    }
+
+    if !matched_any || end >= file_len {
+        return Vec::new();
+    }
+    let total = file_len - end;
+    let mut cands = vec![total];
+    if stripped_zeroes {
+        if total > 1 {
+            cands.push(total - 1);
+        }
+        if total > 2 {
+            cands.push(total - 2);
+        }
+    }
+    cands
+}
+
 /// Reader adapter that replays up to 10 probed non-ID3 header bytes before reading from `inner`.
 pub struct PrefixReader<R: Read> {
     prefix: [u8; 10],
@@ -273,6 +386,53 @@ impl<R: Read> FlacStreamReader<R> {
     /// Recomputed RFC 9639 §8.2 audio MD5 (available only after clean EOF with zero errors).
     pub fn computed_md5(&self) -> Option<&str> {
         self.finalized_md5.as_deref()
+    }
+
+    /// Re-open a `total_samples == None` file truncated before a verified benign trailing
+    /// ID3v1 / APEv2 / zero-padding region and confirm it decodes cleanly to EOF with the
+    /// exact same frame count, returning the recomputed MD5 on success.
+    pub(crate) fn verify_benign_trailer_at_path(
+        path: &Path,
+        expected_decoded_frames: u64,
+    ) -> Option<(u64, Option<String>)> {
+        let candidates = detect_benign_trailer_candidates(path);
+        if candidates.is_empty() {
+            return None;
+        }
+        let file_len = File::open(path).ok()?.metadata().ok()?.len();
+        for trailer_len in candidates {
+            if trailer_len == 0 || trailer_len >= file_len {
+                continue;
+            }
+            let body_len = file_len - trailer_len;
+            let Ok(file) = File::open(path) else {
+                return None;
+            };
+            let limited = file.take(body_len);
+            let Ok(prefixed) =
+                skip_id3v2_prefix_streaming(BufReader::with_capacity(64 * 1024, limited))
+            else {
+                continue;
+            };
+            let Ok(mut reader) = FlacStreamReader::from_reader(prefixed) else {
+                continue;
+            };
+            let mut ok = true;
+            loop {
+                match reader.next_frame() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && reader.decoded_frames() == expected_decoded_frames {
+                return Some((trailer_len, reader.computed_md5().map(str::to_string)));
+            }
+        }
+        None
     }
 
     fn decode_subframe_i64(sf: &SubframeWidth, out: &mut Vec<i64>) {

@@ -312,24 +312,37 @@ fn collect_candidate_targets(path: &Path) -> Vec<PathBuf> {
     targets
 }
 
-fn ensure_db_outside_roots(db: &Database, db_path: &Path) -> Result<(), String> {
-    let roots = db
-        .list_roots()
-        .map_err(|e| format!("failed to query roots: {e}"))?;
+fn check_db_path_outside_root_list(root_paths: &[String], db_path: &Path) -> Result<(), String> {
     let targets = collect_candidate_targets(db_path);
-    for root in &roots {
-        let root_path = Path::new(&root.path);
+    for root in root_paths {
+        let root_path = Path::new(root);
         for target in &targets {
             if is_path_inside(target, root_path) {
                 return Err(format!(
                     "refusing to write to database '{}' located inside registered music root '{}' (music folders must stay strictly read-only)",
                     db_path.display(),
-                    root.path
+                    root
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// Strictly read-only preflight check before `Database::open` / `open_existing` so an existing
+/// DB sitting inside a registered music root is refused BEFORE WAL activation or migrations write
+/// anything into the music folder.
+fn preflight_ensure_db_outside_roots(db_path: &Path) -> Result<(), String> {
+    let root_paths = Database::list_root_paths_readonly(db_path)?;
+    check_db_path_outside_root_list(&root_paths, db_path)
+}
+
+fn ensure_db_outside_roots(db: &Database, db_path: &Path) -> Result<(), String> {
+    let roots = db
+        .list_roots()
+        .map_err(|e| format!("failed to query roots: {e}"))?;
+    let root_paths: Vec<String> = roots.into_iter().map(|r| r.path).collect();
+    check_db_path_outside_root_list(&root_paths, db_path)
 }
 
 fn validate_report_out_path(db: &Database, db_path: &Path, out_path: &Path) -> Result<(), String> {
@@ -439,48 +452,58 @@ fn write_report_atomically(out_path: &Path, contents: &[u8], force: bool) -> Res
         ));
     }
 
+    finalize_report_file(&tmp_path, out_path, force, |src, dst| {
+        fs::hard_link(src, dst)
+    })
+}
+
+fn finalize_report_file<F>(
+    tmp_path: &Path,
+    out_path: &Path,
+    force: bool,
+    hard_link_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     if force {
-        if let Err(e) = fs::rename(&tmp_path, out_path) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(e) = fs::rename(tmp_path, out_path) {
+            let _ = fs::remove_file(tmp_path);
             return Err(format!(
                 "failed to replace report '{}': {e}",
                 out_path.display()
             ));
         }
     } else {
-        match fs::hard_link(&tmp_path, out_path) {
+        match hard_link_fn(tmp_path, out_path) {
             Ok(()) => {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(tmp_path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(tmp_path);
                 return Err(format!(
                     "refusing to overwrite existing file '{}' (pass --force to overwrite)",
                     out_path.display()
                 ));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            Err(_) => {
+                // FAT32/exFAT and many SMB shares reject hard_link with PermissionDenied (EPERM),
+                // Unsupported, or OS-specific errors. Re-check target existence and fall back to
+                // rename so `--out` still works without requiring `--force`.
                 if out_path.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fs::remove_file(tmp_path);
                     return Err(format!(
                         "refusing to overwrite existing file '{}' (pass --force to overwrite)",
                         out_path.display()
                     ));
                 }
-                if let Err(re) = fs::rename(&tmp_path, out_path) {
-                    let _ = fs::remove_file(&tmp_path);
+                if let Err(re) = fs::rename(tmp_path, out_path) {
+                    let _ = fs::remove_file(tmp_path);
                     return Err(format!(
                         "failed to finalize report '{}': {re}",
                         out_path.display()
                     ));
                 }
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "failed to finalize report '{}': {e}",
-                    out_path.display()
-                ));
             }
         }
     }
@@ -789,6 +812,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                     ));
                 }
             }
+            preflight_ensure_db_outside_roots(db_path)?;
             let mut db = Database::open(db_path)?;
             ensure_db_outside_roots(&db, db_path)?;
             let role_enum = RootRole::parse(&role)?;
@@ -900,6 +924,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                 None => None,
             };
 
+            preflight_ensure_db_outside_roots(db_path)?;
             let mut db = Database::open_existing(db_path)?;
             ensure_db_outside_roots(&db, db_path)?;
             // H6: Bare `purge` defaults to `--stale-code` ONLY (keep `--missing` opt-in).
@@ -968,6 +993,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
         }
 
         Commands::Rank { weights } => {
+            preflight_ensure_db_outside_roots(db_path)?;
             let mut db = Database::open_existing(db_path)?;
             ensure_db_outside_roots(&db, db_path)?;
             let w: ScoringWeights = if let Some(w_path) = weights {
@@ -1034,6 +1060,7 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                     "--margin must be a finite non-negative number (got {margin})"
                 ));
             }
+            preflight_ensure_db_outside_roots(db_path)?;
             let mut db = Database::open_existing(db_path)?;
             ensure_db_outside_roots(&db, db_path)?;
             // Ensure all files have up-to-date scores under the active persisted weights (M5).
@@ -1126,4 +1153,60 @@ fn parse_duration_secs(raw: &str) -> Result<i64, String> {
         return Err(format!("duration must be non-negative, got '{raw}'"));
     }
     Ok(n.saturating_mul(mult))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_report_file_falls_back_to_rename_on_non_exists_hard_link_error() {
+        let dir =
+            std::env::temp_dir().join(format!("mqd_finalize_report_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. PermissionDenied (e.g. Linux vfat/exFAT EPERM) falls back to rename when target absent.
+        let tmp1 = dir.join("tmp1.html");
+        let out1 = dir.join("out1.html");
+        fs::write(&tmp1, b"report-1").unwrap();
+        finalize_report_file(&tmp1, &out1, false, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EPERM on vfat",
+            ))
+        })
+        .expect("PermissionDenied hard_link should fall back to rename");
+        assert_eq!(fs::read(&out1).unwrap(), b"report-1");
+        assert!(!tmp1.exists());
+
+        // 2. PermissionDenied still refuses to overwrite if target already exists!
+        let tmp2 = dir.join("tmp2.html");
+        fs::write(&tmp2, b"report-2").unwrap();
+        let err = finalize_report_file(&tmp2, &out1, false, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EPERM on vfat",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "got: {err}");
+        assert_eq!(fs::read(&out1).unwrap(), b"report-1");
+        assert!(!tmp2.exists());
+
+        // 3. AlreadyExists fails immediately without overwriting.
+        let tmp3 = dir.join("tmp3.html");
+        fs::write(&tmp3, b"report-3").unwrap();
+        let err3 = finalize_report_file(&tmp3, &out1, false, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exists",
+            ))
+        })
+        .unwrap_err();
+        assert!(err3.contains("refusing to overwrite"), "got: {err3}");
+        assert!(!tmp3.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

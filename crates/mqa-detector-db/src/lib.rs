@@ -166,6 +166,55 @@ impl Database {
         Connection::open_with_flags(&uri, flags)
     }
 
+    /// Read registered root paths from an existing SQLite DB strictly read-only without
+    /// switching journal modes, creating `-wal`/`-shm` sidecars, or running schema migrations.
+    /// Returns `Ok(Vec::new())` if the DB does not exist yet or has no `roots` table.
+    pub fn list_root_paths_readonly(path: &Path) -> Result<Vec<String>, String> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let wal_path = append_path_suffix(path, "-wal");
+        let has_nonempty_wal = fs::metadata(&wal_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let conn = if !has_nonempty_wal {
+            // Immutable read-only mode avoids creating -wal/-shm sidecars inside a music root
+            // when checking an existing DB before any read-write open or migration.
+            Self::open_readonly_immutable_conn(path)
+                .or_else(|_| {
+                    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                    Connection::open_with_flags(path, flags)
+                })
+                .map_err(|e| format!("failed to inspect SQLite DB '{}': {e}", path.display()))?
+        } else {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(path, flags)
+                .map_err(|e| format!("failed to inspect SQLite DB '{}': {e}", path.display()))?
+        };
+        let _ = conn.execute_batch("PRAGMA query_only = ON;");
+        let has_roots: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='roots' LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| format!("failed to inspect roots table in '{}': {e}", path.display()))?
+            .unwrap_or(false);
+        if !has_roots {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare("SELECT path FROM roots")
+            .map_err(|e| format!("failed to query roots in '{}': {e}", path.display()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("failed to read roots in '{}': {e}", path.display()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("failed to collect roots in '{}': {e}", path.display()))?;
+        Ok(rows)
+    }
+
     /// Open an in-memory SQLite database (useful for tests).
     pub fn open_in_memory() -> Result<Self, String> {
         let mut conn = Connection::open_in_memory()
