@@ -1674,7 +1674,7 @@ impl Database {
             return Err("file query cannot be empty".into());
         }
 
-        let q_norm = if cfg!(windows) {
+        let q_norm = if cfg!(windows) || is_windows_style_path(trimmed) {
             trimmed.replace('\\', "/")
         } else {
             trimmed.to_string()
@@ -2899,8 +2899,16 @@ fn query_matches_registered_root(trimmed: &str, q_norm: &str, roots: &[RootRow])
     path_norm_matches_registered_root(q_cmp, roots)
 }
 
+fn is_windows_style_path(s: &str) -> bool {
+    if s.starts_with(r"\\") {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+}
+
 fn join_root_rel_posix(root: &str, rel: &str) -> String {
-    let r = if cfg!(windows) {
+    let r = if cfg!(windows) || is_windows_style_path(root) {
         root.replace('\\', "/")
     } else {
         root.to_string()
