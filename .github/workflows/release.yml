@@ -796,10 +796,10 @@ jobs:
           ZIP_HASH: ${{ steps.h.outputs.zip }}
         run: |
           f=bucket/bucket/mqa-detector.json
-          jq --arg v "$VER" --arg h "$ZIP_HASH" '
+          jq --indent 4 --arg v "$VER" --arg h "$ZIP_HASH" '
             .version = $v
             | .architecture."64bit".url = "https://github.com/androxylo/mqa_detector/releases/download/v\($v)/mqa-detector-v\($v)-win-x64.zip"
-            | .architecture."64bit".hash = $h' "$f" > "$f.tmp"
+            | .architecture."64bit".hash = $h' "$f" | awk '{printf "%s\r\n", $0}' > "$f.tmp"
           mv "$f.tmp" "$f"
           cd bucket
           git config user.name "github-actions[bot]"

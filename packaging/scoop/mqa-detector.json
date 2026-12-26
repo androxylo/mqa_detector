@@ -22,7 +22,7 @@
     }
   },
   "notes": [
-    "Run 'mqa-detector scan <folder>' first, then 'mqa-detector doctor' or 'mqa-detector mcp config --client claude-desktop'.",
+    "Run 'mqa-detector scan <folder>' first, then 'mqa-detector status' or 'mqa-detector --help'.",
     "In GUI MCP clients, always use the stable absolute path: $dir\\mqa-detector.exe"
   ]
 }

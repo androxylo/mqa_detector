@@ -48,7 +48,7 @@ When detector code changes, `code_checksum` changes automatically on rebuild:
 | **Build from source** | `cargo install mqa-detector --locked` (Rust 1.88+ and a C compiler) | Available |
 | **mise** | `mise use -g ubi:androxylo/mqa_detector` | Available |
 | **winget** | `winget install --id androxylo.MQADetector -e` | Coming soon |
-| **Scoop** | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`; `scoop install androxylo/mqa-detector` | Coming soon |
+| **Scoop** | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`; `scoop install androxylo/mqa-detector` | Available |
 | **Homebrew tap** | `brew install androxylo/tap/mqa-detector` | Coming soon |
 
 ### Windows & macOS warnings (unsigned)
