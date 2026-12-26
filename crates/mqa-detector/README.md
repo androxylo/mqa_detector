@@ -47,26 +47,28 @@ mqa-detector report --only flagged --format html --out report.html
 mqa-detector explain "01_track.flac"      # every metric and detection for one track
 ```
 
-Other commands: `stats`, `trends`, `compare`, `purge`, `mcp`. Use `--db <path>` (any command) to choose the database. Default location: `%APPDATA%\mqa_detector\library.db` on Windows; on macOS/Linux `$XDG_DATA_HOME/mqa_detector/library.db`, falling back to `$HOME/.local/share/mqa_detector/library.db`.
+Other commands: `stats`, `trends`, `compare`, `purge`, `doctor`, `licenses`, `mcp` (`config` / `install`). Use `--db <path>` (any command) to choose the database. Default location: `%LOCALAPPDATA%\mqa_detector\library.db` on Windows (falling back to an existing legacy `%APPDATA%\mqa_detector\library.db`); on macOS/Linux `$XDG_DATA_HOME/mqa_detector/library.db` when absolute, else `$HOME/.local/share/mqa_detector/library.db`.
 
 ## AI agent fast track
 
-Run a `scan` first, then register the server:
+mcp-name: io.github.androxylo/mqa-detector
+
+Run a `scan` first, then register the server using **absolute paths** to both the executable and `--db` (GUI clients do not inherit your shell `PATH`). Run `mqa-detector mcp config --client claude-desktop` to generate the exact snippet, or `mqa-detector mcp install --client claude-desktop` to register automatically:
 
 ```sh
-claude mcp add mqa-detector -- mqa-detector mcp
+claude mcp add mqa-detector -- "/full/path/to/mqa-detector" mcp --db "/full/path/to/library.db"
 ```
 
 `mcpServers` clients (Claude Desktop, Cursor, ...):
 
 ```json
-{ "mcpServers": { "mqa-detector": { "command": "mqa-detector", "args": ["mcp"] } } }
+{ "mcpServers": { "mqa-detector": { "command": "C:\\Tools\\mqa-detector.exe", "args": ["mcp", "--db", "C:\\Users\\you\\AppData\\Local\\mqa_detector\\library.db"] } } }
 ```
 
 VS Code, `.vscode/mcp.json`:
 
 ```json
-{ "servers": { "mqa-detector": { "type": "stdio", "command": "mqa-detector", "args": ["mcp"] } } }
+{ "servers": { "mqa-detector": { "type": "stdio", "command": "C:\\Tools\\mqa-detector.exe", "args": ["mcp", "--db", "C:\\Users\\you\\AppData\\Local\\mqa_detector\\library.db"] } } }
 ```
 
 Add `"--db", "/path/to/library.db"` to `args` for a custom database. Tools (all read-only, paginated with `limit`/`cursor`): `status`, `stats`, `search_tracks`, `explain_track`, `list_flagged`, `list_recommendations`. Tool responses contain your library paths, so use it with trusted local clients only. Without MCP, scripts and agents can use `mqa-detector report --format json` (or `--json` on `status`, `stats`, `explain`).
@@ -80,6 +82,10 @@ Independent of the other tools below (no shared crates): [audiophile-player](htt
 - [Full README](https://github.com/androxylo/mqa_detector#readme)
 - [Defect and metric glossary](https://github.com/androxylo/mqa_detector/blob/main/docs/GLOSSARY.md)
 - Forum: [diyAudio — author's support thread (shared with roomfir)](https://www.diyaudio.com/community/threads/roomfir-open-source-crossover-and-convolution-filter-mcp-ai-companion.446986/)
+
+## Trademarks
+
+Third-party names (including MQA, AccurateRip, HDCD, DTS, and Dolby) are trademarks of their respective owners, used only to describe format detection or compatibility; not affiliated or endorsed.
 
 ## License
 

@@ -11,8 +11,8 @@ No audio-engineering domain knowledge is required to read `mqa-detector` reports
 | Detector ID | Full Name | Plain-English Meaning |
 |---|---|---|
 | `integrity_error` | **File Integrity Error** | The Free Lossless Audio Codec (FLAC) file is corrupt, truncated, or unreadable, or the decoded audio fails its embedded Message-Digest 5 (MD5) checksum. |
-| `dts_bitstream` | **Digital Theater Systems (DTS) Bitstream in Stereo Audio** | Compressed multi-channel Digital Theater Systems surround data disguised inside a normal stereo Pulse-Code Modulation (PCM) track; plays as loud static noise on standard players without a surround decoder. |
-| `iec61937_bitstream` | **International Electrotechnical Commission (IEC) 61937 Compressed Bitstream** | Compressed home-theater surround audio (such as Dolby Digital Audio Coding 3 [AC-3] or Enhanced AC-3) wrapped in a Sony/Philips Digital Interface (S/PDIF) packet stream inside a stereo file; plays as loud static noise on standard players. |
+| `dts_bitstream` | **Digital Theater Systems (DTS) Bitstream in Stereo Audio** | Compressed multi-channel Digital Theater Systems (trademark of its owner) surround data disguised inside a normal stereo Pulse-Code Modulation (PCM) track; plays as loud static noise on standard players without a surround decoder. |
+| `iec61937_bitstream` | **International Electrotechnical Commission (IEC) 61937 Compressed Bitstream** | Compressed home-theater surround audio (such as Dolby Digital [trademark of its owner] Audio Coding 3 [AC-3] or Enhanced AC-3) wrapped in a Sony/Philips Digital Interface (S/PDIF) packet stream inside a stereo file; plays as loud static noise on standard players. |
 | `polarity_inverted` | **Polarity-Inverted Channel (Out of Phase)** | One stereo channel (left or right) is flipped upside-down relative to the other, causing a hollow sound and severe bass cancellation. |
 | `silent_channel` | **Silent Stereo Channel** | One stereo channel (left or right) is completely silent or dead while the other plays normally. |
 | `lossy_origin` *(hard gate: `confirmed_lossy`)* | **Lossy Compression Origin (Transcoded from Lossy Audio)** | Audio that was previously compressed with a lossy format such as Moving Picture Experts Group Audio Layer III (MP3) or Advanced Audio Coding (AAC) and later re-saved as lossless, leaving a sharp high-frequency cutoff, per-frame Modified Discrete Cosine Transform (MDCT) high-frequency dropouts, offset-aligned MP3 (576-sample) / AAC (1024-sample) quantization sparsity, or Scalefactor Band 21 (above 16 kilohertz) toggling. |
@@ -21,11 +21,11 @@ No audio-engineering domain knowledge is required to read `mqa-detector` reports
 
 | Detector ID | Full Name | Plain-English Meaning |
 |---|---|---|
-| `mqa_signal` | **Master Quality Authenticated (MQA) Encoded Signal** | Proprietary lossy audio folding embedded inside the lowest bits of a lossless file; alters the original audio and requires licensed decoding hardware or software to unfold. |
+| `mqa_signal` | **Master Quality Authenticated (MQA) Encoded Signal** | Proprietary lossy audio folding (MQA is a trademark of its owner) embedded inside the lowest bits of a lossless file; alters the original audio and requires licensed decoding hardware or software to unfold. |
 | `mqa_tag` | **Master Quality Authenticated (MQA) Metadata Tag** | File metadata labels the track as Master Quality Authenticated (sometimes leftover tags even when no encoded signal is present). |
 | `fake_hires` | **Fake High-Resolution Audio** | High sample-rate file (for example 88.2, 96, or 192 kilohertz) that contains no real musical energy above standard Compact Disc (CD) frequency limits (22.05 kilohertz), indicating an upsampled standard-resolution source. |
 | `fake_24bit` | **Fake 24-Bit Audio (Zero-Padded 16-Bit)** | Audio stored in a 24-bit container where the lowest 8 bits are always zero, carrying only 16-bit Compact Disc (CD) precision while wasting storage space. |
-| `hdcd` | **High Definition Compatible Digital (HDCD) Encoding** | Proprietary 20-bit encoding hidden inside a 16-bit Compact Disc (CD) audio stream; without a compatible decoder, playback can be quieter or clip loud peaks (Peak Extend). |
+| `hdcd` | **High Definition Compatible Digital (HDCD) Encoding** | Proprietary 20-bit encoding (HDCD is a trademark of its owner) hidden inside a 16-bit Compact Disc (CD) audio stream; without a compatible decoder, playback can be quieter or clip loud peaks (Peak Extend). |
 | `dsd_ultrasonic` | **Direct Stream Digital (DSD) Ultrasonic Quantization Noise** | Elevated ultrasonic noise above 36 to 45 kilohertz typical of transfers from Direct Stream Digital (Super Audio Compact Disc [SACD]) masters or certain Analog-to-Digital Converters (ADCs). Reported for information only (no score penalty). |
 
 ### 3. Dynamics & Loudness Defects (Up to 30 Points)
@@ -45,7 +45,7 @@ No audio-engineering domain knowledge is required to read `mqa-detector` reports
 | `dc_offset` | **Direct Current (DC) Offset** | Constant positive or negative shift in the audio waveform away from zero center, wasting loudness headroom and risking audible clicks or pops at track boundaries. |
 | `audio_glitch` | **Digital Dropouts, Stuck Compact Disc Sectors & Glitches** | Mid-track exact-zero digital silence dropouts (2–500 milliseconds), consecutive identical non-silent 588-sample Compact Disc Digital Audio (CD-DA) read sectors, or sharp single-sample impulsive clicks/spikes. |
 | `encoder_provenance` | **Encoder Vendor String & Ripping Provenance** *(informational, no penalty)* | Records the Vorbis comment encoder vendor string (reference libFLAC, FFmpeg Lavf, X Lossless Decoder [XLD], dBpoweramp, CUETools), provenance tags, and sibling `.cue` / `.log` extraction logs (Exact Audio Copy [EAC], XLD, CUETools, Whipper, dBpoweramp). |
-| `accuraterip` | **AccurateRip & CUETools Database (CTDB) Compact Disc Verification** | Computes offline AccurateRip version 1 and version 2 Cyclic Redundancy Check (CRC) checksums for Compact Disc Digital Audio (44.1 kHz, 16-bit, 2-channel) tracks and derives disc IDs from embedded cue sheets; flags audio that contradicts its own recorded AccurateRip checksum tag. |
+| `accuraterip` | **AccurateRip & CUETools Database (CTDB) Compact Disc Verification** | Computes offline AccurateRip (trademark of its owner) version 1 and version 2 Cyclic Redundancy Check (CRC) checksums for Compact Disc Digital Audio (44.1 kHz, 16-bit, 2-channel) tracks and derives disc IDs from embedded cue sheets; flags audio that contradicts its own recorded AccurateRip checksum tag. |
 
 ### 5. Channel & Stereo Image Defects (Up to 15 Points)
 

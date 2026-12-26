@@ -149,6 +149,8 @@ mqa-detector mcp [--db /path/to/library.db]
 
 ## Model Context Protocol (MCP) Server (`mqa-detector mcp`)
 
+mcp-name: io.github.androxylo/mqa-detector
+
 Always use the **full absolute path** to both the executable and `--db` (GUI clients such as Claude Desktop do not inherit your shell `PATH`). Run `mqa-detector mcp config --client claude-desktop` to print the exact snippet, or `mqa-detector mcp install --client claude-desktop` to register automatically (atomic write + `.bak`).
 
 Claude Code:

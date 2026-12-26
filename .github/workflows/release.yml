@@ -618,6 +618,10 @@ jobs:
             dist/mqa-detector-macos-universal.tar.gz
             dist/mqa-detector-${{ needs.test.outputs.tag }}-linux-x64.tar.gz
             dist/mqa-detector-linux-x64.tar.gz
+            dist/mqa-detector-${{ needs.test.outputs.tag }}-x86_64-unknown-linux-musl.tar.gz
+            dist/mqa-detector-${{ needs.test.outputs.tag }}-linux-arm64.tar.gz
+            dist/mqa-detector-linux-arm64.tar.gz
+            dist/mqa-detector-${{ needs.test.outputs.tag }}-aarch64-unknown-linux-musl.tar.gz
 
       - name: Create or update GitHub Release
         env:
@@ -638,6 +642,10 @@ jobs:
           mac_latest="mqa-detector-macos-universal.tar.gz"
           lin_tar="mqa-detector-${tag}-linux-x64.tar.gz"
           lin_latest="mqa-detector-linux-x64.tar.gz"
+          lin_triple="mqa-detector-${tag}-x86_64-unknown-linux-musl.tar.gz"
+          arm_tar="mqa-detector-${tag}-linux-arm64.tar.gz"
+          arm_latest="mqa-detector-linux-arm64.tar.gz"
+          arm_triple="mqa-detector-${tag}-aarch64-unknown-linux-musl.tar.gz"
 
           assets=(
             "dist/${win_zip}"
@@ -652,6 +660,14 @@ jobs:
             "dist/${lin_tar}.sha256"
             "dist/${lin_latest}"
             "dist/${lin_latest}.sha256"
+            "dist/${lin_triple}"
+            "dist/${lin_triple}.sha256"
+            "dist/${arm_tar}"
+            "dist/${arm_tar}.sha256"
+            "dist/${arm_latest}"
+            "dist/${arm_latest}.sha256"
+            "dist/${arm_triple}"
+            "dist/${arm_triple}.sha256"
             "dist/SHA256SUMS"
           )
 
@@ -663,9 +679,10 @@ jobs:
           |---|---|---|
           | **Windows x64** | [${win_zip}](https://github.com/${REPO}/releases/download/${tag}/${win_zip}) | Unzip and run \`mqa-detector.exe\`. Static CRT (\`+crt-static\`): no VC++ Redistributable or Rust required. |
           | **macOS (Apple Silicon + Intel)** | [${mac_tar}](https://github.com/${REPO}/releases/download/${tag}/${mac_tar}) | Universal2 binary (\`arm64\` + \`x86_64\`). Unsigned: if Gatekeeper blocks it, run \`xattr -d com.apple.quarantine ./mqa-detector\`. |
-          | **Linux x64** | [${lin_tar}](https://github.com/${REPO}/releases/download/${tag}/${lin_tar}) | Static \`musl\` binary (no glibc version requirement). |
+          | **Linux x64** | [${lin_tar}](https://github.com/${REPO}/releases/download/${tag}/${lin_tar}) | Static \`musl\` binary (no glibc version requirement). Triple copy: \`${lin_triple}\`. |
+          | **Linux arm64** | [${arm_tar}](https://github.com/${REPO}/releases/download/${tag}/${arm_tar}) | Static \`musl\` binary for ARM64 NAS / Raspberry Pi / servers. Triple copy: \`${arm_triple}\`. |
 
-          Version-less copies (\`${win_latest}\`, \`${mac_latest}\`, \`${lin_latest}\`) are identical bytes for stable \`releases/latest/download/\` links. Windows binaries are unsigned (SmartScreen may show "Windows protected your PC" — click **More info → Run anyway**). All archives include \`SHA256SUMS\` and GitHub Build Provenance attestations.
+          Version-less copies (\`${win_latest}\`, \`${mac_latest}\`, \`${lin_latest}\`, \`${arm_latest}\`) are identical bytes for stable \`releases/latest/download/\` links. Windows binaries are unsigned (SmartScreen may show "Windows protected your PC" — click **More info → Run anyway**). All archives include \`SHA256SUMS\` and GitHub Build Provenance attestations.
 
           ### Highlights
           - Read-only FLAC library scanner with 27 detectors (MQA, DTS/IEC 61937 surround bitstreams, lossy origin, fake hi-res/24-bit, dynamic range, defects, polarity, clipping, AccurateRip, HDCD) and 0–100 (A–F) scoring.
