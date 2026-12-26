@@ -250,7 +250,7 @@ jobs:
   build-macos:
     name: Build macOS universal2 (arm64 + x86_64)
     needs: test
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 30
     permissions:
       contents: read

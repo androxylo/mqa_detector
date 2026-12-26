@@ -1,11 +1,11 @@
 {
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Read-only FLAC library scanner detecting MQA encoding, bitstreams, dynamic range, and audio quality defects (CLI + read-only MCP server).",
   "homepage": "https://github.com/androxylo/mqa_detector",
   "license": "GPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/androxylo/mqa_detector/releases/download/v0.1.3/mqa-detector-v0.1.3-win-x64.zip",
+      "url": "https://github.com/androxylo/mqa_detector/releases/download/v0.1.4/mqa-detector-v0.1.4-win-x64.zip",
       "hash": "REPLACE_WITH_SHA256_FROM_SHA256SUMS"
     }
   },
