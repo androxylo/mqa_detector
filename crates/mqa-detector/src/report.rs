@@ -512,6 +512,7 @@ mod review_tests {
             let ident = FileIdentity {
                 size: i as u64,
                 mtime: 0,
+                mtime_subsec_ns: 0,
                 created_at: None,
                 file_sha256: format!("{i:064x}"),
                 head_hash: "0".repeat(32),
@@ -550,6 +551,7 @@ mod review_tests {
         let ident = FileIdentity {
             size: 99,
             mtime: 0,
+            mtime_subsec_ns: 0,
             created_at: None,
             file_sha256: "f".repeat(64),
             head_hash: "0".repeat(32),

@@ -173,7 +173,7 @@ pub enum BatchWriteItem {
     Analyzed {
         rel_path: String,
         identity: FileIdentity,
-        analysis: TrackAnalysis,
+        analysis: Box<TrackAnalysis>,
         fingerprint: Option<(String, Vec<u8>)>,
         score: Option<(u32, String, ScoreResult)>,
     },
@@ -183,6 +183,25 @@ pub enum BatchWriteItem {
         error_message: String,
         score: Option<(u32, String, ScoreResult)>,
     },
+}
+
+fn format_file_extra_json(mtime_subsec_ns: u32) -> String {
+    if mtime_subsec_ns == 0 || mtime_subsec_ns >= 1_000_000_000 {
+        "{}".to_string()
+    } else {
+        format!("{{\"mtime_subsec_ns\":{mtime_subsec_ns}}}")
+    }
+}
+
+fn parse_mtime_subsec_ns(extra_json: &str) -> u32 {
+    if extra_json.is_empty() || extra_json == "{}" {
+        return 0;
+    }
+    serde_json::from_str::<serde_json::Value>(extra_json)
+        .ok()
+        .and_then(|v| v.get("mtime_subsec_ns").and_then(|x| x.as_u64()))
+        .and_then(|ns| (ns < 1_000_000_000).then_some(ns as u32))
+        .unwrap_or(0)
 }
 
 /// Structured comparison output written atomically in a single transaction.
@@ -323,13 +342,12 @@ impl Database {
             .optional()
             .ok()
             .flatten();
-        if let Some(json) = raw {
-            if let Ok(w) = serde_json::from_str::<ScoringWeights>(&json) {
-                if w.validate().is_ok() {
-                    let h = w.weights_hash();
-                    return (w, h);
-                }
-            }
+        if let Some(json) = raw
+            && let Ok(w) = serde_json::from_str::<ScoringWeights>(&json)
+            && w.validate().is_ok()
+        {
+            let h = w.weights_hash();
+            return (w, h);
         }
         let w = ScoringWeights::default();
         let h = w.weights_hash();
@@ -391,11 +409,36 @@ impl Database {
         detector_version: u32,
         code_checksum: &str,
     ) -> rusqlite::Result<FileFreshness> {
+        self.check_file_freshness_ns(
+            root_id,
+            rel_path,
+            disk_size,
+            disk_mtime,
+            0,
+            detector_version,
+            code_checksum,
+        )
+    }
+
+    /// Check freshness using sub-second `mtime_subsec_ns` when both stored and disk timestamps
+    /// carry non-zero nanosecond precision; falls back to `±MTIME_TOLERANCE_SECS` otherwise (N8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_file_freshness_ns(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+        disk_size: u64,
+        disk_mtime: i64,
+        disk_mtime_subsec_ns: u32,
+        detector_version: u32,
+        code_checksum: &str,
+    ) -> rusqlite::Result<FileFreshness> {
         let rel = normalize_rel_path(rel_path);
-        let row: Option<(i64, i64, i64, String, u32, String, String)> = self
+        type FreshnessRow = (i64, i64, i64, String, u32, String, String, String);
+        let row: Option<FreshnessRow> = self
             .conn
             .query_row(
-                "SELECT id, size, mtime, file_sha256, detector_version, code_checksum, status
+                "SELECT id, size, mtime, file_sha256, detector_version, code_checksum, status, extra_json
                  FROM files WHERE root_id = ?1 AND rel_path = ?2",
                 params![root_id, rel],
                 |r| {
@@ -407,13 +450,22 @@ impl Database {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((id, stored_size, stored_mtime, stored_sha, stored_ver, stored_code, status)) =
-            row
+        let Some((
+            id,
+            stored_size,
+            stored_mtime,
+            stored_sha,
+            stored_ver,
+            stored_code,
+            status,
+            extra_json,
+        )) = row
         else {
             return Ok(FileFreshness::StaleOrMissing);
         };
@@ -422,9 +474,14 @@ impl Database {
             return Ok(FileFreshness::StaleOrMissing);
         }
 
-        if stored_size as u64 == disk_size
-            && (stored_mtime - disk_mtime).abs() <= MTIME_TOLERANCE_SECS
-        {
+        let stored_subsec_ns = parse_mtime_subsec_ns(&extra_json);
+        let mtime_matches = if stored_subsec_ns > 0 && disk_mtime_subsec_ns > 0 {
+            stored_mtime == disk_mtime && stored_subsec_ns == disk_mtime_subsec_ns
+        } else {
+            (stored_mtime - disk_mtime).abs() <= MTIME_TOLERANCE_SECS
+        };
+
+        if stored_size as u64 == disk_size && mtime_matches {
             Ok(FileFreshness::UpToDate {
                 file_id: id,
                 file_sha256: stored_sha,
@@ -439,10 +496,22 @@ impl Database {
 
     /// Fast path when a file's mtime changed (or it was touched) but `file_sha256` is identical.
     pub fn update_file_stat(&self, file_id: i64, size: u64, mtime: i64) -> rusqlite::Result<()> {
+        self.update_file_stat_ns(file_id, size, mtime, 0)
+    }
+
+    /// Fast path updating `size`, `mtime`, and `extra_json` (`mtime_subsec_ns`) when SHA-256 matches.
+    pub fn update_file_stat_ns(
+        &self,
+        file_id: i64,
+        size: u64,
+        mtime: i64,
+        mtime_subsec_ns: u32,
+    ) -> rusqlite::Result<()> {
+        let extra = format_file_extra_json(mtime_subsec_ns);
         retry_on_busy(|| {
             self.conn.execute(
-                "UPDATE files SET size = ?1, mtime = ?2 WHERE id = ?3",
-                params![size as i64, mtime, file_id],
+                "UPDATE files SET size = ?1, mtime = ?2, extra_json = ?3 WHERE id = ?4",
+                params![size as i64, mtime, extra, file_id],
             )?;
             Ok(())
         })
@@ -470,10 +539,11 @@ impl Database {
             if !sha.is_empty() {
                 sha_set.insert(sha);
             }
-            if let Some(md5) = md5_opt {
-                if !md5.is_empty() && !md5.chars().all(|c| c == '0') {
-                    md5_set.insert(md5);
-                }
+            if let Some(md5) = md5_opt
+                && !md5.is_empty()
+                && !md5.chars().all(|c| c == '0')
+            {
+                md5_set.insert(md5);
             }
         }
         Ok((sha_set, md5_set))
@@ -575,18 +645,17 @@ impl Database {
                      WHERE root_id = ?1 AND file_sha256 = ?2
                        AND detector_version = ?3 AND code_checksum = ?4",
                 )?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            root_id,
-                            identity.file_sha256,
-                            detector_version,
-                            code_checksum
-                        ],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
+
+                stmt.query_map(
+                    params![
+                        root_id,
+                        identity.file_sha256,
+                        detector_version,
+                        code_checksum
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
             };
 
             let unreferenced: Vec<(i64, String)> = candidates
@@ -596,12 +665,11 @@ impl Database {
 
             if unreferenced.len() == 1 {
                 let (id, ref old_rel) = unreferenced[0];
-                if rel_parent_dir(old_rel) != rel_parent_dir(&new_rel) {
-                    if let Some(abs_p) = new_abs_path {
-                        if self.sibling_provenance_changed(id, abs_p)? {
-                            return Ok(None);
-                        }
-                    }
+                if rel_parent_dir(old_rel) != rel_parent_dir(&new_rel)
+                    && let Some(abs_p) = new_abs_path
+                    && self.sibling_provenance_changed(id, abs_p)?
+                {
+                    return Ok(None);
                 }
                 retry_on_busy(|| {
                     let tx = self
@@ -613,9 +681,10 @@ impl Database {
                         "DELETE FROM files WHERE root_id = ?1 AND rel_path = ?2 AND id != ?3",
                         params![root_id, new_rel, id],
                     )?;
+                    let extra = format_file_extra_json(identity.mtime_subsec_ns);
                     tx.execute(
-                        "UPDATE files SET rel_path = ?1, size = ?2, mtime = ?3 WHERE id = ?4",
-                        params![new_rel, identity.size as i64, identity.mtime, id],
+                        "UPDATE files SET rel_path = ?1, size = ?2, mtime = ?3, extra_json = ?4 WHERE id = ?5",
+                        params![new_rel, identity.size as i64, identity.mtime, extra, id],
                     )?;
                     tx.commit()?;
                     Ok(())
@@ -625,92 +694,93 @@ impl Database {
         }
 
         // 2. Retag (or retag + move) fast path via non-empty STREAMINFO MD5 + duration
-        if let (Some(md5), Some(dur)) = (streaminfo_md5, duration_s) {
-            if !md5.is_empty() && !md5.chars().all(|c| c == '0') {
-                let candidates: Vec<(i64, String, f64)> = {
-                    let mut stmt = self.conn.prepare(
-                        "SELECT id, rel_path, duration_s FROM files
+        if let (Some(md5), Some(dur)) = (streaminfo_md5, duration_s)
+            && !md5.is_empty()
+            && !md5.chars().all(|c| c == '0')
+        {
+            let candidates: Vec<(i64, String, f64)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, rel_path, duration_s FROM files
                          WHERE root_id = ?1 AND streaminfo_md5 = ?2
                            AND detector_version = ?3 AND code_checksum = ?4
                            AND status = 'ok'",
+                )?;
+
+                stmt.query_map(
+                    params![root_id, md5, detector_version, code_checksum],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            // Candidate must either be the SAME rel_path (in-place retag) or no longer present on disk (retag + move).
+            let matching: Vec<(i64, String)> = candidates
+                .into_iter()
+                .filter(|(_, old_rel, old_dur)| {
+                    (old_dur - dur).abs() <= 0.2
+                        && (*old_rel == new_rel || is_old_rel_absent(old_rel))
+                })
+                .map(|(id, old_rel, _)| (id, old_rel))
+                .collect();
+
+            if matching.len() == 1 {
+                let (id, ref old_rel) = matching[0];
+                // Refuse the retag fast path if any detector-relevant tag, FLAC vendor string,
+                // or sibling .log/.cue provenance changed so detections & scores stay accurate.
+                if let Some(new_tags) = refreshed_tags {
+                    let old_tags = self.load_tags(id)?;
+                    if analysis_relevant_tags(&old_tags) != analysis_relevant_tags(new_tags) {
+                        return Ok(None);
+                    }
+                }
+                if let Some(new_vendor) = refreshed_vendor
+                    && self.vendor_string_changed(id, new_vendor)?
+                {
+                    return Ok(None);
+                }
+                if rel_parent_dir(old_rel) != rel_parent_dir(&new_rel)
+                    && let Some(abs_p) = new_abs_path
+                    && self.sibling_provenance_changed(id, abs_p)?
+                {
+                    return Ok(None);
+                }
+                retry_on_busy(|| {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    // H1: Delete any superseded row at `(root_id, new_rel)` so UPDATE never hits UNIQUE conflict.
+                    tx.execute(
+                        "DELETE FROM files WHERE root_id = ?1 AND rel_path = ?2 AND id != ?3",
+                        params![root_id, new_rel, id],
                     )?;
-                    let rows = stmt
-                        .query_map(
-                            params![root_id, md5, detector_version, code_checksum],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    rows
-                };
-
-                // Candidate must either be the SAME rel_path (in-place retag) or no longer present on disk (retag + move).
-                let matching: Vec<(i64, String)> = candidates
-                    .into_iter()
-                    .filter(|(_, old_rel, old_dur)| {
-                        (old_dur - dur).abs() <= 0.2
-                            && (*old_rel == new_rel || is_old_rel_absent(old_rel))
-                    })
-                    .map(|(id, old_rel, _)| (id, old_rel))
-                    .collect();
-
-                if matching.len() == 1 {
-                    let (id, ref old_rel) = matching[0];
-                    // Refuse the retag fast path if any detector-relevant tag, FLAC vendor string,
-                    // or sibling .log/.cue provenance changed so detections & scores stay accurate.
-                    if let Some(new_tags) = refreshed_tags {
-                        let old_tags = self.load_tags(id)?;
-                        if analysis_relevant_tags(&old_tags) != analysis_relevant_tags(new_tags) {
-                            return Ok(None);
-                        }
-                    }
-                    if let Some(new_vendor) = refreshed_vendor {
-                        if self.vendor_string_changed(id, new_vendor)? {
-                            return Ok(None);
-                        }
-                    }
-                    if rel_parent_dir(old_rel) != rel_parent_dir(&new_rel) {
-                        if let Some(abs_p) = new_abs_path {
-                            if self.sibling_provenance_changed(id, abs_p)? {
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    retry_on_busy(|| {
-                        let tx = self
-                            .conn
-                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        // H1: Delete any superseded row at `(root_id, new_rel)` so UPDATE never hits UNIQUE conflict.
-                        tx.execute(
-                            "DELETE FROM files WHERE root_id = ?1 AND rel_path = ?2 AND id != ?3",
-                            params![root_id, new_rel, id],
-                        )?;
-                        tx.execute(
+                    let extra = format_file_extra_json(identity.mtime_subsec_ns);
+                    tx.execute(
                             "UPDATE files
-                             SET rel_path = ?1, size = ?2, mtime = ?3, file_sha256 = ?4, head_hash = ?5
-                             WHERE id = ?6",
+                             SET rel_path = ?1, size = ?2, mtime = ?3, extra_json = ?4, file_sha256 = ?5, head_hash = ?6
+                             WHERE id = ?7",
                             params![
                                 new_rel,
                                 identity.size as i64,
                                 identity.mtime,
+                                extra,
                                 identity.file_sha256,
                                 identity.head_hash,
                                 id
                             ],
                         )?;
-                        if let Some(tags) = refreshed_tags {
-                            tx.execute("DELETE FROM tags WHERE file_id = ?1", params![id])?;
-                            let mut ins = tx.prepare(
-                                "INSERT INTO tags (file_id, key, value) VALUES (?1, ?2, ?3)",
-                            )?;
-                            for (k, v) in tags {
-                                ins.execute(params![id, k, v])?;
-                            }
+                    if let Some(tags) = refreshed_tags {
+                        tx.execute("DELETE FROM tags WHERE file_id = ?1", params![id])?;
+                        let mut ins = tx.prepare(
+                            "INSERT INTO tags (file_id, key, value) VALUES (?1, ?2, ?3)",
+                        )?;
+                        for (k, v) in tags {
+                            ins.execute(params![id, k, v])?;
                         }
-                        tx.commit()?;
-                        Ok(())
-                    })?;
-                    return Ok(Some(id));
-                }
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })?;
+                return Ok(Some(id));
             }
         }
 
@@ -762,21 +832,22 @@ impl Database {
             .get("has_cue_file")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let (mut new_log, mut new_cue) = (false, false);
-        if let Some(parent) = new_abs_path.parent() {
-            if let Ok(rd) = std::fs::read_dir(parent) {
-                for entry in rd.flatten() {
-                    if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
-                        if ext.eq_ignore_ascii_case("log") {
-                            new_log = true;
-                        } else if ext.eq_ignore_ascii_case("cue") {
-                            new_cue = true;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(old_log != new_log || old_cue != new_cue)
+        let mut old_tools: Vec<String> = detail
+            .get("rip_log_tools")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        old_tools.sort();
+        let (cue_files, log_files, new_tools) =
+            mqa_detector_core::detectors::provenance::scan_sibling_provenance(new_abs_path);
+        let new_tools_owned: Vec<String> = new_tools.into_iter().map(str::to_string).collect();
+        Ok(old_log != !log_files.is_empty()
+            || old_cue != !cue_files.is_empty()
+            || old_tools != new_tools_owned)
     }
 
     /// Store a batch of analyzed/failed files inside a single `BEGIN IMMEDIATE` transaction (H1 + M14).
@@ -951,12 +1022,11 @@ impl Database {
                 "SELECT id, rel_path FROM files
                  WHERE root_id = ?1 AND (detector_version != ?2 OR code_checksum != ?3)",
             )?;
-            let rows = stmt
-                .query_map(params![root_id, detector_version, code_checksum], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
+
+            stmt.query_map(params![root_id, detector_version, code_checksum], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         let stale_ids: Vec<i64> = stale_rows
@@ -1724,6 +1794,8 @@ impl Database {
         //    On Unix, prefer exact case-sensitive match first so case-only-different files
         //    (e.g. `Album/Track.flac` vs `album/track.flac`) are never spuriously ambiguous;
         //    fall back to ASCII case-insensitive matching only when no exact match exists.
+        //    N6: when `q_norm != trimmed`, also try raw `trimmed` so literal `C:\x.flac` works.
+        let try_raw = q_norm != trimmed;
         if !cfg!(windows) {
             let exact_cs: Vec<FileRecord> = files
                 .iter()
@@ -1732,6 +1804,7 @@ impl Database {
                     let full_cmp = strip_verbatim_prefix(&full);
                     full == q_norm
                         || full_cmp == q_cmp
+                        || (try_raw && (full == trimmed || f.rel_path == trimmed))
                         || q_canon.as_deref().is_some_and(|c| {
                             let c_cmp = strip_verbatim_prefix(c);
                             full == c || full_cmp == c_cmp
@@ -1752,6 +1825,9 @@ impl Database {
                 let full_cmp = strip_verbatim_prefix(&full);
                 full.eq_ignore_ascii_case(&q_norm)
                     || full_cmp.eq_ignore_ascii_case(q_cmp)
+                    || (try_raw
+                        && (full.eq_ignore_ascii_case(trimmed)
+                            || f.rel_path.eq_ignore_ascii_case(trimmed)))
                     || q_canon.as_deref().is_some_and(|c| {
                         let c_cmp = strip_verbatim_prefix(c);
                         full.eq_ignore_ascii_case(c) || full_cmp.eq_ignore_ascii_case(c_cmp)
@@ -1762,6 +1838,37 @@ impl Database {
             .collect();
         if !exact.is_empty() {
             return Ok(exact);
+        }
+
+        // N7: Retry relative Windows-style queries (`Album\01.flac`) on Unix against DBs
+        // created on Windows (stored with forward slashes).
+        if !cfg!(windows) && trimmed.contains('\\') {
+            let q_slash = trimmed.replace('\\', "/");
+            if q_slash != q_norm {
+                let exact_slash_cs: Vec<FileRecord> = files
+                    .iter()
+                    .filter(|f| {
+                        let full = join_root_rel_posix(&f.root_path, &f.rel_path);
+                        f.rel_path == q_slash || full == q_slash
+                    })
+                    .cloned()
+                    .collect();
+                if !exact_slash_cs.is_empty() {
+                    return Ok(exact_slash_cs);
+                }
+                let exact_slash: Vec<FileRecord> = files
+                    .iter()
+                    .filter(|f| {
+                        let full = join_root_rel_posix(&f.root_path, &f.rel_path);
+                        f.rel_path.eq_ignore_ascii_case(&q_slash)
+                            || full.eq_ignore_ascii_case(&q_slash)
+                    })
+                    .cloned()
+                    .collect();
+                if !exact_slash.is_empty() {
+                    return Ok(exact_slash);
+                }
+            }
         }
 
         // 2. SHA-256 prefix match ONLY for >= 8 hex chars
@@ -1778,12 +1885,30 @@ impl Database {
             }
         }
 
-        // 3. Substring fallback on rel_path
+        // 3. Substring fallback on rel_path (N6: also check raw `trimmed`; N7: retry `\` -> `/`).
         let q_lower = q_norm.to_ascii_lowercase();
+        let raw_lower = try_raw.then(|| trimmed.to_ascii_lowercase());
         let partial: Vec<FileRecord> = files
-            .into_iter()
-            .filter(|f| f.rel_path.to_ascii_lowercase().contains(&q_lower))
+            .iter()
+            .filter(|f| {
+                let rel_l = f.rel_path.to_ascii_lowercase();
+                rel_l.contains(&q_lower) || raw_lower.as_deref().is_some_and(|r| rel_l.contains(r))
+            })
+            .cloned()
             .collect();
+        if !partial.is_empty() {
+            return Ok(partial);
+        }
+        if !cfg!(windows) && trimmed.contains('\\') {
+            let slash_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+            if slash_lower != q_lower {
+                let partial_slash: Vec<FileRecord> = files
+                    .into_iter()
+                    .filter(|f| f.rel_path.to_ascii_lowercase().contains(&slash_lower))
+                    .collect();
+                return Ok(partial_slash);
+            }
+        }
         Ok(partial)
     }
 
@@ -2505,17 +2630,18 @@ fn insert_analyzed_in_tx(
 
     // M15: Upsert in place (`ON CONFLICT DO UPDATE`) so rescanning a changed file preserves its
     // `files.id`, `recording_members`, and `recommendations` instead of cascading wipes.
+    let extra_json = format_file_extra_json(identity.mtime_subsec_ns);
     tx.execute(
         "INSERT INTO files (
             root_id, rel_path, size, mtime, file_created_at, file_sha256, streaminfo_md5, audio_md5, head_hash,
             channels, channel_mask, sample_rate, bits_per_sample, total_samples, duration_s,
             analyzed_at, analyzed_at_epoch, detector_version, code_checksum, run_id,
-            status, error_message
+            status, error_message, extra_json
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20,
-            ?21, ?22
+            ?21, ?22, ?23
          )
          ON CONFLICT(root_id, rel_path) DO UPDATE SET
             size = excluded.size,
@@ -2537,7 +2663,8 @@ fn insert_analyzed_in_tx(
             code_checksum = excluded.code_checksum,
             run_id = excluded.run_id,
             status = excluded.status,
-            error_message = excluded.error_message",
+            error_message = excluded.error_message,
+            extra_json = excluded.extra_json",
         params![
             root_id,
             rel,
@@ -2561,6 +2688,7 @@ fn insert_analyzed_in_tx(
             run_id,
             status,
             analysis.decode_error,
+            extra_json,
         ],
     )?;
     let file_id: i64 = tx.query_row(
@@ -2660,17 +2788,18 @@ fn insert_failed_in_tx(
     let rel = normalize_rel_path(rel_path);
     // M15: Upsert in place (`ON CONFLICT DO UPDATE`) so a failed rescan preserves `files.id`
     // and existing comparison links rather than cascading wipes.
+    let extra_json = format_file_extra_json(identity.mtime_subsec_ns);
     tx.execute(
         "INSERT INTO files (
             root_id, rel_path, size, mtime, file_created_at, file_sha256, streaminfo_md5, audio_md5, head_hash,
             channels, channel_mask, sample_rate, bits_per_sample, total_samples, duration_s,
             analyzed_at, analyzed_at_epoch, detector_version, code_checksum, run_id,
-            status, error_message
+            status, error_message, extra_json
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7,
             0, 0, 0, 0, 0, 0.0,
             ?8, ?9, ?10, ?11, ?12,
-            'error', ?13
+            'error', ?13, ?14
          )
          ON CONFLICT(root_id, rel_path) DO UPDATE SET
             size = excluded.size,
@@ -2692,7 +2821,8 @@ fn insert_failed_in_tx(
             code_checksum = excluded.code_checksum,
             run_id = excluded.run_id,
             status = 'error',
-            error_message = excluded.error_message",
+            error_message = excluded.error_message,
+            extra_json = excluded.extra_json",
         params![
             root_id,
             rel,
@@ -2707,6 +2837,7 @@ fn insert_failed_in_tx(
             code_checksum,
             run_id,
             error_message,
+            extra_json,
         ],
     )?;
     let file_id: i64 = tx.query_row(
@@ -2838,8 +2969,13 @@ fn is_detector_relevant_tag(key_upper: &str, val_trimmed: &str) -> bool {
             | "PREEMPHASIS"
             | "LOG"
             | "CUE"
+            | "TRACKNUMBER"
+            | "TRACKTOTAL"
+            | "TOTALTRACKS"
+            | "DISCNUMBER"
     ) || key_upper.starts_with("MQA")
         || key_upper.starts_with("ACCURATERIP")
+        || key_upper.starts_with("CTDB")
         || key_upper.starts_with("RIP");
     if key_match {
         return true;
@@ -2848,8 +2984,14 @@ fn is_detector_relevant_tag(key_upper: &str, val_trimmed: &str) -> bool {
     vl.contains("mqa")
         || vl.contains("dolby surround")
         || vl.contains("pro logic")
+        || vl.contains("pro-logic")
+        || vl.contains("lt/rt")
+        || vl.contains("qs quad")
+        || vl.contains("sq quad")
         || vl.contains("dolby atmos")
         || vl.contains("spatial audio")
+        || vl.contains("binaural mix")
+        || vl.contains("360 reality audio")
         || vl.contains("sacd")
         || vl.contains("dsd")
         || vl.contains("lame")
@@ -2957,6 +3099,8 @@ fn map_file_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
         RootRole, RootRow, is_local_drive_path_without_parent_dir,
         is_unix_abs_path_without_parent_dir, normalize_rel_path_impl,
@@ -3072,6 +3216,7 @@ mod tests {
         let id = FileIdentity {
             size: 4,
             mtime: 0,
+            mtime_subsec_ns: 0,
             created_at: None,
             file_sha256: "a".repeat(64),
             head_hash: "b".repeat(32),
@@ -3140,5 +3285,433 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detector_tag_keys_and_stereo_phrases_stay_in_sync_with_core() {
+        let det_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../mqa-detector-core/src/detectors");
+        let mut keys = Vec::new();
+        let mut stereo_phrases = Vec::new();
+        for entry in std::fs::read_dir(&det_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let mut rest = src.as_str();
+            while let Some(pos) = rest.find(".first_tag(\"") {
+                let after = &rest[pos + ".first_tag(\"".len()..];
+                if let Some(end) = after.find('"') {
+                    keys.push(after[..end].to_string());
+                }
+                rest = after;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("stereo.rs") {
+                for fn_name in ["fn detect_matrix_tags", "fn detect_atmos_spatial_tags"] {
+                    let start = src.find(fn_name).expect("stereo tag fn missing");
+                    let body = &src[start..];
+                    let end = body.find("\n}").expect("stereo tag fn end missing");
+                    let mut seg = &body[..end];
+                    while let Some(p) = seg.find("vl.contains(\"") {
+                        let after = &seg[p + "vl.contains(\"".len()..];
+                        if let Some(q) = after.find('"') {
+                            stereo_phrases.push(after[..q].to_string());
+                        }
+                        seg = after;
+                    }
+                }
+            }
+        }
+        assert!(!keys.is_empty(), "expected extracted .first_tag() keys");
+        assert!(
+            !stereo_phrases.is_empty(),
+            "expected extracted stereo tag phrases"
+        );
+        for key in &keys {
+            assert!(
+                super::is_detector_relevant_tag(&key.to_ascii_uppercase(), ""),
+                "detector tag key '{key}' missing from is_detector_relevant_tag"
+            );
+        }
+        for phrase in &stereo_phrases {
+            assert!(
+                super::is_detector_relevant_tag("TITLE", &format!("Track ({phrase})")),
+                "stereo phrase '{phrase}' missing from is_detector_relevant_tag"
+            );
+        }
+    }
+
+    #[test]
+    fn retag_fast_path_rejects_n1_to_n4_changes() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use mqa_detector_core::types::{
+            DetectionRecord, DetectorVerdict, FileIdentity, FlacHeaderInfo, TrackAnalysis,
+        };
+        use mqa_detector_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION};
+
+        use super::Database;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("mqd_n1_n4_{}_{}", std::process::id(), nonce));
+        let dir_eac = base.join("eac");
+        let dir_xld = base.join("xld");
+        std::fs::create_dir_all(&dir_eac).unwrap();
+        std::fs::create_dir_all(&dir_xld).unwrap();
+        std::fs::write(dir_eac.join("rip.log"), "Exact Audio Copy V1.6\n").unwrap();
+        std::fs::write(dir_xld.join("rip.log"), "X Lossless Decoder version 2024\n").unwrap();
+        let xld_track = dir_xld.join("01.flac");
+        std::fs::write(&xld_track, b"flac").unwrap();
+
+        let md5 = "11223344556677889900aabbccddeeff";
+        let mut db = Database::open_in_memory().unwrap();
+        let root = db
+            .upsert_root(&base.to_string_lossy(), RootRole::Primary, false)
+            .unwrap();
+        let id = FileIdentity {
+            size: 100,
+            mtime: 1_700_000_000,
+            mtime_subsec_ns: 0,
+            created_at: None,
+            file_sha256: "1".repeat(64),
+            head_hash: "2".repeat(32),
+        };
+        let analysis = TrackAnalysis {
+            header: FlacHeaderInfo {
+                channels: 2,
+                channel_mask: 3,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                streaminfo_md5: Some(md5.into()),
+                vendor_string: Some("reference libFLAC 1.4.3".into()),
+                tags: vec![
+                    ("TRACKNUMBER".into(), "1".into()),
+                    ("TRACKTOTAL".into(), "10".into()),
+                    ("CTDBTRACKCONFIDENCE".into(), "5/5".into()),
+                    ("TITLE".into(), "Song".into()),
+                ],
+                ..Default::default()
+            },
+            decoded_frames: 44_100,
+            duration_s: 1.0,
+            audio_md5: Some(md5.into()),
+            md5_matches: Some(true),
+            decode_error: None,
+            metrics: BTreeMap::new(),
+            detections: vec![DetectionRecord::new(
+                "encoder_provenance",
+                DetectorVerdict::Negative,
+                1.0,
+                serde_json::json!({
+                    "vendor_string": "reference libFLAC 1.4.3",
+                    "has_log_file": true,
+                    "has_cue_file": false,
+                    "rip_log_tools": ["EAC"]
+                }),
+            )],
+            loudness_envelope_db: Vec::new(),
+            chromaprint_pcm_11025: Vec::new(),
+        };
+        db.upsert_track_analysis(
+            root.id,
+            "eac/01.flac",
+            &id,
+            &analysis,
+            None,
+            None,
+            DETECTOR_VERSION,
+            CURRENT_CODE_CHECKSUM,
+        )
+        .unwrap();
+
+        let id2 = FileIdentity {
+            size: 104,
+            mtime: 1_700_000_010,
+            mtime_subsec_ns: 0,
+            created_at: None,
+            file_sha256: "3".repeat(64),
+            head_hash: "4".repeat(32),
+        };
+        let present: HashSet<String> = ["eac/01.flac".to_string()].into_iter().collect();
+        for changed_tags in [
+            vec![
+                ("TRACKNUMBER".into(), "2".into()),
+                ("TRACKTOTAL".into(), "10".into()),
+                ("CTDBTRACKCONFIDENCE".into(), "5/5".into()),
+                ("TITLE".into(), "Song".into()),
+            ],
+            vec![
+                ("TRACKNUMBER".into(), "1".into()),
+                ("TRACKTOTAL".into(), "12".into()),
+                ("CTDBTRACKCONFIDENCE".into(), "5/5".into()),
+                ("TITLE".into(), "Song".into()),
+            ],
+            vec![
+                ("TRACKNUMBER".into(), "1".into()),
+                ("TRACKTOTAL".into(), "10".into()),
+                ("CTDBTRACKCONFIDENCE".into(), "10/10".into()),
+                ("TITLE".into(), "Song".into()),
+            ],
+            vec![
+                ("TRACKNUMBER".into(), "1".into()),
+                ("TRACKTOTAL".into(), "10".into()),
+                ("CTDBTRACKCONFIDENCE".into(), "5/5".into()),
+                ("TITLE".into(), "Song (QS Quad)".into()),
+            ],
+        ] {
+            let res = db
+                .try_rekey_moved_or_retagged_file_checked(
+                    root.id,
+                    "eac/01.flac",
+                    &id2,
+                    Some(md5),
+                    Some(1.0),
+                    Some(&changed_tags),
+                    Some(Some("reference libFLAC 1.4.3")),
+                    None,
+                    DETECTOR_VERSION,
+                    CURRENT_CODE_CHECKSUM,
+                    &present,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(res, None, "expected rekey refusal for {changed_tags:?}");
+        }
+
+        // N4: Moving from EAC-logged folder to XLD-logged folder must refuse rekey.
+        let present_moved: HashSet<String> = ["xld/01.flac".to_string()].into_iter().collect();
+        let moved = db
+            .try_rekey_moved_or_retagged_file_checked(
+                root.id,
+                "xld/01.flac",
+                &id2,
+                Some(md5),
+                Some(1.0),
+                Some(&analysis.header.tags),
+                Some(Some("reference libFLAC 1.4.3")),
+                Some(&xld_track),
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+                &present_moved,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            moved, None,
+            "expected rekey refusal when rip_log_tools changed EAC -> XLD"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_relative_query_and_subsec_mtime_freshness() {
+        use std::collections::BTreeMap;
+
+        use mqa_detector_core::types::{
+            DetectionRecord, DetectorVerdict, FileIdentity, FlacHeaderInfo, TrackAnalysis,
+        };
+        use mqa_detector_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION};
+
+        use super::{Database, FileFreshness};
+
+        let mut db = Database::open_in_memory().unwrap();
+        let root = db.upsert_root("/lib", RootRole::Primary, false).unwrap();
+        let id = FileIdentity {
+            size: 1_000,
+            mtime: 1_700_000_000,
+            mtime_subsec_ns: 100_000_000,
+            created_at: None,
+            file_sha256: "a".repeat(64),
+            head_hash: "b".repeat(32),
+        };
+        let analysis = TrackAnalysis {
+            header: FlacHeaderInfo {
+                channels: 2,
+                channel_mask: 3,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                ..Default::default()
+            },
+            decoded_frames: 44_100,
+            duration_s: 1.0,
+            audio_md5: None,
+            md5_matches: None,
+            decode_error: None,
+            metrics: BTreeMap::new(),
+            detections: vec![DetectionRecord::new(
+                "mqa_signal",
+                DetectorVerdict::Negative,
+                0.0,
+                serde_json::json!({}),
+            )],
+            loudness_envelope_db: Vec::new(),
+            chromaprint_pcm_11025: Vec::new(),
+        };
+        db.upsert_track_analysis(
+            root.id,
+            "AlbumOne/01_track.flac",
+            &id,
+            &analysis,
+            None,
+            None,
+            DETECTOR_VERSION,
+            CURRENT_CODE_CHECKSUM,
+        )
+        .unwrap();
+
+        // N7: relative Windows-style exact & substring queries match forward-slash rel_path.
+        let found_exact = db
+            .find_files_by_query_with_fs(r"AlbumOne\01_track.flac", false)
+            .unwrap();
+        assert_eq!(found_exact.len(), 1);
+        assert_eq!(found_exact[0].rel_path, "AlbumOne/01_track.flac");
+        let found_sub = db
+            .find_files_by_query_with_fs(r"AlbumOne\01", false)
+            .unwrap();
+        assert_eq!(found_sub.len(), 1);
+        assert_eq!(found_sub[0].rel_path, "AlbumOne/01_track.flac");
+
+        // N8: sub-second mtime catches edits within ±2 s while preserving FAT/SMB whole-second fallback.
+        let exact_match = db
+            .check_file_freshness_ns(
+                root.id,
+                "AlbumOne/01_track.flac",
+                1_000,
+                1_700_000_000,
+                100_000_000,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        assert!(matches!(exact_match, FileFreshness::UpToDate { .. }));
+
+        let within_2s_diff_sec = db
+            .check_file_freshness_ns(
+                root.id,
+                "AlbumOne/01_track.flac",
+                1_000,
+                1_700_000_001,
+                200_000_000,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        assert!(matches!(
+            within_2s_diff_sec,
+            FileFreshness::NeedsChecksumVerify { .. }
+        ));
+
+        let same_sec_diff_ns = db
+            .check_file_freshness_ns(
+                root.id,
+                "AlbumOne/01_track.flac",
+                1_000,
+                1_700_000_000,
+                200_000_000,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        assert!(matches!(
+            same_sec_diff_ns,
+            FileFreshness::NeedsChecksumVerify { .. }
+        ));
+
+        let whole_sec_within_2s = db
+            .check_file_freshness_ns(
+                root.id,
+                "AlbumOne/01_track.flac",
+                1_000,
+                1_700_000_001,
+                0,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        assert!(matches!(
+            whole_sec_within_2s,
+            FileFreshness::UpToDate { .. }
+        ));
+
+        let whole_sec_beyond_2s = db
+            .check_file_freshness_ns(
+                root.id,
+                "AlbumOne/01_track.flac",
+                1_000,
+                1_700_000_005,
+                0,
+                DETECTOR_VERSION,
+                CURRENT_CODE_CHECKSUM,
+            )
+            .unwrap();
+        assert!(matches!(
+            whole_sec_beyond_2s,
+            FileFreshness::NeedsChecksumVerify { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_literal_drive_style_filename_query_n6() {
+        use std::collections::BTreeMap;
+
+        use mqa_detector_core::types::{
+            DetectionRecord, DetectorVerdict, FileIdentity, FlacHeaderInfo, TrackAnalysis,
+        };
+        use mqa_detector_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION};
+
+        use super::Database;
+
+        let mut db = Database::open_in_memory().unwrap();
+        let root = db.upsert_root("/lib", RootRole::Primary, false).unwrap();
+        let id = FileIdentity {
+            size: 10,
+            mtime: 0,
+            mtime_subsec_ns: 0,
+            created_at: None,
+            file_sha256: "f".repeat(64),
+            head_hash: "e".repeat(32),
+        };
+        let analysis = TrackAnalysis {
+            header: FlacHeaderInfo::default(),
+            decoded_frames: 0,
+            duration_s: 0.0,
+            audio_md5: None,
+            md5_matches: None,
+            decode_error: None,
+            metrics: BTreeMap::new(),
+            detections: vec![DetectionRecord::new(
+                "mqa_signal",
+                DetectorVerdict::Negative,
+                0.0,
+                serde_json::json!({}),
+            )],
+            loudness_envelope_db: Vec::new(),
+            chromaprint_pcm_11025: Vec::new(),
+        };
+        db.upsert_track_analysis(
+            root.id,
+            r"C:\x.flac",
+            &id,
+            &analysis,
+            None,
+            None,
+            DETECTOR_VERSION,
+            CURRENT_CODE_CHECKSUM,
+        )
+        .unwrap();
+
+        let exact = db.find_files_by_query_with_fs(r"C:\x.flac", false).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].rel_path, r"C:\x.flac");
+        let sub = db.find_files_by_query_with_fs(r"C:\x", false).unwrap();
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].rel_path, r"C:\x.flac");
     }
 }

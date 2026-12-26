@@ -319,7 +319,7 @@ fn detector_mqa_bitstreams_multichannel_stereo_and_hdcd() {
     // 5. Dual mono, polarity inverted, fake 24-bit
     let clean_pcm = gen_dynamic_stereo_pcm(44_100, 4, 16, 0.0);
     let mut dm_pcm = Vec::with_capacity(clean_pcm.len());
-    for pair in clean_pcm.chunks_exact(2) {
+    for pair in clean_pcm.as_chunks::<2>().0 {
         dm_pcm.push(pair[0]);
         dm_pcm.push(pair[0]);
     }
@@ -331,7 +331,7 @@ fn detector_mqa_bitstreams_multichannel_stereo_and_hdcd() {
     );
 
     let mut inv_pcm = Vec::with_capacity(clean_pcm.len());
-    for pair in clean_pcm.chunks_exact(2) {
+    for pair in clean_pcm.as_chunks::<2>().0 {
         inv_pcm.push(pair[0]);
         inv_pcm.push(-pair[0]);
     }
@@ -546,6 +546,7 @@ fn cli_scan_retag_md5_scoped_stale_purge_and_role_guard() {
         let dummy_id = mqa_detector_core::types::FileIdentity {
             size: 100,
             mtime: 100,
+            mtime_subsec_ns: 0,
             created_at: Some(100),
             file_sha256: "f".repeat(64),
             head_hash: "e".repeat(32),
@@ -1198,6 +1199,7 @@ fn cli_step1_rekey_overwrite_empty_mountpoint_exclude_dir_and_sample_stale() {
             let dummy_id = mqa_detector_core::types::FileIdentity {
                 size: 10,
                 mtime: 10,
+                mtime_subsec_ns: 0,
                 created_at: None,
                 file_sha256: sha.into(),
                 head_hash: sha[..16].into(),
@@ -1749,6 +1751,7 @@ fn cli_step6_safety_rules_audio_hashes_unchanged_cli_validation_and_dry_run_dedu
         let dummy_id = mqa_detector_core::types::FileIdentity {
             size: 10,
             mtime: 10,
+            mtime_subsec_ns: 0,
             created_at: Some(10),
             file_sha256: "a".repeat(64),
             head_hash: "b".repeat(32),

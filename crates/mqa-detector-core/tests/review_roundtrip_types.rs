@@ -85,7 +85,7 @@ const EDGE_F64: &[f64] = &[
     -f64::MIN_POSITIVE,
     5e-324,
     -5e-324,
-    2.2250738585072009e-308, // largest subnormal
+    2.225_073_858_507_201e-308, // largest subnormal
     f64::MAX,
     f64::MIN,
     f64::EPSILON,
@@ -204,11 +204,10 @@ fn review_verdict_and_grade_string_and_serde_roundtrip() {
 fn review_detection_record_json_roundtrip_generated() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for i in 0..2000 {
-        let conf = if i < EDGE_F64.len() {
-            EDGE_F64[i]
-        } else {
-            rng.f64_any_finite()
-        };
+        let conf = EDGE_F64
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| rng.f64_any_finite());
         let rec = DetectionRecord::new(
             rng.string(),
             [
@@ -246,6 +245,11 @@ fn review_header_identity_cuesheet_json_roundtrip_generated() {
         let id = FileIdentity {
             size: if i == 0 { u64::MAX } else { rng.next() },
             mtime: if i == 0 { i64::MIN } else { rng.next() as i64 },
+            mtime_subsec_ns: if i == 0 {
+                0
+            } else {
+                (rng.next() % 1_000_000_000) as u32
+            },
             created_at: match i % 3 {
                 0 => None,
                 1 => Some(i64::MAX),

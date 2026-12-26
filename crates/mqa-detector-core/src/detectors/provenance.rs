@@ -96,6 +96,48 @@ fn sniff_log_file(path: &Path) -> Option<&'static str> {
     Some(classify_log_header(&text))
 }
 
+/// Scan sibling `.cue` and `.log` files in `track_path`'s parent directory, returning sorted
+/// `(cue_files, log_files, rip_log_tools)` strictly read-only.
+pub fn scan_sibling_provenance(track_path: &Path) -> (Vec<String>, Vec<String>, Vec<&'static str>) {
+    let mut cue_files: Vec<String> = Vec::new();
+    let mut log_files: Vec<String> = Vec::new();
+    let mut rip_log_tools: Vec<&'static str> = Vec::new();
+
+    if let Some(parent) = track_path.parent()
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string());
+            match (ext.as_deref(), name) {
+                (Some("cue"), Some(n)) if fs::metadata(&path).is_ok_and(|m| m.is_file()) => {
+                    cue_files.push(n);
+                }
+                (Some("log"), Some(n)) if fs::metadata(&path).is_ok_and(|m| m.is_file()) => {
+                    if let Some(tool) = sniff_log_file(&path)
+                        && !rip_log_tools.contains(&tool)
+                    {
+                        rip_log_tools.push(tool);
+                    }
+                    log_files.push(n);
+                }
+                _ => {}
+            }
+        }
+    }
+    cue_files.sort();
+    log_files.sort();
+    rip_log_tools.sort_unstable();
+    (cue_files, log_files, rip_log_tools)
+}
+
 /// Inspect vendor string, provenance tags, and sibling `.cue`/`.log` files strictly read-only.
 ///
 /// Emits `Inconclusive` (confidence `0.55`, zero score penalty) only when FFmpeg/Lavf or
@@ -130,46 +172,7 @@ pub fn inspect_encoder_provenance(track_path: &Path, header: &FlacHeaderInfo) ->
         }
     }
 
-    let mut cue_files: Vec<String> = Vec::new();
-    let mut log_files: Vec<String> = Vec::new();
-    let mut rip_log_tools: Vec<&'static str> = Vec::new();
-
-    if let Some(parent) = track_path.parent() {
-        if let Ok(entries) = fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase());
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_string());
-                match (ext.as_deref(), name) {
-                    (Some("cue"), Some(n)) => {
-                        if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-                            cue_files.push(n);
-                        }
-                    }
-                    (Some("log"), Some(n)) => {
-                        if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-                            if let Some(tool) = sniff_log_file(&path) {
-                                if !rip_log_tools.contains(&tool) {
-                                    rip_log_tools.push(tool);
-                                }
-                            }
-                            log_files.push(n);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    cue_files.sort();
-    log_files.sort();
-    rip_log_tools.sort_unstable();
+    let (cue_files, log_files, rip_log_tools) = scan_sibling_provenance(track_path);
 
     let is_lavf = vendor_family == "FFmpeg/Lavf" || is_lavf_tag;
     let suspicious_without_log = (is_lavf || has_lossy_encoder_tag) && log_files.is_empty();
@@ -223,9 +226,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let track_path = dir.join("01_track.flac");
-        fs::write(&dir.join("Album.cue"), "FILE \"01_track.flac\" WAVE\n").unwrap();
+        fs::write(dir.join("Album.cue"), "FILE \"01_track.flac\" WAVE\n").unwrap();
         fs::write(
-            &dir.join("Album.log"),
+            dir.join("Album.log"),
             "Exact Audio Copy V1.6 from 23. October 2020\nEAC extraction logfile\n",
         )
         .unwrap();

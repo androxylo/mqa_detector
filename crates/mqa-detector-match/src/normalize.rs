@@ -370,19 +370,21 @@ fn is_feat_bracket(s: &str) -> bool {
 
 fn is_edition_numeric_token(tok: &str) -> bool {
     // Four-digit year (e.g. 1999, 2011, 2024)
-    if tok.len() == 4 && tok.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(year) = tok.parse::<u16>() {
-            if (1900..=2099).contains(&year) {
-                return true;
-            }
-        }
+    if tok.len() == 4
+        && tok.chars().all(|c| c.is_ascii_digit())
+        && let Ok(year) = tok.parse::<u16>()
+        && (1900..=2099).contains(&year)
+    {
+        return true;
     }
     // Anniversary ordinals (e.g. 10th, 25th, 50th, 1st, 2nd, 3rd)
     for suffix in ["st", "nd", "rd", "th"] {
-        if let Some(num) = tok.strip_suffix(suffix) {
-            if !num.is_empty() && num.len() <= 3 && num.chars().all(|c| c.is_ascii_digit()) {
-                return true;
-            }
+        if let Some(num) = tok.strip_suffix(suffix)
+            && !num.is_empty()
+            && num.len() <= 3
+            && num.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
         }
     }
     // Common PCM bit-depth / sample-rate numbers & glued forms (e.g. 24, 16, 96, 192, 96khz, 441khz)
@@ -404,10 +406,12 @@ fn is_edition_numeric_token(tok: &str) -> bool {
     ) {
         return true;
     }
-    if let Some(num) = tok.strip_suffix("khz").or_else(|| tok.strip_suffix("hz")) {
-        if !num.is_empty() && num.len() <= 6 && num.chars().all(|c| c.is_ascii_digit()) {
-            return true;
-        }
+    if let Some(num) = tok.strip_suffix("khz").or_else(|| tok.strip_suffix("hz"))
+        && !num.is_empty()
+        && num.len() <= 6
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
     }
     false
 }

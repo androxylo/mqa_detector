@@ -65,7 +65,7 @@ impl MqaSignalDetector {
             self.sample_index += (interleaved.len() / 2) as u64;
             return;
         }
-        for pair in interleaved.chunks_exact(2) {
+        for pair in interleaved.as_chunks::<2>().0 {
             let xor = (pair[0] ^ pair[1]) as u32;
             let idx = self.sample_index;
             self.sample_index += 1;
@@ -256,14 +256,12 @@ fn inspect_mqa_tags(header: &FlacHeaderInfo) -> MqaTagEvidence {
                     ev.tag_original_sample_rate = Some(rate);
                 }
             }
-            "ENCODER" | "COMMENT" | "DESCRIPTION" => {
-                if contains_positive_mqa_token(&vu) {
-                    ev.has_mqa_tag = true;
-                    if vu.contains("STUDIO") {
-                        ev.tag_mqa_studio = true;
-                    }
-                    ev.matched_fields.push(format!("{ku}={v}"));
+            "ENCODER" | "COMMENT" | "DESCRIPTION" if contains_positive_mqa_token(&vu) => {
+                ev.has_mqa_tag = true;
+                if vu.contains("STUDIO") {
+                    ev.tag_mqa_studio = true;
                 }
+                ev.matched_fields.push(format!("{ku}={v}"));
             }
             _ => {}
         }
@@ -277,7 +275,7 @@ pub fn parse_sample_rate_tag(upper: &str) -> Option<u32> {
     if let Some(khz_part) = s.strip_suffix("KHZ") {
         let val: f64 = khz_part.trim().parse().ok()?;
         let hz = (val * 1000.0).round();
-        if hz >= 8_000.0 && hz <= 1_536_000.0 {
+        if (8_000.0..=1_536_000.0).contains(&hz) {
             return Some(hz as u32);
         }
         return None;

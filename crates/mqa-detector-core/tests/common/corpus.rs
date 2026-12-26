@@ -124,31 +124,45 @@ fn load_manifest() -> Vec<(String, String)> {
 /// Open the opt-in real-audio corpus, or print a skip message and return `None` when unset.
 pub fn open(test: &str, exts: &[&str]) -> Option<Corpus> {
     let raw = std::env::var_os("MQD_TEST_CORPUS").filter(|v| !v.is_empty());
-    let root = raw.and_then(|v| {
-        let p = PathBuf::from(v);
-        assert!(
-            !is_unc_path(&p),
-            "{test}: refusing UNC/network MQD_TEST_CORPUS root '{}'",
-            p.display()
-        );
-        if p.is_dir() {
-            Some(p)
-        } else if p.is_relative() {
-            let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(&p);
-            if ws.is_dir() { Some(ws) } else { None }
-        } else {
-            None
-        }
-    });
-
-    let Some(root) = root else {
+    let Some(raw_val) = raw else {
         if std::env::var_os("MQD_TEST_REQUIRE_CORPUS")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         {
-            panic!("{test}: MQD_TEST_CORPUS unset or not a directory");
+            panic!("{test}: MQD_TEST_CORPUS not set");
         }
         note(&format!(
             "{test}: skipped: MQD_TEST_CORPUS not set (real-audio tests are local-only)"
+        ));
+        return None;
+    };
+
+    let p = PathBuf::from(&raw_val);
+    assert!(
+        !is_unc_path(&p),
+        "{test}: refusing UNC/network MQD_TEST_CORPUS root '{}'",
+        p.display()
+    );
+    let root_opt = if p.is_dir() {
+        Some(p.clone())
+    } else if p.is_relative() {
+        let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(&p);
+        if ws.is_dir() { Some(ws) } else { None }
+    } else {
+        None
+    };
+
+    let Some(root) = root_opt else {
+        if std::env::var_os("MQD_TEST_REQUIRE_CORPUS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            panic!(
+                "{test}: MQD_TEST_CORPUS is set but not a directory: '{}'",
+                p.display()
+            );
+        }
+        note(&format!(
+            "{test}: skipped: MQD_TEST_CORPUS is set but not a directory: '{}'",
+            p.display()
         ));
         return None;
     };
@@ -228,8 +242,7 @@ impl Corpus {
     }
 
     pub fn each(&self, test: &str, mut f: impl FnMut(&Path, &str)) {
-        let mut done = 0usize;
-        for p in &self.files {
+        for (done, p) in self.files.iter().enumerate() {
             if Instant::now() >= self.deadline {
                 note(&format!("{test}: budget reached after {done} file(s)"));
                 break;
@@ -247,7 +260,6 @@ impl Corpus {
                     self.seed
                 )));
             }
-            done += 1;
         }
     }
 

@@ -373,10 +373,10 @@ pub fn compute_library_stats(
 
     let mut metric_stats = BTreeMap::new();
     for &mname in SUMMARY_METRICS {
-        if let Some(mut vals) = metric_values.remove(mname) {
-            if let Some(dist) = summarize_distribution(&mut vals) {
-                metric_stats.insert(mname.to_string(), dist);
-            }
+        if let Some(mut vals) = metric_values.remove(mname)
+            && let Some(dist) = summarize_distribution(&mut vals)
+        {
+            metric_stats.insert(mname.to_string(), dist);
         }
     }
 

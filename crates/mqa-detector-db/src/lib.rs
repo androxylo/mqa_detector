@@ -26,12 +26,12 @@ pub struct Database {
 impl Database {
     /// Open (or create) the SQLite database at `path` for read/write, ensuring parent dirs exist.
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("failed to create DB directory '{}': {e}", parent.display())
-                })?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create DB directory '{}': {e}", parent.display())
+            })?;
         }
         let mut conn = Connection::open(path)
             .map_err(|e| format!("failed to open SQLite DB '{}': {e}", path.display()))?;
@@ -582,6 +582,7 @@ mod tests {
         let id = FileIdentity {
             size: 12_345,
             mtime: 1_700_000_000,
+            mtime_subsec_ns: 0,
             created_at: Some(1_699_000_000),
             file_sha256: "a".repeat(64),
             head_hash: "b".repeat(32),
@@ -705,6 +706,7 @@ mod tests {
             let id = FileIdentity {
                 size: 1000,
                 mtime: 100,
+                mtime_subsec_ns: 0,
                 created_at: None,
                 file_sha256: sha.to_string(),
                 head_hash: sha[..16].to_string(),
@@ -752,14 +754,14 @@ mod tests {
                     queries::BatchWriteItem::Analyzed {
                         rel_path: "a/x.flac".to_string(),
                         identity: id_x,
-                        analysis: an_x,
+                        analysis: Box::new(an_x),
                         fingerprint: None,
                         score: None,
                     },
                     queries::BatchWriteItem::Analyzed {
                         rel_path: "b/y.flac".to_string(),
                         identity: id_y,
-                        analysis: an_y,
+                        analysis: Box::new(an_y),
                         fingerprint: None,
                         score: None,
                     },
@@ -774,6 +776,7 @@ mod tests {
         let id_x_retagged = FileIdentity {
             size: 1020,
             mtime: 200,
+            mtime_subsec_ns: 0,
             created_at: None,
             file_sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
             head_hash: "cccccccccccccccc".into(),
@@ -832,6 +835,7 @@ mod tests {
         let id1 = FileIdentity {
             size: 5000,
             mtime: 1_700_000_000,
+            mtime_subsec_ns: 0,
             created_at: Some(1_699_000_000),
             file_sha256: "1".repeat(64),
             head_hash: "1".repeat(32),
@@ -839,6 +843,7 @@ mod tests {
         let id2 = FileIdentity {
             size: 6000,
             mtime: 1_700_000_000,
+            mtime_subsec_ns: 0,
             created_at: Some(1_699_000_000),
             file_sha256: "2".repeat(64),
             head_hash: "2".repeat(32),
@@ -906,6 +911,7 @@ mod tests {
         let id1_changed = FileIdentity {
             size: 5100,
             mtime: 1_700_000_500,
+            mtime_subsec_ns: 0,
             created_at: Some(1_699_000_000),
             file_sha256: "3".repeat(64),
             head_hash: "3".repeat(32),
@@ -1077,6 +1083,7 @@ mod tests {
         let make_id = |ch: char, created_at: Option<i64>| FileIdentity {
             size: 4096,
             mtime: 1_700_000_000 + created_at.unwrap_or(0) % 1000,
+            mtime_subsec_ns: 0,
             created_at,
             file_sha256: ch.to_string().repeat(64),
             head_hash: ch.to_string().repeat(32),
@@ -1333,11 +1340,12 @@ mod tests {
             identity: FileIdentity {
                 size: 1000 + i,
                 mtime: 100 + i as i64,
+                mtime_subsec_ns: 0,
                 created_at: None,
                 file_sha256: format!("{i:064x}"),
                 head_hash: format!("{i:032x}"),
             },
-            analysis: dummy_analysis(),
+            analysis: Box::new(dummy_analysis()),
             fingerprint: None,
             score: None,
         };

@@ -882,11 +882,15 @@ fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
                     rt_x
                 ));
             }
-            if s.cancelled {
+            if s.crashed {
+                out.push_str("Notice:              Scan encountered an internal worker panic (please report); completed batches were saved safely and purges were skipped.\n");
+            } else if s.cancelled {
                 out.push_str("Notice:              Scan interrupted by Ctrl-C; completed batches were saved safely.\n");
             }
             write_stdout(&out)?;
-            if s.cancelled {
+            if s.crashed {
+                Ok(ExitCode::from(70))
+            } else if s.cancelled {
                 Ok(ExitCode::from(130))
             } else {
                 Ok(ExitCode::SUCCESS)

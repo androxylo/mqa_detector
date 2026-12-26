@@ -88,8 +88,18 @@ fn noise_i16_stereo(frames: usize, seed: u64) -> Vec<i32> {
 }
 
 fn run_glitch(raw: &[i32]) -> (BTreeMap<String, f64>, DetectionRecord) {
-    let l: Vec<f64> = raw.chunks_exact(2).map(|p| p[0] as f64 / 32768.0).collect();
-    let r: Vec<f64> = raw.chunks_exact(2).map(|p| p[1] as f64 / 32768.0).collect();
+    let l: Vec<f64> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| p[0] as f64 / 32768.0)
+        .collect();
+    let r: Vec<f64> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| p[1] as f64 / 32768.0)
+        .collect();
     let mut g = GlitchDetector::new(44_100, 16, 2);
     // Feed in odd-sized chunks like the real decoder (4096-frame FLAC blocks).
     let mut i = 0;

@@ -39,6 +39,7 @@ fn identity(i: u64) -> FileIdentity {
     FileIdentity {
         size: 1000 + i,
         mtime: 100 + i as i64,
+        mtime_subsec_ns: 0,
         created_at: None,
         file_sha256: format!("{i:064x}"),
         head_hash: format!("{i:032x}"),

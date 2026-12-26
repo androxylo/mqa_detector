@@ -33,6 +33,7 @@ fn build_seeded_db() -> (PathBuf, PathBuf) {
     let identity = FileIdentity {
         size: 12345,
         mtime: 1_700_000_000,
+        mtime_subsec_ns: 0,
         created_at: Some(1_700_000_000),
         file_sha256: "a".repeat(64),
         head_hash: "b".repeat(32),

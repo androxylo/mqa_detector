@@ -288,7 +288,7 @@ pub fn compute_date_trends(
 
     // 2. Track-level trend summary
     let track_xy: Vec<(f64, f64)> = points.iter().map(|p| (p.ts as f64, p.score)).collect();
-    let track_level_score = compute_trend_summary(&track_xy, 2026_001);
+    let track_level_score = compute_trend_summary(&track_xy, 2_026_001);
 
     // 3. Directory-clustered trend summary (eliminates intra-album pseudoreplication!)
     let mut by_dir: BTreeMap<&(i64, String), Vec<&TrackPoint>> = BTreeMap::new();
@@ -333,7 +333,7 @@ pub fn compute_date_trends(
         .collect();
 
     let dir_xy: Vec<(f64, f64)> = dir_aggs.iter().map(|d| (d.ts, d.score)).collect();
-    let dir_level_score = compute_trend_summary(&dir_xy, 2026_002);
+    let dir_level_score = compute_trend_summary(&dir_xy, 2_026_002);
 
     // 4. Per-driver correlations (to explain WHY newer vs older differs)
     let mut drivers = Vec::new();

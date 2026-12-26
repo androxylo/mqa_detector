@@ -45,6 +45,7 @@ fn add_track(db: &mut Database, root_id: i64, n: u64, t: &Track<'_>) -> i64 {
     let identity = FileIdentity {
         size: 1000 + n,
         mtime: 1,
+        mtime_subsec_ns: 0,
         created_at: None,
         file_sha256: format!("{n:064x}"),
         head_hash: format!("{n:032x}"),

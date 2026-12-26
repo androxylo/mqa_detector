@@ -225,7 +225,7 @@ struct BiquadF64 {
 
 impl BiquadF64 {
     fn bs1770_shelf(fs: f64) -> Self {
-        let f0 = 1681.974_450_955_533_f64;
+        let f0 = 1_681.974_450_955_533_f64;
         let g_db = 3.999_843_853_973_347_f64;
         let q = 0.707_175_236_955_419_6_f64;
         let k = (PI * f0 / fs).tan();
@@ -988,10 +988,9 @@ impl DynamicsAnalyzer {
         metrics.insert("limiter_pct_01db".into(), limiter_pct_01db);
         metrics.insert("limiter_pct_05db".into(), limiter_pct_05db);
 
-        let (dyn_class, lw_verdict, lw_conf) = if duration_s < 2.0 || dr.is_none() {
-            ("unknown", DetectorVerdict::Inconclusive, 0.3)
-        } else {
-            let dr_v = dr.unwrap();
+        let (dyn_class, lw_verdict, lw_conf) = if let Some(dr_v) = dr
+            && duration_s >= 2.0
+        {
             let plr_v = plr.unwrap_or(dr_v + 2.0);
             if dr_v <= 5.0 || (clipped_pct >= 0.5 && clipped_runs >= 10) {
                 ("destroyed", DetectorVerdict::Positive, 0.95)
@@ -1004,6 +1003,8 @@ impl DynamicsAnalyzer {
             } else {
                 ("natural", DetectorVerdict::Negative, 0.95)
             }
+        } else {
+            ("unknown", DetectorVerdict::Inconclusive, 0.3)
         };
 
         detections.push(DetectionRecord::new(
@@ -1174,7 +1175,7 @@ mod tests {
         let n = fs as usize * dur_s;
 
         let mut dyn_l = vec![0.0; n];
-        for i in 0..n {
+        for (i, sample) in dyn_l.iter_mut().enumerate() {
             let t = i as f64 / fs as f64;
             let phase_in_half = i % (fs as usize / 2);
             let env = if phase_in_half < 400 {
@@ -1182,7 +1183,7 @@ mod tests {
             } else {
                 0.08
             };
-            dyn_l[i] = env * (2.0 * PI * 440.0 * t).sin();
+            *sample = env * (2.0 * PI * 440.0 * t).sin();
         }
 
         let mut a1 = DynamicsAnalyzer::new(fs, 16, false);

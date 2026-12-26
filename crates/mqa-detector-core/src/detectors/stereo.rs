@@ -175,13 +175,13 @@ impl StereoDetector {
             return;
         }
         let n = left.len().min(right.len());
-        if let Some(raw) = raw_lr_pairs {
-            if self.bit_exact_equal {
-                for pair in raw.chunks_exact(2).take(n) {
-                    if pair[0] != pair[1] {
-                        self.bit_exact_equal = false;
-                        break;
-                    }
+        if let Some(raw) = raw_lr_pairs
+            && self.bit_exact_equal
+        {
+            for pair in raw.as_chunks::<2>().0.iter().take(n) {
+                if pair[0] != pair[1] {
+                    self.bit_exact_equal = false;
+                    break;
                 }
             }
         }
@@ -510,8 +510,7 @@ impl StereoDetector {
         let sub_ms_time_offset = eligible_stereo
             && !is_pseudo_stereo
             && lag_res.is_consistent
-            && abs_lag >= 0.08
-            && abs_lag < 0.5
+            && (0.08..0.5).contains(&abs_lag)
             && lag_res.lag_corr >= 0.90
             && corr_gain >= 0.15;
 

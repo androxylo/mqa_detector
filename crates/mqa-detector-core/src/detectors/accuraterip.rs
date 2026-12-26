@@ -81,10 +81,10 @@ pub fn compute_disc_id(toc: &CuesheetToc) -> Option<AccurateRipDiscId> {
 }
 
 fn parse_track_position(header: &FlacHeaderInfo) -> (Option<bool>, Option<bool>) {
-    if let Some(toc) = &header.cuesheet_toc {
-        if toc.track_offsets_samples.len() == 1 {
-            return (Some(true), Some(true));
-        }
+    if let Some(toc) = &header.cuesheet_toc
+        && toc.track_offsets_samples.len() == 1
+    {
+        return (Some(true), Some(true));
     }
     let mut track_num: Option<u32> = None;
     let mut track_total: Option<u32> = None;
@@ -143,10 +143,10 @@ fn extract_tag_crcs(header: &FlacHeaderInfo) -> (Vec<u32>, bool) {
         let mut i = 0usize;
         while i + 9 < bytes.len() {
             if bytes[i] == b'[' && bytes[i + 9] == b']' {
-                if let Ok(inner) = std::str::from_utf8(&bytes[i + 1..i + 9]) {
-                    if let Some(crc) = parse_hex8(inner) {
-                        crcs.push(crc);
-                    }
+                if let Ok(inner) = std::str::from_utf8(&bytes[i + 1..i + 9])
+                    && let Some(crc) = parse_hex8(inner)
+                {
+                    crcs.push(crc);
                 }
                 i += 10;
             } else {
@@ -159,12 +159,11 @@ fn extract_tag_crcs(header: &FlacHeaderInfo) -> (Vec<u32>, bool) {
             .filter(|t| !t.is_empty())
             .collect();
         for pair in tokens.windows(2) {
-            if pair[0].eq_ignore_ascii_case("CRC") {
-                if let Some(crc) = parse_hex8(pair[1]) {
-                    if !crcs.contains(&crc) {
-                        crcs.push(crc);
-                    }
-                }
+            if pair[0].eq_ignore_ascii_case("CRC")
+                && let Some(crc) = parse_hex8(pair[1])
+                && !crcs.contains(&crc)
+            {
+                crcs.push(crc);
             }
         }
     }
@@ -215,7 +214,7 @@ impl AccurateRipDetector {
         if !self.applicable {
             return;
         }
-        for pair in interleaved.chunks_exact(2) {
+        for pair in interleaved.as_chunks::<2>().0 {
             let idx = self.frame_idx;
             self.frame_idx += 1;
 
@@ -234,14 +233,14 @@ impl AccurateRipDetector {
             }
 
             self.tail_ring.push_back((v1_c, v2_c, idx));
-            if self.tail_ring.len() > AR_LAST_SKIP_FRAMES {
-                if let Some((ov1, ov2, oidx)) = self.tail_ring.pop_front() {
-                    self.last_v1 = self.last_v1.wrapping_add(ov1);
-                    self.last_v2 = self.last_v2.wrapping_add(ov2);
-                    if oidx >= AR_FIRST_SKIP_FRAMES {
-                        self.only_v1 = self.only_v1.wrapping_add(ov1);
-                        self.only_v2 = self.only_v2.wrapping_add(ov2);
-                    }
+            if self.tail_ring.len() > AR_LAST_SKIP_FRAMES
+                && let Some((ov1, ov2, oidx)) = self.tail_ring.pop_front()
+            {
+                self.last_v1 = self.last_v1.wrapping_add(ov1);
+                self.last_v2 = self.last_v2.wrapping_add(ov2);
+                if oidx >= AR_FIRST_SKIP_FRAMES {
+                    self.only_v1 = self.only_v1.wrapping_add(ov1);
+                    self.only_v2 = self.only_v2.wrapping_add(ov2);
                 }
             }
         }
@@ -265,7 +264,8 @@ impl AccurateRipDetector {
             _ => (self.full_v1, self.full_v2, "middle"),
         };
 
-        let sector_aligned = self.frame_idx > 0 && (self.frame_idx % CD_SAMPLES_PER_FRAME) == 0;
+        let sector_aligned =
+            self.frame_idx > 0 && self.frame_idx.is_multiple_of(CD_SAMPLES_PER_FRAME);
         let disc_info = header.cuesheet_toc.as_ref().and_then(compute_disc_id);
         let (recorded_crcs, tag_says_inaccurate) = extract_tag_crcs(header);
 
@@ -338,7 +338,7 @@ mod tests {
     fn brute_ar(samples: &[i32], start: usize, end: usize) -> (u32, u32) {
         let mut v1 = 0u32;
         let mut v2 = 0u32;
-        for (idx, pair) in samples.chunks_exact(2).enumerate() {
+        for (idx, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
             if idx < start || idx >= end {
                 continue;
             }
@@ -399,7 +399,7 @@ mod tests {
 
         let frames = 588 * 10; // exact sector multiple
         let pcm: Vec<i32> = (0..frames * 2)
-            .map(|i| ((i * 13) % 10_000) as i32 - 5_000)
+            .map(|i| ((i * 13) % 10_000) - 5_000)
             .collect();
         let mut det = AccurateRipDetector::new(44_100, 16, 2);
         det.push_stereo_i32(&pcm);

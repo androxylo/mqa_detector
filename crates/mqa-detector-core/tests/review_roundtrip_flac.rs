@@ -58,7 +58,7 @@ fn gen_samples(rng: &mut Rng, pattern: u32, frames: usize, ch: usize, bits: u32)
         .map(|i| match pattern {
             0 => (min as i64 + (rng.next() % span as u64) as i64) as i32, // uniform full range
             1 => {
-                if (i / ch) % 2 == 0 {
+                if (i / ch).is_multiple_of(2) {
                     max
                 } else {
                     min

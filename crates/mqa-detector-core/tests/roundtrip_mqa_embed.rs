@@ -315,7 +315,7 @@ fn mqa_metamorphic_transforms() {
 
     // 1. Swap L/R -> identical detail (XOR is symmetric).
     let mut swapped = base.clone();
-    for pair in swapped.chunks_exact_mut(2) {
+    for pair in swapped.as_chunks_mut::<2>().0 {
         pair.swap(0, 1);
     }
     assert_eq!(run_det(&swapped, sr, bits).detail, base_rec.detail);
@@ -323,7 +323,7 @@ fn mqa_metamorphic_transforms() {
     // 2. XOR the same random mask into both L and R -> identical (L ^ R preserved).
     let mut rng = Rng(0xDEAD_BEEF);
     let mut xored = base.clone();
-    for pair in xored.chunks_exact_mut(2) {
+    for pair in xored.as_chunks_mut::<2>().0 {
         let m = (rng.next() & 0x00FF_FFFF) as i32;
         pair[0] ^= m;
         pair[1] ^= m;
@@ -332,7 +332,7 @@ fn mqa_metamorphic_transforms() {
 
     // 3. XOR R's plane p with xorshift bits -> sync destroyed.
     let mut corrupted = base.clone();
-    for pair in corrupted.chunks_exact_mut(2) {
+    for pair in corrupted.as_chunks_mut::<2>().0 {
         if (rng.next() & 1) == 1 {
             pair[1] ^= 1i32 << plane;
         }
@@ -346,7 +346,7 @@ fn mqa_metamorphic_transforms() {
     // 4. Add uniform noise of amplitude >= 2^(p+1) to R -> not Positive.
     let mut noisy = base.clone();
     let amp = 1i32 << (plane + 2);
-    for pair in noisy.chunks_exact_mut(2) {
+    for pair in noisy.as_chunks_mut::<2>().0 {
         let n = ((rng.next() % (2 * amp as u64)) as i32) - amp;
         pair[1] = pair[1].saturating_add(n);
     }
@@ -382,7 +382,7 @@ fn mqa_metamorphic_transforms() {
 
     // 8. Promote 2 -> 6 channels -> Negative with channels == 6 (via FLAC round-trip).
     let mut pcm6 = Vec::with_capacity(frames * 6);
-    for pair in base.chunks_exact(2) {
+    for pair in base.as_chunks::<2>().0 {
         pcm6.extend_from_slice(&[pair[0], pair[1], 0, 0, 0, 0]);
     }
     let tmp6 = TempFlac::new("meta_6ch");

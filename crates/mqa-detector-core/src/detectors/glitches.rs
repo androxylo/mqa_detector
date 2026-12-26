@@ -312,13 +312,13 @@ impl GlitchDetector {
     pub fn push_stereo(&mut self, left: &[f64], right: &[f64], raw_lr_pairs: Option<&[i32]>) {
         let n = left.len().min(right.len());
         if self.is_mono {
-            for i in 0..n {
+            for (i, &l) in left.iter().enumerate().take(n) {
                 let raw_l = raw_lr_pairs
                     .and_then(|p| p.get(i))
                     .copied()
-                    .unwrap_or_else(|| (left[i] * 32768.0).round() as i32);
-                self.drop_l.push_sample(raw_l, left[i]);
-                self.spike_l.push_norm(left[i]);
+                    .unwrap_or_else(|| (l * 32768.0).round() as i32);
+                self.drop_l.push_sample(raw_l, l);
+                self.spike_l.push_norm(l);
             }
             return;
         }
@@ -402,11 +402,15 @@ mod tests {
 
     fn run_stereo_raw(sr: u32, raw_lr: &[i32]) -> (BTreeMap<String, f64>, DetectionRecord) {
         let norm_l: Vec<f64> = raw_lr
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| p[0] as f64 / 32768.0)
             .collect();
         let norm_r: Vec<f64> = raw_lr
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| p[1] as f64 / 32768.0)
             .collect();
         let mut det = GlitchDetector::new(sr, 16, 2);

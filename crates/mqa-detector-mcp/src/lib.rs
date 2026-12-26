@@ -217,9 +217,7 @@ pub fn handle_jsonrpc_message(db_path: &Path, msg: &Value) -> Option<Value> {
     };
 
     // Valid notifications (no 'id') require no response per JSON-RPC 2.0 & MCP.
-    let Some(id) = id else {
-        return None;
-    };
+    let id = id?;
 
     let params = match obj.get("params") {
         None | Some(Value::Null) => json!({}),
@@ -717,27 +715,27 @@ fn validate_tool_call(name: &str, args: &Value) -> Result<ValidatedToolCall, Str
                 }
             };
             let min_score = parse_opt_f64(args, "min_score")?;
-            if let Some(s) = min_score {
-                if !(0.0..=100.0).contains(&s) {
-                    return Err(format!(
-                        "parameter 'min_score' must be between 0 and 100 (got {s})"
-                    ));
-                }
+            if let Some(s) = min_score
+                && !(0.0..=100.0).contains(&s)
+            {
+                return Err(format!(
+                    "parameter 'min_score' must be between 0 and 100 (got {s})"
+                ));
             }
             let max_score = parse_opt_f64(args, "max_score")?;
-            if let Some(s) = max_score {
-                if !(0.0..=100.0).contains(&s) {
-                    return Err(format!(
-                        "parameter 'max_score' must be between 0 and 100 (got {s})"
-                    ));
-                }
+            if let Some(s) = max_score
+                && !(0.0..=100.0).contains(&s)
+            {
+                return Err(format!(
+                    "parameter 'max_score' must be between 0 and 100 (got {s})"
+                ));
             }
-            if let (Some(lo), Some(hi)) = (min_score, max_score) {
-                if lo > hi {
-                    return Err(format!(
-                        "parameter 'min_score' ({lo}) must be <= 'max_score' ({hi})"
-                    ));
-                }
+            if let (Some(lo), Some(hi)) = (min_score, max_score)
+                && lo > hi
+            {
+                return Err(format!(
+                    "parameter 'min_score' ({lo}) must be <= 'max_score' ({hi})"
+                ));
             }
             Ok(ValidatedToolCall::SearchTracks {
                 filter: TrackSearchFilter {
@@ -1248,6 +1246,7 @@ struct EnrichedRecommendation {
     created_at: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_list_recommendations(
     db: &Database,
     album_only: bool,
@@ -1272,10 +1271,10 @@ fn tool_list_recommendations(
         if !include_partial && r.partial_album {
             continue;
         }
-        if let Some(md) = min_delta {
-            if r.delta < md {
-                continue;
-            }
+        if let Some(md) = min_delta
+            && r.delta < md
+        {
+            continue;
         }
 
         let current_flags = if let Some(cached) = flags_cache.get(&r.current_file_id) {
@@ -1599,6 +1598,7 @@ mod tests {
                 let id = mqa_detector_core::types::FileIdentity {
                     size: 1000 + i as u64,
                     mtime: 100,
+                    mtime_subsec_ns: 0,
                     created_at: None,
                     file_sha256: format!("{i:064x}"),
                     head_hash: format!("{i:032x}"),
@@ -1748,6 +1748,7 @@ mod review_tests {
             let ident = FileIdentity {
                 size: i as u64,
                 mtime: 0,
+                mtime_subsec_ns: 0,
                 created_at: None,
                 file_sha256: format!("{i:064x}"),
                 head_hash: format!("{i:032x}"),
@@ -1771,6 +1772,7 @@ mod review_tests {
         let ident = FileIdentity {
             size: 9,
             mtime: 0,
+            mtime_subsec_ns: 0,
             created_at: None,
             file_sha256: "f".repeat(64),
             head_hash: "f".repeat(32),

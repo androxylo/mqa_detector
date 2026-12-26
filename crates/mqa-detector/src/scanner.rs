@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, mpsc};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mqa_detector_core::detectors::{analyze_flac_file, analyze_flac_file_with_identity};
 use mqa_detector_core::flac::{FlacStreamReader, read_flac_header_only};
-use mqa_detector_core::hash::{compute_file_identity, stat_size_mtime};
+use mqa_detector_core::hash::{compute_file_identity, stat_size_mtime_ns};
 use mqa_detector_core::scoring::score_track;
 use mqa_detector_core::types::{DetectionRecord, DetectorVerdict, FileIdentity, TrackAnalysis};
 use mqa_detector_core::{CURRENT_CODE_CHECKSUM, DETECTOR_VERSION, RANKING_VERSION};
@@ -32,7 +32,37 @@ const PIPELINE_CHANNEL_BOUND: usize = 64;
 const DB_COMMIT_BATCH_SIZE: usize = 100;
 
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SCAN_SHUTDOWN_SYNC: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
 static CTRL_C_HANDLER_INSTALLED: Once = Once::new();
+
+fn scan_shutdown_sync() -> &'static (Mutex<bool>, Condvar) {
+    SCAN_SHUTDOWN_SYNC.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+struct ScanActiveGuard;
+
+impl ScanActiveGuard {
+    fn enter() -> Self {
+        let (lock, _) = scan_shutdown_sync();
+        if let Ok(mut done) = lock.lock() {
+            *done = false;
+        }
+        SCAN_ACTIVE.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ScanActiveGuard {
+    fn drop(&mut self) {
+        SCAN_ACTIVE.store(false, Ordering::SeqCst);
+        let (lock, cvar) = scan_shutdown_sync();
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
 
 #[cfg(windows)]
 unsafe extern "system" {
@@ -43,8 +73,36 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn windows_ctrl_handler(_ctrl_type: u32) -> i32 {
+unsafe extern "system" fn windows_ctrl_handler(ctrl_type: u32) -> i32 {
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
     CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+    if matches!(
+        ctrl_type,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) && SCAN_ACTIVE.load(Ordering::SeqCst)
+    {
+        let (lock, cvar) = scan_shutdown_sync();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        if let Ok(mut done) = lock.lock() {
+            while !*done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match cvar.wait_timeout(done, remaining) {
+                    Ok((g, res)) => {
+                        done = g;
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
     1 // Handled — allow graceful flush of current DB batch and `finish_run`.
 }
 
@@ -54,7 +112,7 @@ unsafe extern "C" {
 }
 
 #[cfg(unix)]
-extern "C" fn unix_sigint_handler(_sig: i32) {
+extern "C" fn unix_cancel_handler(_sig: i32) {
     CANCEL_REQUESTED.store(true, Ordering::SeqCst);
 }
 
@@ -66,8 +124,12 @@ fn install_ctrl_c_handler() {
         }
         #[cfg(unix)]
         unsafe {
+            const SIGHUP: i32 = 1;
             const SIGINT: i32 = 2;
-            let _ = signal(SIGINT, unix_sigint_handler);
+            const SIGTERM: i32 = 15;
+            let _ = signal(SIGHUP, unix_cancel_handler);
+            let _ = signal(SIGINT, unix_cancel_handler);
+            let _ = signal(SIGTERM, unix_cancel_handler);
         }
     });
 }
@@ -348,6 +410,7 @@ pub struct ScanSummary {
     pub errors: usize,
     pub failed_dirs: usize,
     pub cancelled: bool,
+    pub crashed: bool,
     pub total_audio_s: f64,
     pub elapsed_s: f64,
 }
@@ -360,7 +423,12 @@ struct QueuedTask {
 
 enum WorkerOutcome {
     /// Checksum matched existing DB row (`--verify-checksum` or mtime/size touch); only refresh stat.
-    StatRefresh { file_id: i64, size: u64, mtime: i64 },
+    StatRefresh {
+        file_id: i64,
+        size: u64,
+        mtime: i64,
+        mtime_subsec_ns: u32,
+    },
     /// Potential move or retag fast path (M8) — worker skipped full audio decode.
     TryRekey {
         abs_path: PathBuf,
@@ -378,7 +446,7 @@ enum WorkerOutcome {
         analysis: Box<TrackAnalysis>,
         fingerprint: Option<Vec<u8>>,
     },
-    /// Decode error, IO error, or caught worker panic (H1).
+    /// Decode error or IO error (H1).
     Failed {
         rel_path: String,
         identity: FileIdentity,
@@ -386,6 +454,11 @@ enum WorkerOutcome {
     },
     /// File disappeared or could not be hashed before analysis.
     HashError {
+        rel_path: String,
+        error_message: String,
+    },
+    /// Internal worker panic isolated by `catch_unwind` (N5).
+    WorkerPanic {
         rel_path: String,
         error_message: String,
     },
@@ -415,9 +488,11 @@ fn analyze_one_isolated(abs_path: &Path) -> Result<(Box<TrackAnalysis>, Option<V
     }
 }
 
+type IsolatedAnalysisWithIdentity = (FileIdentity, Box<TrackAnalysis>, Option<Vec<u8>>);
+
 fn analyze_one_with_identity_isolated(
     abs_path: &Path,
-) -> Result<(FileIdentity, Box<TrackAnalysis>, Option<Vec<u8>>), String> {
+) -> Result<IsolatedAnalysisWithIdentity, String> {
     let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
         analyze_flac_file_with_identity(abs_path).map(|(identity, mut analysis)| {
             let fp = compute_chromaprint_bytes(&analysis.chromaprint_pcm_11025);
@@ -458,10 +533,10 @@ fn verify_flac_audio_matches_md5(path: &Path, expected_md5: &str) -> bool {
                 Err(_) => return false,
             }
         }
-        if let Some(exp) = expected_samples {
-            if reader.decoded_frames() != exp {
-                return false;
-            }
+        if let Some(exp) = expected_samples
+            && reader.decoded_frames() != exp
+        {
+            return false;
         }
         reader.computed_md5() == Some(expected_md5)
     }));
@@ -525,34 +600,32 @@ fn process_queued_task(
                     file_id: *file_id,
                     size: identity.size,
                     mtime: identity.mtime,
+                    mtime_subsec_ns: identity.mtime_subsec_ns,
                 };
             }
             // Bytes changed on an existing path: check FLAC header STREAMINFO MD5 AND verify
             // decoded audio frames match that MD5 before taking the M8 retag fast path (M18).
-            if !fresh_md5s.is_empty() {
-                if let Ok(hdr) = read_flac_header_only(&task.abs_path) {
-                    if let Some(md5) = hdr.streaminfo_md5.as_deref() {
-                        if fresh_md5s.contains(md5)
-                            && verify_flac_audio_matches_md5(&task.abs_path, md5)
-                        {
-                            let dur = if hdr.sample_rate > 0 {
-                                hdr.total_samples
-                                    .map(|ts| (ts as f64) / f64::from(hdr.sample_rate))
-                            } else {
-                                None
-                            };
-                            return WorkerOutcome::TryRekey {
-                                abs_path: task.abs_path.clone(),
-                                rel_path: task.rel_path.clone(),
-                                identity,
-                                streaminfo_md5: hdr.streaminfo_md5,
-                                duration_s: dur,
-                                tags: Some(hdr.tags),
-                                vendor_string: Some(hdr.vendor_string),
-                            };
-                        }
-                    }
-                }
+            if !fresh_md5s.is_empty()
+                && let Ok(hdr) = read_flac_header_only(&task.abs_path)
+                && let Some(md5) = hdr.streaminfo_md5.as_deref()
+                && fresh_md5s.contains(md5)
+                && verify_flac_audio_matches_md5(&task.abs_path, md5)
+            {
+                let dur = if hdr.sample_rate > 0 {
+                    hdr.total_samples
+                        .map(|ts| (ts as f64) / f64::from(hdr.sample_rate))
+                } else {
+                    None
+                };
+                return WorkerOutcome::TryRekey {
+                    abs_path: task.abs_path.clone(),
+                    rel_path: task.rel_path.clone(),
+                    identity,
+                    streaminfo_md5: hdr.streaminfo_md5,
+                    duration_s: dur,
+                    tags: Some(hdr.tags),
+                    vendor_string: Some(hdr.vendor_string),
+                };
             }
         }
         FileFreshness::StaleOrMissing => {
@@ -569,30 +642,27 @@ fn process_queued_task(
                 };
             }
             // M8 + M18 move + retag fast path: STREAMINFO MD5 header match verified against decoded audio
-            if !fresh_md5s.is_empty() {
-                if let Ok(hdr) = read_flac_header_only(&task.abs_path) {
-                    if let Some(md5) = hdr.streaminfo_md5.as_deref() {
-                        if fresh_md5s.contains(md5)
-                            && verify_flac_audio_matches_md5(&task.abs_path, md5)
-                        {
-                            let dur = if hdr.sample_rate > 0 {
-                                hdr.total_samples
-                                    .map(|ts| (ts as f64) / f64::from(hdr.sample_rate))
-                            } else {
-                                None
-                            };
-                            return WorkerOutcome::TryRekey {
-                                abs_path: task.abs_path.clone(),
-                                rel_path: task.rel_path.clone(),
-                                identity,
-                                streaminfo_md5: hdr.streaminfo_md5,
-                                duration_s: dur,
-                                tags: Some(hdr.tags),
-                                vendor_string: Some(hdr.vendor_string),
-                            };
-                        }
-                    }
-                }
+            if !fresh_md5s.is_empty()
+                && let Ok(hdr) = read_flac_header_only(&task.abs_path)
+                && let Some(md5) = hdr.streaminfo_md5.as_deref()
+                && fresh_md5s.contains(md5)
+                && verify_flac_audio_matches_md5(&task.abs_path, md5)
+            {
+                let dur = if hdr.sample_rate > 0 {
+                    hdr.total_samples
+                        .map(|ts| (ts as f64) / f64::from(hdr.sample_rate))
+                } else {
+                    None
+                };
+                return WorkerOutcome::TryRekey {
+                    abs_path: task.abs_path.clone(),
+                    rel_path: task.rel_path.clone(),
+                    identity,
+                    streaminfo_md5: hdr.streaminfo_md5,
+                    duration_s: dur,
+                    tags: Some(hdr.tags),
+                    vendor_string: Some(hdr.vendor_string),
+                };
             }
         }
     }
@@ -629,9 +699,9 @@ fn run_queued_task_isolated(
             } else {
                 "unknown panic".to_string()
             };
-            WorkerOutcome::HashError {
+            WorkerOutcome::WorkerPanic {
                 rel_path: task.rel_path.clone(),
-                error_message: format!("scan worker panicked: {msg}"),
+                error_message: format!("analysis panicked: {msg}"),
             }
         }
     }
@@ -668,6 +738,7 @@ pub fn scan_folder(
 
     install_ctrl_c_handler();
     CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    let _scan_active_guard = ScanActiveGuard::enter();
 
     let started = Instant::now();
     let canonical = std::fs::canonicalize(folder)
@@ -978,7 +1049,7 @@ fn run_scan_body(
             summary.cancelled = true;
             break;
         }
-        let (size, mtime) = match stat_size_mtime(&abs_path) {
+        let (size, mtime, mtime_subsec_ns) = match stat_size_mtime_ns(&abs_path) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("warning: {}", sanitize_terminal_single_line(&e));
@@ -989,21 +1060,22 @@ fn run_scan_body(
         };
 
         let freshness = db
-            .check_file_freshness(
+            .check_file_freshness_ns(
                 root_id,
                 &rel_path,
                 size,
                 mtime,
+                mtime_subsec_ns,
                 DETECTOR_VERSION,
                 CURRENT_CODE_CHECKSUM,
             )
             .map_err(|e| format!("DB freshness query failed: {e}"))?;
 
-        if let FileFreshness::UpToDate { .. } = &freshness {
-            if !opts.verify_checksum {
-                summary.skipped_unchanged += 1;
-                continue;
-            }
+        if let FileFreshness::UpToDate { .. } = &freshness
+            && !opts.verify_checksum
+        {
+            summary.skipped_unchanged += 1;
+            continue;
         }
         queue.push(QueuedTask {
             abs_path,
@@ -1030,14 +1102,13 @@ fn run_scan_body(
                     let _ = sender.send(outcome);
                 });
             };
-            if let Some(n) = jobs {
-                if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+            if let Some(n) = jobs
+                && let Ok(pool) = rayon::ThreadPoolBuilder::new()
                     .num_threads(n.max(1))
                     .build()
-                {
-                    pool.install(run_pool);
-                    return;
-                }
+            {
+                pool.install(run_pool);
+                return;
             }
             run_pool();
         });
@@ -1069,7 +1140,7 @@ fn run_scan_body(
             let item = BatchWriteItem::Analyzed {
                 rel_path,
                 identity,
-                analysis,
+                analysis: Box::new(analysis),
                 fingerprint: fp.map(|b| (CHROMAPRINT_ALGO.to_string(), b)),
                 score: score_opt,
             };
@@ -1113,8 +1184,9 @@ fn run_scan_body(
                     file_id,
                     size,
                     mtime,
+                    mtime_subsec_ns,
                 } => {
-                    if let Err(e) = db.update_file_stat(file_id, size, mtime) {
+                    if let Err(e) = db.update_file_stat_ns(file_id, size, mtime, mtime_subsec_ns) {
                         write_err = Some(format!("failed to update file stat: {e}"));
                         break;
                     }
@@ -1220,6 +1292,19 @@ fn run_scan_body(
                     errored_rel.push(rel_path);
                     summary.errors += 1;
                 }
+                WorkerOutcome::WorkerPanic {
+                    rel_path,
+                    error_message,
+                } => {
+                    eprintln!(
+                        "warning: analysis panicked on '{}': {}",
+                        sanitize_terminal_single_line(&rel_path),
+                        sanitize_terminal_single_line(&error_message)
+                    );
+                    errored_rel.push(rel_path);
+                    summary.errors += 1;
+                    summary.crashed = true;
+                }
             }
 
             if pending_batch.len() >= DB_COMMIT_BATCH_SIZE {
@@ -1246,18 +1331,17 @@ fn run_scan_body(
         }
 
         // Flush remaining items in final batch even on cancellation or prior non-batch error (H1)
-        if !pending_batch.is_empty() {
-            if let Err(e) = db.upsert_track_batch(
+        if !pending_batch.is_empty()
+            && let Err(e) = db.upsert_track_batch(
                 root_id,
                 Some(run_id),
                 DETECTOR_VERSION,
                 CURRENT_CODE_CHECKSUM,
                 &pending_batch,
-            ) {
-                if write_err.is_none() {
-                    write_err = Some(format!("failed to commit final analysis batch: {e}"));
-                }
-            }
+            )
+            && write_err.is_none()
+        {
+            write_err = Some(format!("failed to commit final analysis batch: {e}"));
         }
 
         if write_err.is_some() {
@@ -1270,9 +1354,9 @@ fn run_scan_body(
         }
         if producer_panicked {
             eprintln!(
-                "warning: scan worker pool panicked; marking scan incomplete and skipping purges"
+                "error: scan worker pool panicked; marking scan incomplete and skipping purges (internal error, please report)"
             );
-            summary.cancelled = true;
+            summary.crashed = true;
             summary.errors += 1;
         }
         if CANCEL_REQUESTED.load(Ordering::Relaxed) {
@@ -1280,11 +1364,12 @@ fn run_scan_body(
         }
     }
 
-    // 5. M1 + M20 + SYS-2: Purge leftover stale-code rows ONLY after a full, non-cancelled scan
-    // finishes (never during `--sample`, `--file-list`, cancelled runs, or empty/unmounted roots),
-    // and only for files that were actually rediscovered and did not error this run. Absent rows
+    // 5. M1 + M20 + SYS-2: Purge leftover stale-code rows ONLY after a full, non-cancelled, non-crashed
+    // scan finishes (never during `--sample`, `--file-list`, cancelled/crashed runs, or empty/unmounted
+    // roots), and only for files that were actually rediscovered and did not error this run. Absent rows
     // are deferred to `purge_missing_in_root_safe` so the H2/20% guard always sees them.
     if !summary.cancelled
+        && !summary.crashed
         && opts.sample.is_none()
         && opts.file_list.is_none()
         && (!present_rel.is_empty() || opts.force)
@@ -1305,8 +1390,8 @@ fn run_scan_body(
     }
 
     // 6. H2 + H5 + M12: Safely purge DB records for files deleted from disk under this root
-    // (skipped if scan was cancelled, targeted `--file-list`, or subtrees were protected/unreadable).
-    if !summary.cancelled && opts.file_list.is_none() {
+    // (skipped if scan was cancelled/crashed, targeted `--file-list`, or subtrees were protected/unreadable).
+    if !summary.cancelled && !summary.crashed && opts.file_list.is_none() {
         summary.missing_purged = db.purge_missing_in_root_safe(
             root_id,
             present_rel,
@@ -1334,21 +1419,21 @@ mod worker_panic_tests {
                 } else {
                     "unknown panic".to_string()
                 };
-                WorkerOutcome::HashError {
+                WorkerOutcome::WorkerPanic {
                     rel_path: rel_path.to_string(),
-                    error_message: format!("scan worker panicked: {msg}"),
+                    error_message: format!("analysis panicked: {msg}"),
                 }
             }
         }
     }
 
     #[test]
-    fn worker_panic_maps_to_hash_error_instead_of_aborting_pool() {
+    fn worker_panic_maps_to_worker_panic_instead_of_aborting_pool() {
         let outcome = isolate_with("Album/bad.flac", || {
             panic!("simulated metadata parser panic");
         });
         match outcome {
-            WorkerOutcome::HashError {
+            WorkerOutcome::WorkerPanic {
                 rel_path,
                 error_message,
             } => {
@@ -1358,7 +1443,7 @@ mod worker_panic_tests {
                     "got: {error_message}"
                 );
             }
-            _ => panic!("expected WorkerOutcome::HashError on worker panic"),
+            _ => panic!("expected WorkerOutcome::WorkerPanic on worker panic"),
         }
     }
 }

@@ -255,9 +255,9 @@ fn mcp_handles_missing_db_and_empty_db_strictly_readonly() {
         ],
     );
     assert_eq!(resps.len(), 6);
-    for i in 0..5 {
-        let (is_err, _) = parse_tool_payload(&resps[i]);
-        assert!(!is_err, "empty-DB tool #{i} must not error: {}", resps[i]);
+    for (i, resp) in resps.iter().enumerate().take(5) {
+        let (is_err, _) = parse_tool_payload(resp);
+        assert!(!is_err, "empty-DB tool #{i} must not error: {resp}");
     }
     let (is_err_missing, _) = parse_tool_payload(&resps[5]);
     assert!(

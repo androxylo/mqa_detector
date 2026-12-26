@@ -77,15 +77,15 @@ impl<'a> AlternativeIndex<'a> {
         let mut by_norm_title: HashMap<&'a str, Vec<usize>> = HashMap::new();
 
         for (idx, alt) in alts.iter().enumerate() {
-            if let Some(mbid) = alt.mbid.as_deref() {
-                if !mbid.is_empty() {
-                    by_mbid.entry(mbid).or_default().push(idx);
-                }
+            if let Some(mbid) = alt.mbid.as_deref()
+                && !mbid.is_empty()
+            {
+                by_mbid.entry(mbid).or_default().push(idx);
             }
-            if let Some(isrc) = alt.isrc.as_deref() {
-                if !isrc.is_empty() {
-                    by_isrc.entry(isrc).or_default().push(idx);
-                }
+            if let Some(isrc) = alt.isrc.as_deref()
+                && !isrc.is_empty()
+            {
+                by_isrc.entry(isrc).or_default().push(idx);
             }
             if alt.fp_u32.len() >= 8 {
                 let bucket = duration_bucket(alt.view.file.duration_s);
@@ -138,10 +138,10 @@ fn is_disc_subfolder(segment: &str) -> bool {
     match tokens.as_slice() {
         [single] => {
             for prefix in ["disc", "disk", "cd"] {
-                if let Some(rest) = single.strip_prefix(prefix) {
-                    if is_disc_num(rest) {
-                        return true;
-                    }
+                if let Some(rest) = single.strip_prefix(prefix)
+                    && is_disc_num(rest)
+                {
+                    return true;
                 }
             }
             false
@@ -285,7 +285,7 @@ pub fn run_comparison(
     // identical folder names don't merge, while Disc 1 / CD 2 subfolders of the same album do.
     let mut album_stats: BTreeMap<(i64, String), AlbumAcc> = BTreeMap::new();
 
-    for (pri, match_opt) in primaries.iter().zip(match_results.into_iter()) {
+    for (pri, match_opt) in primaries.iter().zip(match_results) {
         let album_key = (pri.view.file.root_id, pri.album_dir.clone());
         let entry = album_stats.entry(album_key).or_default();
         entry.total += 1;
@@ -627,16 +627,15 @@ fn rank_candidates(
 }
 
 /// H3: Verify MBID/ISRC candidates against duration (<= 10 s) and Chromaprint similarity (when
+type IdMatchTuple = (usize, Option<f64>, isize);
+
 /// both fingerprints exist). Returns `(verified, demoted_tag_only)`.
 fn partition_id_candidates(
     pri: &PreparedTrack,
     cands: &[usize],
     alts: &[PreparedTrack],
     opts: &CompareOptions,
-) -> (
-    Vec<(usize, Option<f64>, isize)>,
-    Vec<(usize, Option<f64>, isize)>,
-) {
+) -> (Vec<IdMatchTuple>, Vec<IdMatchTuple>) {
     let mut verified = Vec::new();
     let mut demoted = Vec::new();
     for &idx in cands {
@@ -689,66 +688,65 @@ fn find_ranked_matches(
     }
 
     // 1. Exact MusicBrainz Recording ID match, verified against audio & duration (H3 + H4 + M21)
-    if let Some(mbid) = pri.mbid.as_deref() {
-        if let Some(cands) = index.by_mbid.get(mbid) {
-            let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
-            for (idx, _sim, shift) in rank_candidates(pri, &verified, index.alts, opts) {
-                push_unique(
-                    &mut results,
-                    &mut seen,
-                    MatchResult {
-                        cand_idx: idx,
-                        method: "mbid",
-                        confidence: 1.0,
-                        shift_frames: shift,
-                        can_recommend: true,
-                    },
-                );
-            }
-            if weak_tag_id_fallback.is_none() {
-                if let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts) {
-                    weak_tag_id_fallback = Some(MatchResult {
-                        cand_idx: idx,
-                        method: "mbid_tag_only",
-                        confidence: 0.40,
-                        shift_frames: shift,
-                        can_recommend: false,
-                    });
-                }
-            }
+    if let Some(mbid) = pri.mbid.as_deref()
+        && let Some(cands) = index.by_mbid.get(mbid)
+    {
+        let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
+        for (idx, _sim, shift) in rank_candidates(pri, &verified, index.alts, opts) {
+            push_unique(
+                &mut results,
+                &mut seen,
+                MatchResult {
+                    cand_idx: idx,
+                    method: "mbid",
+                    confidence: 1.0,
+                    shift_frames: shift,
+                    can_recommend: true,
+                },
+            );
+        }
+        if weak_tag_id_fallback.is_none()
+            && let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts)
+        {
+            weak_tag_id_fallback = Some(MatchResult {
+                cand_idx: idx,
+                method: "mbid_tag_only",
+                confidence: 0.40,
+                shift_frames: shift,
+                can_recommend: false,
+            });
         }
     }
 
     // 2. Exact ISRC match, verified against audio & duration (H3 + H4 + M21)
-    if results.len() < MAX_RANKED_CANDIDATES {
-        if let Some(isrc) = pri.isrc.as_deref() {
-            if let Some(cands) = index.by_isrc.get(isrc) {
-                let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
-                for (idx, _sim, shift) in rank_candidates(pri, &verified, index.alts, opts) {
-                    push_unique(
-                        &mut results,
-                        &mut seen,
-                        MatchResult {
-                            cand_idx: idx,
-                            method: "isrc",
-                            confidence: 0.98,
-                            shift_frames: shift,
-                            can_recommend: true,
-                        },
-                    );
-                }
-                if weak_tag_id_fallback.is_none() {
-                    if let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts) {
-                        weak_tag_id_fallback = Some(MatchResult {
-                            cand_idx: idx,
-                            method: "isrc_tag_only",
-                            confidence: 0.40,
-                            shift_frames: shift,
-                            can_recommend: false,
-                        });
-                    }
-                }
-            }
+    if results.len() < MAX_RANKED_CANDIDATES
+        && let Some(isrc) = pri.isrc.as_deref()
+        && let Some(cands) = index.by_isrc.get(isrc)
+    {
+        let (verified, demoted) = partition_id_candidates(pri, cands, index.alts, opts);
+        for (idx, _sim, shift) in rank_candidates(pri, &verified, index.alts, opts) {
+            push_unique(
+                &mut results,
+                &mut seen,
+                MatchResult {
+                    cand_idx: idx,
+                    method: "isrc",
+                    confidence: 0.98,
+                    shift_frames: shift,
+                    can_recommend: true,
+                },
+            );
+        }
+        if weak_tag_id_fallback.is_none()
+            && let Some((idx, _sim, shift)) = pick_best_demoted(&demoted, index.alts)
+        {
+            weak_tag_id_fallback = Some(MatchResult {
+                cand_idx: idx,
+                method: "isrc_tag_only",
+                confidence: 0.40,
+                shift_frames: shift,
+                can_recommend: false,
+            });
         }
     }
 
@@ -791,46 +789,44 @@ fn find_ranked_matches(
     if results.len() < MAX_RANKED_CANDIDATES
         && !pri.norm_title.is_empty()
         && !pri.norm_artist.is_empty()
+        && let Some(cands) = index.by_norm_title.get(pri.norm_title.as_str())
     {
-        if let Some(cands) = index.by_norm_title.get(pri.norm_title.as_str()) {
-            let eligible: Vec<(usize, Option<f64>, isize)> = cands
-                .iter()
-                .copied()
-                .filter(|&idx| {
-                    let cand = &index.alts[idx];
-                    let fp_unavailable = pri.fp_u32.len() < 8 || cand.fp_u32.len() < 8;
-                    if !fp_unavailable {
-                        return false;
-                    }
-                    let dur_ok =
-                        (pri.view.file.duration_s - cand.view.file.duration_s).abs() <= 2.0;
-                    let artist_ok = pri.norm_artist == cand.norm_artist;
-                    dur_ok && artist_ok
-                })
-                .map(|idx| (idx, None, 0))
-                .collect();
-            for (idx, _, _) in rank_candidates(pri, &eligible, index.alts, opts) {
-                push_unique(
-                    &mut results,
-                    &mut seen,
-                    MatchResult {
-                        cand_idx: idx,
-                        method: "normalized_tags",
-                        confidence: 0.80,
-                        shift_frames: 0,
-                        can_recommend: true,
-                    },
-                );
-            }
+        let eligible: Vec<(usize, Option<f64>, isize)> = cands
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let cand = &index.alts[idx];
+                let fp_unavailable = pri.fp_u32.len() < 8 || cand.fp_u32.len() < 8;
+                if !fp_unavailable {
+                    return false;
+                }
+                let dur_ok = (pri.view.file.duration_s - cand.view.file.duration_s).abs() <= 2.0;
+                let artist_ok = pri.norm_artist == cand.norm_artist;
+                dur_ok && artist_ok
+            })
+            .map(|idx| (idx, None, 0))
+            .collect();
+        for (idx, _, _) in rank_candidates(pri, &eligible, index.alts, opts) {
+            push_unique(
+                &mut results,
+                &mut seen,
+                MatchResult {
+                    cand_idx: idx,
+                    method: "normalized_tags",
+                    confidence: 0.80,
+                    shift_frames: 0,
+                    can_recommend: true,
+                },
+            );
         }
     }
 
     // 5. H3: If only a disagreeing MBID/ISRC tag match existed and no audio match was found,
     // return the demoted tag-only match (can_recommend = false).
-    if results.is_empty() {
-        if let Some(weak) = weak_tag_id_fallback {
-            results.push(weak);
-        }
+    if results.is_empty()
+        && let Some(weak) = weak_tag_id_fallback
+    {
+        results.push(weak);
     }
 
     results
@@ -930,16 +926,16 @@ fn has_non_auth_hard_gate(hard_gate: &str) -> bool {
 fn is_same_master(a: &FullFileView, b: &FullFileView, fp_shift_frames: isize) -> Option<bool> {
     let dr_a = a.metrics.get("dr").copied();
     let dr_b = b.metrics.get("dr").copied();
-    if let (Some(da), Some(db)) = (dr_a, dr_b) {
-        if (da - db).abs() > 1.0 {
-            return Some(false);
-        }
+    if let (Some(da), Some(db)) = (dr_a, dr_b)
+        && (da - db).abs() > 1.0
+    {
+        return Some(false);
     }
 
-    if let (Some(&la), Some(&lb)) = (a.metrics.get("lra"), b.metrics.get("lra")) {
-        if (la - lb).abs() > 1.5 {
-            return Some(false);
-        }
+    if let (Some(&la), Some(&lb)) = (a.metrics.get("lra"), b.metrics.get("lra"))
+        && (la - lb).abs() > 1.5
+    {
+        return Some(false);
     }
 
     let shift_secs = (fp_shift_frames as f64 / CHROMAPRINT_FRAME_RATE_HZ).round() as isize;
@@ -989,14 +985,13 @@ fn evaluate_replacement(
 
     // Always protect dynamics — never let a brickwalled, missing-DR, or NaN-DR candidate beat a
     // healthy dynamic track, even when rescuing an MQA or lossy hard-gated file.
-    if current.file.status == "ok" {
-        if let Some(&dr_cur) = current.metrics.get("dr") {
-            if dr_cur.is_finite() {
-                match candidate.metrics.get("dr").copied() {
-                    Some(dr_cand) if dr_cand.is_finite() && dr_cand >= dr_cur - 1.0 => {}
-                    _ => return None,
-                }
-            }
+    if current.file.status == "ok"
+        && let Some(&dr_cur) = current.metrics.get("dr")
+        && dr_cur.is_finite()
+    {
+        match candidate.metrics.get("dr").copied() {
+            Some(dr_cand) if dr_cand.is_finite() && dr_cand >= dr_cur - 1.0 => {}
+            _ => return None,
         }
     }
 
@@ -1031,10 +1026,10 @@ fn evaluate_replacement(
         if let Some(&dr) = v.metrics.get("dr") {
             tags.push(format!("DR{:.0}", dr.round()));
         }
-        if let Some(s) = &v.score {
-            if let Some(g) = &s.hard_gate {
-                tags.push(format!("GATE:{g}"));
-            }
+        if let Some(s) = &v.score
+            && let Some(g) = &s.hard_gate
+        {
+            tags.push(format!("GATE:{g}"));
         }
         tags.join(", ")
     };
@@ -1150,6 +1145,7 @@ mod tests {
         assert!(rec.0 > 40.0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_prepared(
         id: i64,
         score: f64,

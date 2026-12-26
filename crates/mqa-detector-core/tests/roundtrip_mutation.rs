@@ -55,7 +55,7 @@ fn encode_flac(samples: &[i32], sr: u32, bits: u32, ch: u8, total: Option<u64>) 
 
 fn gen_variant(seed: u64, sr: u32, bits: u32, ch: u8, frames: usize) -> Vec<u8> {
     let mut rng = Rng(seed);
-    let max = ((1i64 << (bits - 1)) - 1) as i64;
+    let max = (1i64 << (bits - 1)) - 1;
     let mut samples = Vec::with_capacity(frames * usize::from(ch));
     for _ in 0..frames * usize::from(ch) {
         let v = ((rng.next() % (max as u64)) as i64) - (max / 2);

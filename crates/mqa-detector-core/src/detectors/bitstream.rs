@@ -263,11 +263,11 @@ impl BitstreamDetector {
             }
             if let Some(mut p) = self.pend_iec_be.take() {
                 if let Some((spos, _, pc, pd)) = p.push(word) {
-                    if let Some((dtype, min_w)) = validate_iec_header(pc, pd) {
-                        if self.iec_be.record_valid_hit(spos, min_w) || self.iec_data_type.is_none()
-                        {
-                            self.iec_data_type = Some(dtype);
-                        }
+                    if let Some((dtype, min_w)) = validate_iec_header(pc, pd)
+                        && (self.iec_be.record_valid_hit(spos, min_w)
+                            || self.iec_data_type.is_none())
+                    {
+                        self.iec_data_type = Some(dtype);
                     }
                 } else {
                     self.pend_iec_be = Some(p);
@@ -277,11 +277,10 @@ impl BitstreamDetector {
                 if let Some((spos, _, pc_le, pd_le)) = p.push(word) {
                     if let Some((dtype, min_w)) =
                         validate_iec_header(pc_le.swap_bytes(), pd_le.swap_bytes())
+                        && (self.iec_le.record_valid_hit(spos, min_w)
+                            || self.iec_data_type.is_none())
                     {
-                        if self.iec_le.record_valid_hit(spos, min_w) || self.iec_data_type.is_none()
-                        {
-                            self.iec_data_type = Some(dtype);
-                        }
+                        self.iec_data_type = Some(dtype);
                     }
                 } else {
                     self.pend_iec_le = Some(p);

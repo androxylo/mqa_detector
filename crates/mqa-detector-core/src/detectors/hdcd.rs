@@ -152,15 +152,15 @@ impl BitDepthAndHdcdDetector {
         self.frames += n as u64;
 
         // HDCD is strictly 44.1 kHz (16-bit or zero-padded 24-bit) PCM.
-        if self.sample_rate == 44_100 {
-            if let Some(pairs) = raw_lr_pairs {
-                let s16 = self.shift_to_16;
-                for pair in pairs.chunks_exact(2) {
-                    self.hdcd_l
-                        .push_lsb(u64::from(((pair[0] >> s16) & 1) as u32));
-                    self.hdcd_r
-                        .push_lsb(u64::from(((pair[1] >> s16) & 1) as u32));
-                }
+        if self.sample_rate == 44_100
+            && let Some(pairs) = raw_lr_pairs
+        {
+            let s16 = self.shift_to_16;
+            for pair in pairs.as_chunks::<2>().0 {
+                self.hdcd_l
+                    .push_lsb(u64::from(((pair[0] >> s16) & 1) as u32));
+                self.hdcd_r
+                    .push_lsb(u64::from(((pair[1] >> s16) & 1) as u32));
             }
         }
     }

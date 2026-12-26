@@ -196,6 +196,7 @@ fn gen_identity(rng: &mut Rng, i: usize) -> FileIdentity {
         } else {
             rng.next() as i64
         },
+        mtime_subsec_ns: 0,
         created_at: match rng.below(3) {
             0 => None,
             1 => Some(times[rng.below(times.len())]),
@@ -385,7 +386,7 @@ fn review_track_analysis_batch_store_load_roundtrip_generated() {
         items.push(BatchWriteItem::Analyzed {
             rel_path: rel,
             identity,
-            analysis,
+            analysis: Box::new(analysis),
             fingerprint: fp,
             score,
         });
@@ -973,14 +974,14 @@ fn review_nan_confidence_does_not_poison_batch() {
         BatchWriteItem::Analyzed {
             rel_path: "good.flac".into(),
             identity: gen_identity(&mut rng, 1),
-            analysis: good,
+            analysis: Box::new(good),
             fingerprint: Some(("chromaprint_v2".into(), vec![1, 2, 3, 4])),
             score: None,
         },
         BatchWriteItem::Analyzed {
             rel_path: "bad.flac".into(),
             identity: gen_identity(&mut rng, 2),
-            analysis: bad,
+            analysis: Box::new(bad),
             fingerprint: Some(("chromaprint_v2".into(), vec![5, 6, 7, 8])),
             score: None,
         },

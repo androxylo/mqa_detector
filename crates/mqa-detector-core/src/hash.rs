@@ -37,22 +37,28 @@ pub fn fnv1a_128_hex(data: &[u8]) -> String {
     format!("{h:032x}")
 }
 
-/// Read file metadata `(size, mtime_secs, created_at_secs)` without opening file contents.
-pub fn stat_file_meta(path: &Path) -> Result<(u64, i64, Option<i64>), String> {
+/// Read file metadata `(size, mtime_secs, mtime_subsec_ns, created_at_secs)` without opening file contents.
+pub fn stat_file_meta_ns(path: &Path) -> Result<(u64, i64, u32, Option<i64>), String> {
     let meta =
         std::fs::metadata(path).map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
     let size = meta.len();
-    let mtime = meta
+    let (mtime, mtime_subsec_ns) = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+        .unwrap_or((0, 0));
     let created_at = meta
         .created()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64);
+    Ok((size, mtime, mtime_subsec_ns, created_at))
+}
+
+/// Read file metadata `(size, mtime_secs, created_at_secs)` without opening file contents.
+pub fn stat_file_meta(path: &Path) -> Result<(u64, i64, Option<i64>), String> {
+    let (size, mtime, _ns, created_at) = stat_file_meta_ns(path)?;
     Ok((size, mtime, created_at))
 }
 
@@ -87,6 +93,7 @@ impl<R: Read> TeeState<R> {
         mut self,
         size: u64,
         mtime: i64,
+        mtime_subsec_ns: u32,
         created_at: Option<i64>,
     ) -> Result<FileIdentity, String> {
         let mut buf = [0u8; 64 * 1024];
@@ -101,6 +108,7 @@ impl<R: Read> TeeState<R> {
         Ok(FileIdentity {
             size,
             mtime,
+            mtime_subsec_ns,
             created_at,
             file_sha256: bytes_to_hex(&self.sha.finalize()),
             head_hash: fnv1a_128_hex(&self.head),
@@ -127,7 +135,18 @@ impl<R: Read> TeeIdentityReader<R> {
         mtime: i64,
         created_at: Option<i64>,
     ) -> Result<FileIdentity, String> {
-        self.0.drain_and_finalize(size, mtime, created_at)
+        self.0.drain_and_finalize(size, mtime, 0, created_at)
+    }
+
+    pub fn drain_and_finalize_ns(
+        self,
+        size: u64,
+        mtime: i64,
+        mtime_subsec_ns: u32,
+        created_at: Option<i64>,
+    ) -> Result<FileIdentity, String> {
+        self.0
+            .drain_and_finalize(size, mtime, mtime_subsec_ns, created_at)
     }
 }
 
@@ -158,10 +177,20 @@ impl<R: Read> SharedTeeReader<R> {
         mtime: i64,
         created_at: Option<i64>,
     ) -> Result<FileIdentity, String> {
+        self.drain_and_finalize_ns(size, mtime, 0, created_at)
+    }
+
+    pub fn drain_and_finalize_ns(
+        self,
+        size: u64,
+        mtime: i64,
+        mtime_subsec_ns: u32,
+        created_at: Option<i64>,
+    ) -> Result<FileIdentity, String> {
         let cell = Rc::try_unwrap(self.0)
             .map_err(|_| "internal error: shared tee reader still in use".to_string())?;
         cell.into_inner()
-            .drain_and_finalize(size, mtime, created_at)
+            .drain_and_finalize(size, mtime, mtime_subsec_ns, created_at)
     }
 }
 
@@ -171,26 +200,32 @@ impl<R: Read> Read for SharedTeeReader<R> {
     }
 }
 
-/// Compute `size`, `mtime`, `created_at` (OS birthtime), full-file `file_sha256`, and 4 KiB `head_hash` in a single sequential read.
+/// Compute `size`, `mtime`, `mtime_subsec_ns`, `created_at` (OS birthtime), full-file `file_sha256`, and 4 KiB `head_hash` in a single sequential read.
 pub fn compute_file_identity(path: &Path) -> Result<FileIdentity, String> {
-    let (size, mtime, created_at) = stat_file_meta(path)?;
+    let (size, mtime, mtime_subsec_ns, created_at) = stat_file_meta_ns(path)?;
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let tee = TeeIdentityReader::new(BufReader::with_capacity(64 * 1024, file));
-    tee.drain_and_finalize(size, mtime, created_at)
+    tee.drain_and_finalize_ns(size, mtime, mtime_subsec_ns, created_at)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))
+}
+
+/// Fast stat-only `(size, mtime_secs, mtime_subsec_ns)` lookup used for incremental scan skip checks before hashing.
+pub fn stat_size_mtime_ns(path: &Path) -> Result<(u64, i64, u32), String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+    let size = meta.len();
+    let (mtime, mtime_subsec_ns) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Ok((size, mtime, mtime_subsec_ns))
 }
 
 /// Fast stat-only `(size, mtime)` lookup used for incremental scan skip checks before hashing.
 pub fn stat_size_mtime(path: &Path) -> Result<(u64, i64), String> {
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
-    let size = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let (size, mtime, _ns) = stat_size_mtime_ns(path)?;
     Ok((size, mtime))
 }
 
@@ -347,7 +382,7 @@ impl Md5Hasher {
     #[inline]
     fn compress(&mut self, block: &[u8; 64]) {
         let mut m = [0u32; 16];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             m[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
 

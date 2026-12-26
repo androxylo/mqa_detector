@@ -38,7 +38,9 @@ pub fn compute_chromaprint_bytes(pcm_11025_mono: &[i16]) -> Option<Vec<u8>> {
 /// Deserialize stored little-endian `BLOB` bytes back into `Vec<u32>` subfingerprints.
 pub fn decode_chromaprint_bytes(bytes: &[u8]) -> Vec<u32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -135,10 +137,10 @@ pub fn envelope_correlation_at_shift(a: &[f32], b: &[f32], shift_secs: isize) ->
 pub fn envelope_correlation_aligned(a: &[f32], b: &[f32], shift_secs: isize) -> Option<f64> {
     let mut best: Option<f64> = None;
     for s in (shift_secs - 1)..=(shift_secs + 1) {
-        if let Some(c) = envelope_correlation_at_shift(a, b, s) {
-            if best.is_none_or(|b| c > b) {
-                best = Some(c);
-            }
+        if let Some(c) = envelope_correlation_at_shift(a, b, s)
+            && best.is_none_or(|b| c > b)
+        {
+            best = Some(c);
         }
     }
     best

@@ -269,6 +269,7 @@ fn review_sys2_post_scan_stale_purge_respects_missing_guard() {
             let identity = FileIdentity {
                 size: 1000 + i,
                 mtime: 100 + i as i64,
+                mtime_subsec_ns: 0,
                 created_at: None,
                 file_sha256: format!("{i:064x}"),
                 head_hash: format!("{i:032x}"),

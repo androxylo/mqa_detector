@@ -450,10 +450,10 @@ impl<R: Read> FlacStreamReader<R> {
 
         let frame = match self.frames.next() {
             None => {
-                if !self.saw_error {
-                    if let Some(hasher) = self.md5_hasher.take() {
-                        self.finalized_md5 = Some(hasher.finalize_hex());
-                    }
+                if !self.saw_error
+                    && let Some(hasher) = self.md5_hasher.take()
+                {
+                    self.finalized_md5 = Some(hasher.finalize_hex());
                 }
                 return Ok(None);
             }
@@ -651,7 +651,7 @@ mod tests {
     fn m4_opens_flac_with_leading_id3v2_tag_and_optional_footer() {
         let samples: Vec<i32> = (0..4096)
             .flat_map(|i| {
-                let s = ((i * 17) % 10_000) as i32 - 5_000;
+                let s = ((i * 17) % 10_000) - 5_000;
                 [s, -s]
             })
             .collect();

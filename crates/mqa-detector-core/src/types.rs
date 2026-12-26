@@ -76,6 +76,9 @@ impl DetectionRecord {
 pub struct FileIdentity {
     pub size: u64,
     pub mtime: i64,
+    /// Sub-second nanosecond component of `mtime` (`0..1_000_000_000`), `0` if whole-second precision.
+    #[serde(default)]
+    pub mtime_subsec_ns: u32,
     /// OS filesystem creation timestamp (Unix seconds UTC, e.g. NTFS birthtime), if available.
     #[serde(default)]
     pub created_at: Option<i64>,
@@ -191,10 +194,10 @@ pub(crate) mod serde_finite {
                 ) -> Result<Self::Value, A::Error> {
                     let mut out = BTreeMap::new();
                     while let Some((k, v)) = access.next_entry::<String, Option<f64>>()? {
-                        if let Some(num) = v {
-                            if num.is_finite() {
-                                out.insert(k, num);
-                            }
+                        if let Some(num) = v
+                            && num.is_finite()
+                        {
+                            out.insert(k, num);
                         }
                     }
                     Ok(out)
@@ -235,10 +238,10 @@ pub(crate) mod serde_finite {
                 ) -> Result<Self::Value, A::Error> {
                     let mut out = Vec::new();
                     while let Some(v) = access.next_element::<Option<f32>>()? {
-                        if let Some(num) = v {
-                            if num.is_finite() {
-                                out.push(num);
-                            }
+                        if let Some(num) = v
+                            && num.is_finite()
+                        {
+                            out.push(num);
                         }
                     }
                     Ok(out)

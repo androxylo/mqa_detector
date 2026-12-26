@@ -95,10 +95,10 @@ fn corpus_real_flac_invariants() {
         if a1.md5_matches == Some(false) || a1.decode_error.is_some() {
             assert_eq!(integ.verdict, DetectorVerdict::Positive, "{rel}");
         }
-        if integ.verdict == DetectorVerdict::Negative {
-            if let Some(exp) = a1.header.total_samples {
-                assert_eq!(a1.decoded_frames, exp, "{rel}");
-            }
+        if integ.verdict == DetectorVerdict::Negative
+            && let Some(exp) = a1.header.total_samples
+        {
+            assert_eq!(a1.decoded_frames, exp, "{rel}");
         }
 
         // MQA structural invariants.

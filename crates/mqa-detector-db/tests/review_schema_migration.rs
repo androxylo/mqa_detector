@@ -297,6 +297,7 @@ fn review_real_v2_db_migrates_and_roundtrips_all_rows() {
     let identity = FileIdentity {
         size: 9,
         mtime: 9,
+        mtime_subsec_ns: 0,
         created_at: Some(-1),
         file_sha256: "9".repeat(64),
         head_hash: "9".repeat(32),

@@ -27,7 +27,7 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::flac::{FlacStreamReader, skip_id3v2_prefix_streaming};
-use crate::hash::{SharedTeeReader, stat_file_meta};
+use crate::hash::{SharedTeeReader, stat_file_meta_ns};
 use crate::types::{DetectionRecord, DetectorVerdict, FileIdentity, TrackAnalysis};
 
 use self::accuraterip::AccurateRipDetector;
@@ -290,12 +290,11 @@ impl ChromaprintDownmixer {
     }
 
     fn finalize(self, polarity_inverted: bool) -> Vec<i16> {
-        if let Some(diff) = self.diff {
-            if polarity_inverted
-                || (self.sum_energy < 0.25 * self.diff_energy && self.diff_energy > 1e-10)
-            {
-                return diff.out;
-            }
+        if let Some(diff) = self.diff
+            && (polarity_inverted
+                || (self.sum_energy < 0.25 * self.diff_energy && self.diff_energy > 1e-10))
+        {
+            return diff.out;
         }
         self.sum.out
     }
@@ -313,7 +312,7 @@ pub fn analyze_flac_file(path: &Path) -> Result<TrackAnalysis, String> {
 pub fn analyze_flac_file_with_identity(
     path: &Path,
 ) -> Result<(FileIdentity, TrackAnalysis), String> {
-    let (size, mtime, created_at) = stat_file_meta(path)?;
+    let (size, mtime, mtime_subsec_ns, created_at) = stat_file_meta_ns(path)?;
     let file =
         File::open(path).map_err(|e| format!("failed to open FLAC '{}': {e}", path.display()))?;
     let tee = SharedTeeReader::new(BufReader::with_capacity(64 * 1024, file));
@@ -325,7 +324,7 @@ pub fn analyze_flac_file_with_identity(
         analyze_flac_reader(path, &mut reader)
     };
     let identity = tee
-        .drain_and_finalize(size, mtime, created_at)
+        .drain_and_finalize_ns(size, mtime, mtime_subsec_ns, created_at)
         .map_err(|e| format!("failed to hash FLAC '{}': {e}", path.display()))?;
     Ok((identity, analysis))
 }
@@ -373,7 +372,7 @@ fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -
                         None
                     }
                     2 => {
-                        for pair in interleaved.chunks_exact(2) {
+                        for pair in interleaved.as_chunks::<2>().0 {
                             left_f64.push((pair[0] as f64) * scale);
                             right_f64.push((pair[1] as f64) * scale);
                         }
@@ -430,14 +429,15 @@ fn analyze_flac_reader<R: Read>(path: &Path, reader: &mut FlacStreamReader<R>) -
     // after >= 1 good frame may be caused solely by benign trailing ID3v1/APEv2/zero padding.
     // Re-verify the exact file minus the detected trailer; only clear `decode_error` if every
     // preceding frame decodes cleanly to EOF with the identical frame count.
-    if header.total_samples.is_none() && decoded_frames > 0 && decode_error.is_some() {
-        if let Some((trailer_len, verified_md5)) =
+    if header.total_samples.is_none()
+        && decoded_frames > 0
+        && decode_error.is_some()
+        && let Some((trailer_len, verified_md5)) =
             FlacStreamReader::<BufReader<File>>::verify_benign_trailer_at_path(path, decoded_frames)
-        {
-            decode_error = None;
-            audio_md5 = verified_md5;
-            trailing_benign_bytes = Some(trailer_len);
-        }
+    {
+        decode_error = None;
+        audio_md5 = verified_md5;
+        trailing_benign_bytes = Some(trailer_len);
     }
 
     let md5_matches = match (&header.streaminfo_md5, &audio_md5) {
@@ -751,7 +751,7 @@ mod tests {
 
         let samples: Vec<i32> = (0..4_096)
             .flat_map(|i| {
-                let s = ((i * 31) % 12_000) as i32 - 6_000;
+                let s = ((i * 31) % 12_000) - 6_000;
                 [s, -s]
             })
             .collect();

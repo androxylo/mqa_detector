@@ -628,10 +628,10 @@ impl SpectralAnalyzer {
             });
         let aac_frame_aligned = (self.sample_rate == 44_100 || self.sample_rate == 48_000)
             && decoded_frames >= 44_100
-            && (decoded_frames % (AAC_FRAME_LEN as u64)) == 0;
+            && decoded_frames.is_multiple_of(AAC_FRAME_LEN as u64);
         let mp3_frame_aligned = (self.sample_rate == 44_100 || self.sample_rate == 48_000)
             && decoded_frames >= 44_100
-            && (decoded_frames % 1_152) == 0;
+            && decoded_frames.is_multiple_of(1_152);
         let codec_frame_aligned = aac_frame_aligned || mp3_frame_aligned;
 
         let (hf_dead_75_pct, hf_dead_85_pct, hf_mid_p05_db, hf_mid_p90_db) =
@@ -757,10 +757,12 @@ impl SpectralAnalyzer {
                 let steep = below - above;
                 let floor_rel = ref_mid_db - upper_floor;
                 let has_below_music = (below - ref_mid_db) > -44.0;
-                if has_below_music && steep >= 24.0 && floor_rel >= 48.0 {
-                    if best_cliff.is_none_or(|(_, s, _)| steep > s) {
-                        best_cliff = Some((label_hz, steep, floor_rel));
-                    }
+                if has_below_music
+                    && steep >= 24.0
+                    && floor_rel >= 48.0
+                    && best_cliff.is_none_or(|(_, s, _)| steep > s)
+                {
+                    best_cliff = Some((label_hz, steep, floor_rel));
                 }
             }
 
@@ -953,15 +955,16 @@ impl SpectralAnalyzer {
         ));
 
         // 5. Secondary MQA folded-noise spectral hint for 44.1/48 kHz
-        if matches!(self.sample_rate, 44_100 | 48_000) {
-            if let (Some(b_14_17), Some(b_19_22)) = (
+        if matches!(self.sample_rate, 44_100 | 48_000)
+            && let (Some(b_14_17), Some(b_19_22)) = (
                 band_db(primary_psd, 14_000.0, 17_000.0),
                 band_db(primary_psd, 19_000.0, (nyq_f - 400.0).max(20_000.0)),
-            ) {
-                if b_19_22 > b_14_17 + 3.0 && b_19_22 > -82.0 && b_19_22 < -42.0 {
-                    spectral_mqa_hint = true;
-                }
-            }
+            )
+            && b_19_22 > b_14_17 + 3.0
+            && b_19_22 > -82.0
+            && b_19_22 < -42.0
+        {
+            spectral_mqa_hint = true;
         }
 
         spectral_mqa_hint
@@ -1351,10 +1354,9 @@ fn scan_frame_grid_for_codec(
             hf_hi,
             sfb21_lo,
             sfb21_hi,
-        ) {
-            if best.is_none_or(|(_, bsp, _)| sp > bsp) {
-                best = Some((cand_off, sp, tog));
-            }
+        ) && best.is_none_or(|(_, bsp, _)| sp > bsp)
+        {
+            best = Some((cand_off, sp, tog));
         }
     }
     let (best_offset, best_sparsity, best_toggle_pct) = best?;
@@ -1482,14 +1484,14 @@ mod tests {
         let fs = 44_100u32;
         let n = fs as usize * 3;
         let mut sig = vec![0.0; n];
-        for i in 0..n {
+        for (i, sample) in sig.iter_mut().enumerate() {
             let t = i as f64 / fs as f64;
             let mut v = 0.0;
             for f in [500.0, 1500.0, 4000.0, 8000.0, 11_000.0, 13_000.0] {
                 v += 0.12 * (2.0 * PI * f * t).sin();
             }
             v += 0.04 * (2.0 * PI * 19_000.0 * t).sin();
-            sig[i] = v;
+            *sample = v;
         }
         let mut sa = SpectralAnalyzer::new(fs, false);
         sa.push_stereo(&sig, &sig);
@@ -1518,9 +1520,9 @@ mod tests {
         let fs = 96_000u32;
         let n = fs as usize * 3;
         let mut sig = vec![0.0; n];
-        for i in 0..n {
+        for (i, sample) in sig.iter_mut().enumerate() {
             let t = i as f64 / fs as f64;
-            sig[i] = 0.2 * (2.0 * PI * 2_000.0 * t).sin()
+            *sample = 0.2 * (2.0 * PI * 2_000.0 * t).sin()
                 + 0.15 * (2.0 * PI * 15_000.0 * t).sin()
                 + 0.12 * (2.0 * PI * 20_500.0 * t).sin();
         }
