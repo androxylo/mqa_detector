@@ -50,6 +50,11 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-win-x64
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "zip"
 
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-win-arm64.zip"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
 [package.metadata.binstall.overrides.aarch64-apple-darwin]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-macos-universal.tar.gz"
 bin-dir = "{ bin }{ binary-ext }"

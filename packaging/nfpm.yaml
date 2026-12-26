@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# nfpm packaging config for .deb and .rpm archives built from static musl binaries.
+# Usage:
+#   VERSION=0.1.4 NFPM_ARCH=amd64 nfpm pkg -f packaging/nfpm.yaml -p deb -t dist/
+#   VERSION=0.1.4 NFPM_ARCH=arm64 nfpm pkg -f packaging/nfpm.yaml -p rpm -t dist/
+name: mqa-detector
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+section: sound
+priority: optional
+maintainer: androxylo <noreply@users.noreply.github.com>
+description: |-
+  Read-only FLAC library auditor detecting fake hi-res, lossy origin, MQA encoding,
+  surround bitstreams, dynamic range, and audio quality defects (CLI + MCP server).
+homepage: https://github.com/androxylo/mqa_detector
+license: GPL-3.0-or-later
+contents:
+  - src: ./dist/stage/mqa-detector
+    dst: /usr/bin/mqa-detector
+    file_info:
+      mode: 0755
+  - src: ./LICENSE
+    dst: /usr/share/doc/mqa-detector/copyright
+  - src: ./dist/stage/THIRD-PARTY-LICENSES.txt
+    dst: /usr/share/doc/mqa-detector/THIRD-PARTY-LICENSES.txt
+  - src: ./README.md
+    dst: /usr/share/doc/mqa-detector/README.md
+  - src: ./docs/GLOSSARY.md
+    dst: /usr/share/doc/mqa-detector/GLOSSARY.md

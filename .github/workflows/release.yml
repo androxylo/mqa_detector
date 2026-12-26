@@ -564,8 +564,94 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-windows-arm64:
+    name: Build Windows ARM64 (static CRT)
+    needs: test
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout mqa_detector
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain (aarch64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Build, verify static CRT & package Windows ARM64 zip
+        shell: pwsh
+        env:
+          REL_VER: ${{ needs.test.outputs.version }}
+          REL_TAG: ${{ needs.test.outputs.tag }}
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --bin mqa-detector --target aarch64-pc-windows-msvc --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with $LASTEXITCODE" }
+
+          $binPath = "target\aarch64-pc-windows-msvc\release\mqa-detector.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere; cannot verify static CRT (+crt-static) linkage!"
+          }
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vsPath) {
+            throw "vswhere failed to locate Visual Studio Build Tools (exit $LASTEXITCODE)"
+          }
+          $dumpbin = Get-ChildItem -LiteralPath (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\Host(arm64|x64)\\(arm64|x64)\\dumpbin\.exe$' } |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath" }
+          $deps = (& $dumpbin.FullName /dependents $binPath) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed with $LASTEXITCODE" }
+          if ($deps -match '(?i)(vcruntime140|api-ms-win-crt-)') {
+            throw "mqa-detector.exe (arm64) dynamically links CRT runtime DLLs; static CRT (+crt-static) failed!`n$deps"
+          }
+
+          & $binPath --version
+          if ($LASTEXITCODE -ne 0) { throw "mqa-detector.exe --version failed with $LASTEXITCODE" }
+
+          $tag = $env:REL_TAG
+          $zipName = "mqa-detector-$tag-win-arm64.zip"
+          $latestZipName = "mqa-detector-win-arm64.zip"
+          $tripleZipName = "mqa-detector-$tag-aarch64-pc-windows-msvc.zip"
+          $stage = "dist\stage\mqa-detector-$tag-win-arm64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Force $binPath "$stage\mqa-detector.exe"
+          Copy-Item -Force "README.md" "$stage\README.md"
+          Copy-Item -Force "LICENSE" "$stage\LICENSE"
+          Copy-Item -Force "crates\mqa-detector\THIRD-PARTY-LICENSES.txt" "$stage\THIRD-PARTY-LICENSES.txt"
+          if (Test-Path -LiteralPath "docs\GLOSSARY.md") {
+            New-Item -ItemType Directory -Force -Path "$stage\docs" | Out-Null
+            Copy-Item -Force "docs\GLOSSARY.md" "$stage\docs\GLOSSARY.md"
+          }
+
+          $zipPath = "dist\$zipName"
+          $latestZipPath = "dist\$latestZipName"
+          $tripleZipPath = "dist\$tripleZipName"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Copy-Item -Force $zipPath $latestZipPath
+          Copy-Item -Force $zipPath $tripleZipPath
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          foreach ($n in @($zipName, $latestZipName, $tripleZipName)) {
+            Set-Content -LiteralPath "dist\$n.sha256" -Value "$hash  $n" -Encoding ASCII
+          }
+          Remove-Item -Recurse -Force "dist\stage"
+
+      - name: Upload Windows ARM64 release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mqa-detector-dist-win-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
   publish-release:
-    needs: [test, build-windows, build-macos, build-linux, build-linux-arm64]
+    needs: [test, build-windows, build-windows-arm64, build-macos, build-linux, build-linux-arm64]
     if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -591,6 +677,9 @@ jobs:
           archives=(
             "mqa-detector-${tag}-win-x64.zip"
             "mqa-detector-win-x64.zip"
+            "mqa-detector-${tag}-win-arm64.zip"
+            "mqa-detector-win-arm64.zip"
+            "mqa-detector-${tag}-aarch64-pc-windows-msvc.zip"
             "mqa-detector-${tag}-macos-universal.tar.gz"
             "mqa-detector-macos-universal.tar.gz"
             "mqa-detector-${tag}-linux-x64.tar.gz"
@@ -614,6 +703,9 @@ jobs:
           subject-path: |
             dist/mqa-detector-${{ needs.test.outputs.tag }}-win-x64.zip
             dist/mqa-detector-win-x64.zip
+            dist/mqa-detector-${{ needs.test.outputs.tag }}-win-arm64.zip
+            dist/mqa-detector-win-arm64.zip
+            dist/mqa-detector-${{ needs.test.outputs.tag }}-aarch64-pc-windows-msvc.zip
             dist/mqa-detector-${{ needs.test.outputs.tag }}-macos-universal.tar.gz
             dist/mqa-detector-macos-universal.tar.gz
             dist/mqa-detector-${{ needs.test.outputs.tag }}-linux-x64.tar.gz
@@ -638,6 +730,9 @@ jobs:
           ver="$REL_VER"
           win_zip="mqa-detector-${tag}-win-x64.zip"
           win_latest="mqa-detector-win-x64.zip"
+          win_arm_zip="mqa-detector-${tag}-win-arm64.zip"
+          win_arm_latest="mqa-detector-win-arm64.zip"
+          win_arm_triple="mqa-detector-${tag}-aarch64-pc-windows-msvc.zip"
           mac_tar="mqa-detector-${tag}-macos-universal.tar.gz"
           mac_latest="mqa-detector-macos-universal.tar.gz"
           lin_tar="mqa-detector-${tag}-linux-x64.tar.gz"
@@ -652,6 +747,12 @@ jobs:
             "dist/${win_zip}.sha256"
             "dist/${win_latest}"
             "dist/${win_latest}.sha256"
+            "dist/${win_arm_zip}"
+            "dist/${win_arm_zip}.sha256"
+            "dist/${win_arm_latest}"
+            "dist/${win_arm_latest}.sha256"
+            "dist/${win_arm_triple}"
+            "dist/${win_arm_triple}.sha256"
             "dist/${mac_tar}"
             "dist/${mac_tar}.sha256"
             "dist/${mac_latest}"
@@ -678,6 +779,7 @@ jobs:
           | Platform | Download | Notes |
           |---|---|---|
           | **Windows x64** | [${win_zip}](https://github.com/${REPO}/releases/download/${tag}/${win_zip}) | Unzip and run \`mqa-detector.exe\`. Static CRT (\`+crt-static\`): no VC++ Redistributable or Rust required. |
+          | **Windows ARM64** | [${win_arm_zip}](https://github.com/${REPO}/releases/download/${tag}/${win_arm_zip}) | Native ARM64 static CRT binary. Triple copy: \`${win_arm_triple}\`. |
           | **macOS (Apple Silicon + Intel)** | [${mac_tar}](https://github.com/${REPO}/releases/download/${tag}/${mac_tar}) | Universal2 binary (\`arm64\` + \`x86_64\`). Unsigned: if Gatekeeper blocks it, run \`xattr -d com.apple.quarantine ./mqa-detector\`. |
           | **Linux x64** | [${lin_tar}](https://github.com/${REPO}/releases/download/${tag}/${lin_tar}) | Static \`musl\` binary (no glibc version requirement). Triple copy: \`${lin_triple}\`. |
           | **Linux arm64** | [${arm_tar}](https://github.com/${REPO}/releases/download/${tag}/${arm_tar}) | Static \`musl\` binary for ARM64 NAS / Raspberry Pi / servers. Triple copy: \`${arm_triple}\`. |

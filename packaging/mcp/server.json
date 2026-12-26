@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.androxylo/mqa-detector",
+  "description": "Read-only FLAC library quality and provenance auditor (run `mqa-detector scan` first).",
+  "repository": {
+    "url": "https://github.com/androxylo/mqa_detector",
+    "source": "github"
+  },
+  "version": "0.1.5",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "mqa-detector",
+      "version": "0.1.5",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

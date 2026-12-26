@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 androxylo
+#
+# Multi-arch scratch image built from the verified static musl release archives.
+# Expected build context layout:
+#   dist/amd64/mqa-detector
+#   dist/arm64/mqa-detector
+#   LICENSE
+#   THIRD-PARTY-LICENSES.txt
+#
+# Usage:
+#   docker run --rm -v /path/to/music:/music:ro -v mqa-data:/data ghcr.io/androxylo/mqa-detector scan /music
+#   docker run -i  --rm -v mqa-data:/data:ro ghcr.io/androxylo/mqa-detector mcp
+
+FROM alpine:3.21 AS data-init
+RUN mkdir -p /data && chown 65532:65532 /data
+
+FROM scratch
+ARG TARGETARCH
+COPY --from=data-init --chown=65532:65532 /data /data
+COPY --chmod=0755 dist/${TARGETARCH}/mqa-detector /mqa-detector
+COPY LICENSE THIRD-PARTY-LICENSES.txt /licenses/
+ENV XDG_DATA_HOME=/data HOME=/data
+VOLUME ["/data"]
+LABEL org.opencontainers.image.source="https://github.com/androxylo/mqa_detector" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.title="mqa-detector" \
+      org.opencontainers.image.description="Read-only FLAC library auditor (CLI + MCP server)" \
+      io.modelcontextprotocol.server.name="io.github.androxylo/mqa-detector"
+USER 65532:65532
+ENTRYPOINT ["/mqa-detector"]

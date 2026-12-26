@@ -1,0 +1,28 @@
+# Maintainer: androxylo <noreply@users.noreply.github.com>
+# Update pkgver and sha256sums_* from release SHA256SUMS, then run:
+#   makepkg --printsrcinfo > .SRCINFO
+pkgname=mqa-detector-bin
+pkgver=0.1.4
+pkgrel=1
+pkgdesc="Read-only FLAC library auditor (fake hi-res, lossy origin, MQA, bitstreams, DR, defects) with MCP server"
+arch=('x86_64' 'aarch64')
+url="https://github.com/androxylo/mqa_detector"
+license=('GPL-3.0-or-later')
+provides=('mqa-detector')
+conflicts=('mqa-detector')
+options=('!strip' '!debug')
+source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/mqa-detector-v$pkgver-linux-x64.tar.gz")
+sha256sums_x86_64=('51d7bf0d21bb7f56218c4229fb41db2813e13e557df199c3cf0d669cc1d4f461')
+# Populate after v0.1.5+ ships linux-arm64:
+source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/mqa-detector-v$pkgver-linux-arm64.tar.gz")
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm755 mqa-detector "$pkgdir/usr/bin/mqa-detector"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 THIRD-PARTY-LICENSES.txt "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-LICENSES.txt"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  if [[ -f docs/GLOSSARY.md ]]; then
+    install -Dm644 docs/GLOSSARY.md "$pkgdir/usr/share/doc/$pkgname/GLOSSARY.md"
+  fi
+}

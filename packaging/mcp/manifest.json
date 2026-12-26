@@ -1,0 +1,42 @@
+{
+  "manifest_version": "0.3",
+  "name": "mqa-detector",
+  "version": "0.1.5",
+  "description": "Read-only FLAC library quality, provenance, and MQA-encoding scan results over MCP.",
+  "author": {
+    "name": "androxylo"
+  },
+  "license": "GPL-3.0-or-later",
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/mqa-detector",
+    "mcp_config": {
+      "command": "${__dirname}/bin/mqa-detector",
+      "args": [
+        "mcp",
+        "--db",
+        "${user_config.db_path}"
+      ],
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/bin/mqa-detector.exe"
+        }
+      }
+    }
+  },
+  "user_config": {
+    "db_path": {
+      "type": "file",
+      "title": "library.db",
+      "description": "SQLite database created by `mqa-detector scan`",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ]
+  }
+}
