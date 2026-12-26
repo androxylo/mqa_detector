@@ -16,7 +16,16 @@ Read-only scanner that audits a FLAC music library: finds MQA-encoded and fake o
 - Each record stores a checksum of the detector code; after an upgrade, stale analyses are purged and redone automatically.
 - Read-only MCP server (6 tools).
 
-## Install
+## Download (prebuilt, no compiler required)
+
+| Platform | Download | Notes |
+|---|---|---|
+| **Windows x64** | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | Static CRT; unzip and run `mqa-detector.exe`. Unsigned (SmartScreen: **More info → Run anyway**). |
+| **macOS (Apple Silicon + Intel)** | [mqa-detector-macos-universal.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-macos-universal.tar.gz) | Universal2 (`arm64` + `x86_64`). Unsigned (`xattr -d com.apple.quarantine ./mqa-detector`). |
+| **Linux x64** | [mqa-detector-linux-x64.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-linux-x64.tar.gz) | Static `musl` binary. |
+| **`cargo-binstall`** | `cargo binstall mqa-detector` | Fetches the prebuilt release archive. |
+
+## Build from source (crates.io)
 
 Prerequisites: Rust 1.88+ and a C compiler, because SQLite is bundled and built from source (Xcode Command Line Tools on macOS, MSVC Build Tools on Windows, gcc or clang on Linux).
 

@@ -6,15 +6,652 @@ name: Release
 on:
   push:
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach assets to (defaults to Cargo.toml version as vX.Y.Z)'
+        required: false
+        default: ''
+      allow_clobber:
+        description: 'Allow replacing existing assets on an already-published release'
+        required: false
+        type: boolean
+        default: false
+      publish_crates:
+        description: 'Publish all 5 workspace crates to crates.io (trusted publishing)'
+        required: false
+        type: boolean
+        default: false
 
+# Least-privilege split: read-only test/build jobs with persist-credentials: false are separated
+# from publish-release and publish-crates; all refs/inputs are passed via env: (zero interpolation).
 permissions:
   contents: read
 
 jobs:
-  publish-crates:
+  test:
+    name: Validate version & run release tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout mqa_detector
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Determine release tag and validate workspace versions
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess, sys, tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+
+          ver = cargo["workspace"]["package"]["version"]
+          ws_deps = cargo["workspace"]["dependencies"]
+          for crate in ("mqa-detector-core", "mqa-detector-db", "mqa-detector-match", "mqa-detector-mcp"):
+              dep = ws_deps.get(crate)
+              dep_ver = dep.get("version") if isinstance(dep, dict) else None
+              if dep_ver != ver:
+                  sys.exit(f"{crate} version '{dep_ver}' does not match [workspace.package] version '{ver}'")
+
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          head_sha = os.environ["HEAD_SHA"]
+
+          if ref_type == "tag":
+              tag = ref_name
+          elif input_tag:
+              tag = input_tag
+          else:
+              tag = f"v{ver}"
+
+          m = re.fullmatch(r"v(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?", tag)
+          if not m:
+              sys.exit(f"Invalid release tag format '{tag}'")
+          tag_ver, pre_suffix = m.group(1), m.group(2)
+          if tag_ver != ver:
+              sys.exit(f"Release tag '{tag}' version '{tag_ver}' does not match Cargo.toml version '{ver}'")
+
+          probe = subprocess.run(
+              ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"],
+              capture_output=True, text=True,
+          )
+          if probe.returncode == 0:
+              existing = probe.stdout.strip()
+              if existing and existing != head_sha:
+                  sys.exit(f"Refusing to publish '{tag}': existing tag points to {existing}, not HEAD {head_sha}")
+
+          cfg_path = os.path.join(".cargo", "config.toml")
+          if os.path.exists(cfg_path):
+              with open(cfg_path, "r", encoding="utf-8") as cf:
+                  if re.search(r"(?m)^\[patch\b", cf.read()):
+                      sys.exit("Refusing to release with [patch] overrides in .cargo/config.toml")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={ver}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"prerelease={'true' if pre_suffix else 'false'}\n")
+          print(f"Validated version={ver}, tag={tag}, prerelease={bool(pre_suffix)}")
+          PY
+
+      - name: Run release workspace tests
+        run: cargo test --release --workspace --locked
+
+  build-windows:
+    name: Build Windows x64 (static CRT)
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout mqa_detector
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build, verify static CRT & package Windows x64 zip
+        shell: pwsh
+        env:
+          REL_VER: ${{ needs.test.outputs.version }}
+          REL_TAG: ${{ needs.test.outputs.tag }}
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --bin mqa-detector --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with $LASTEXITCODE" }
+
+          # Verify static CRT (+crt-static): reject VCRUNTIME140.dll and api-ms-win-crt-* imports.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere; cannot verify static CRT (+crt-static) linkage!"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vsPath) {
+            throw "vswhere failed to locate Visual Studio C++ Build Tools (exit $LASTEXITCODE)"
+          }
+          $dumpbin = Get-ChildItem -LiteralPath (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath" }
+          $deps = (& $dumpbin.FullName /dependents "target\release\mqa-detector.exe") -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed with $LASTEXITCODE" }
+          if ($deps -match '(?i)(vcruntime140|api-ms-win-crt-)') {
+            throw "mqa-detector.exe dynamically links CRT runtime DLLs; static CRT (+crt-static) failed!`n$deps"
+          }
+
+          # Smoke test built binary.
+          & "target\release\mqa-detector.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "mqa-detector.exe --version failed with $LASTEXITCODE" }
+          & "target\release\mqa-detector.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "mqa-detector.exe --help failed with $LASTEXITCODE" }
+
+          $tag = $env:REL_TAG
+          $zipName = "mqa-detector-$tag-win-x64.zip"
+          $latestZipName = "mqa-detector-win-x64.zip"
+          $stage = "dist\stage\mqa-detector-$tag-win-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item -Force "target\release\mqa-detector.exe" "$stage\mqa-detector.exe"
+          Copy-Item -Force "README.md" "$stage\README.md"
+          Copy-Item -Force "LICENSE" "$stage\LICENSE"
+          if (Test-Path -LiteralPath "docs\GLOSSARY.md") {
+            New-Item -ItemType Directory -Force -Path "$stage\docs" | Out-Null
+            Copy-Item -Force "docs\GLOSSARY.md" "$stage\docs\GLOSSARY.md"
+          }
+
+          # Generate THIRD-PARTY-LICENSES.txt for all third-party crates linked into mqa-detector.exe.
+          $metaJson = cargo metadata --format-version 1 --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with $LASTEXITCODE" }
+          $meta = $metaJson | ConvertFrom-Json
+          $wsMemberIds = [System.Collections.Generic.HashSet[string]]::new()
+          foreach ($id in $meta.workspace_members) { [void]$wsMemberIds.Add($id) }
+
+          $sb = New-Object System.Text.StringBuilder
+          [void]$sb.AppendLine("mqa-detector v$($env:REL_VER) - Third-Party Rust Crate Licenses & Notices")
+          [void]$sb.AppendLine("======================================================================")
+          [void]$sb.AppendLine("")
+          [void]$sb.AppendLine("mqa-detector itself is licensed under GPL-3.0-or-later (see LICENSE).")
+          [void]$sb.AppendLine("The following third-party Rust crates are included in the dependency graph:")
+          [void]$sb.AppendLine("(Note: bundled SQLite from libsqlite3-sys is in the public domain.)")
+          [void]$sb.AppendLine("")
+
+          $thirdParty = $meta.packages | Where-Object { -not $wsMemberIds.Contains($_.id) } | Sort-Object name, version
+          foreach ($pkg in $thirdParty) {
+            $lic = if ($pkg.license) { $pkg.license } else { "(see crate manifest)" }
+            $repo = if ($pkg.repository) { $pkg.repository } else { "(no repository listed)" }
+            [void]$sb.AppendLine("------------------------------------------------------------------------")
+            [void]$sb.AppendLine("$($pkg.name) $($pkg.version)")
+            [void]$sb.AppendLine("License   : $lic")
+            [void]$sb.AppendLine("Repository: $repo")
+            $crateDir = Split-Path -Parent $pkg.manifest_path
+            $licFiles = @(Get-ChildItem -LiteralPath $crateDir -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE)' } |
+              Sort-Object Name)
+            if ($licFiles.Count -gt 0) {
+              foreach ($lf in $licFiles) {
+                [void]$sb.AppendLine("")
+                [void]$sb.AppendLine("--- $($lf.Name) ---")
+                [void]$sb.AppendLine((Get-Content -LiteralPath $lf.FullName -Raw).Trim())
+              }
+            }
+            [void]$sb.AppendLine("")
+          }
+          Set-Content -LiteralPath (Join-Path $stage "THIRD-PARTY-LICENSES.txt") -Value $sb.ToString() -Encoding UTF8
+
+          $forbiddenExts = @(".pdb", ".cer", ".pfx", ".pvk", ".key", ".pem")
+          $forbidden = Get-ChildItem -Recurse -File -LiteralPath $stage | Where-Object { $_.Extension.ToLowerInvariant() -in $forbiddenExts }
+          if ($forbidden) {
+            throw "Forbidden files found in release staging dir: $(($forbidden | ForEach-Object FullName) -join ', ')"
+          }
+
+          $zipPath = "dist\$zipName"
+          $latestZipPath = "dist\$latestZipName"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          if (Test-Path $latestZipPath) { Remove-Item -Force $latestZipPath }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Copy-Item -Force $zipPath $latestZipPath
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$zipPath.sha256" -Value "$hash  $zipName" -Encoding ASCII
+          Set-Content -LiteralPath "$latestZipPath.sha256" -Value "$hash  $latestZipName" -Encoding ASCII
+          Remove-Item -Recurse -Force "dist\stage"
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mqa-detector-dist-win-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS universal2 (arm64 + x86_64)
+    needs: test
+    runs-on: macos-14
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout mqa_detector
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build universal2 binary & package macOS tar.gz
+        env:
+          REL_VER: ${{ needs.test.outputs.version }}
+          REL_TAG: ${{ needs.test.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build --release --bin mqa-detector --target aarch64-apple-darwin --locked
+          cargo build --release --bin mqa-detector --target x86_64-apple-darwin --locked
+
+          mkdir -p target/universal
+          lipo -create -output target/universal/mqa-detector \
+            target/aarch64-apple-darwin/release/mqa-detector \
+            target/x86_64-apple-darwin/release/mqa-detector
+          info=$(lipo -info target/universal/mqa-detector)
+          echo "$info"
+          grep -q 'arm64' <<<"$info"
+          grep -q 'x86_64' <<<"$info"
+
+          echo "--- otool -L ---"
+          libs=$(otool -L target/universal/mqa-detector | tail -n +2 | awk '{print $1}' | grep -v ':' || true)
+          echo "$libs"
+          if printf '%s\n' "$libs" | grep -qvE '^(/usr/lib/|/System/Library/)'; then
+            echo "error: non-system dynamic library detected" >&2
+            exit 1
+          fi
+
+          chmod +x target/universal/mqa-detector
+          target/universal/mqa-detector --version
+          target/universal/mqa-detector --help >/dev/null
+
+          tag="$REL_TAG"
+          tar_name="mqa-detector-${tag}-macos-universal.tar.gz"
+          latest_tar_name="mqa-detector-macos-universal.tar.gz"
+          stage="dist/stage"
+          mkdir -p "$stage"
+
+          cp target/universal/mqa-detector "$stage/mqa-detector"
+          cp README.md "$stage/README.md"
+          cp LICENSE "$stage/LICENSE"
+          items=(mqa-detector README.md LICENSE THIRD-PARTY-LICENSES.txt)
+          if [ -f docs/GLOSSARY.md ]; then
+            mkdir -p "$stage/docs"
+            cp docs/GLOSSARY.md "$stage/docs/GLOSSARY.md"
+            items+=(docs)
+          fi
+
+          python3 - "$stage/THIRD-PARTY-LICENSES.txt" "$REL_VER" <<'PY'
+          import json, os, re, subprocess, sys
+
+          out_path, ver = sys.argv[1], sys.argv[2]
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"], text=True))
+          ws_ids = set(meta["workspace_members"])
+          pkgs = sorted(
+              (p for p in meta["packages"] if p["id"] not in ws_ids),
+              key=lambda p: (p["name"], p["version"]),
+          )
+          lines = [
+              f"mqa-detector v{ver} - Third-Party Rust Crate Licenses & Notices",
+              "======================================================================",
+              "",
+              "mqa-detector itself is licensed under GPL-3.0-or-later (see LICENSE).",
+              "The following third-party Rust crates are included in the dependency graph:",
+              "(Note: bundled SQLite from libsqlite3-sys is in the public domain.)",
+              "",
+          ]
+          for pkg in pkgs:
+              lic = pkg.get("license") or "(see crate manifest)"
+              repo = pkg.get("repository") or "(no repository listed)"
+              lines += [
+                  "------------------------------------------------------------------------",
+                  f"{pkg['name']} {pkg['version']}",
+                  f"License   : {lic}",
+                  f"Repository: {repo}",
+              ]
+              crate_dir = os.path.dirname(pkg["manifest_path"])
+              for name in sorted(os.listdir(crate_dir)):
+                  full = os.path.join(crate_dir, name)
+                  if os.path.isfile(full) and re.match(r"^(LICENSE|LICENCE|COPYING|NOTICE)", name):
+                      with open(full, "r", encoding="utf-8", errors="replace") as lf:
+                          lines += ["", f"--- {name} ---", lf.read().strip()]
+              lines.append("")
+          with open(out_path, "w", encoding="utf-8") as out:
+              out.write("\n".join(lines))
+          PY
+
+          if find "$stage" -type f \( -name '*.pdb' -o -name '*.cer' -o -name '*.pfx' -o -name '*.pvk' -o -name '*.key' -o -name '*.pem' -o -name '*.dSYM' \) | grep -q .; then
+            echo "error: forbidden files found in staging directory" >&2
+            exit 1
+          fi
+
+          tar -czf "dist/$tar_name" -C "$stage" "${items[@]}"
+          cp "dist/$tar_name" "dist/$latest_tar_name"
+
+          hash=$(shasum -a 256 "dist/$tar_name" | awk '{print $1}')
+          printf '%s  %s\n' "$hash" "$tar_name" > "dist/${tar_name}.sha256"
+          printf '%s  %s\n' "$hash" "$latest_tar_name" > "dist/${latest_tar_name}.sha256"
+          rm -rf "$stage"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mqa-detector-dist-macos-universal
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux:
+    name: Build Linux x64 (static musl)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout mqa_detector
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install musl-tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Setup Rust toolchain (x86_64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build static musl binary & package Linux x64 tar.gz
+        env:
+          REL_VER: ${{ needs.test.outputs.version }}
+          REL_TAG: ${{ needs.test.outputs.tag }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release --bin mqa-detector --target x86_64-unknown-linux-musl --locked
+          bin="target/x86_64-unknown-linux-musl/release/mqa-detector"
+
+          finfo=$(file "$bin")
+          echo "$finfo"
+          if printf '%s\n' "$finfo" | grep -qi 'dynamically linked'; then
+            echo "error: expected static musl binary, got dynamically linked executable" >&2
+            ldd "$bin" || true
+            exit 1
+          fi
+
+          chmod +x "$bin"
+          "$bin" --version
+          "$bin" --help >/dev/null
+
+          tag="$REL_TAG"
+          tar_name="mqa-detector-${tag}-linux-x64.tar.gz"
+          latest_tar_name="mqa-detector-linux-x64.tar.gz"
+          stage="dist/stage"
+          mkdir -p "$stage"
+
+          cp "$bin" "$stage/mqa-detector"
+          cp README.md "$stage/README.md"
+          cp LICENSE "$stage/LICENSE"
+          items=(mqa-detector README.md LICENSE THIRD-PARTY-LICENSES.txt)
+          if [ -f docs/GLOSSARY.md ]; then
+            mkdir -p "$stage/docs"
+            cp docs/GLOSSARY.md "$stage/docs/GLOSSARY.md"
+            items+=(docs)
+          fi
+
+          python3 - "$stage/THIRD-PARTY-LICENSES.txt" "$REL_VER" <<'PY'
+          import json, os, re, subprocess, sys
+
+          out_path, ver = sys.argv[1], sys.argv[2]
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"], text=True))
+          ws_ids = set(meta["workspace_members"])
+          pkgs = sorted(
+              (p for p in meta["packages"] if p["id"] not in ws_ids),
+              key=lambda p: (p["name"], p["version"]),
+          )
+          lines = [
+              f"mqa-detector v{ver} - Third-Party Rust Crate Licenses & Notices",
+              "======================================================================",
+              "",
+              "mqa-detector itself is licensed under GPL-3.0-or-later (see LICENSE).",
+              "The following third-party Rust crates are included in the dependency graph:",
+              "(Note: bundled SQLite from libsqlite3-sys is in the public domain.)",
+              "",
+          ]
+          for pkg in pkgs:
+              lic = pkg.get("license") or "(see crate manifest)"
+              repo = pkg.get("repository") or "(no repository listed)"
+              lines += [
+                  "------------------------------------------------------------------------",
+                  f"{pkg['name']} {pkg['version']}",
+                  f"License   : {lic}",
+                  f"Repository: {repo}",
+              ]
+              crate_dir = os.path.dirname(pkg["manifest_path"])
+              for name in sorted(os.listdir(crate_dir)):
+                  full = os.path.join(crate_dir, name)
+                  if os.path.isfile(full) and re.match(r"^(LICENSE|LICENCE|COPYING|NOTICE)", name):
+                      with open(full, "r", encoding="utf-8", errors="replace") as lf:
+                          lines += ["", f"--- {name} ---", lf.read().strip()]
+              lines.append("")
+          with open(out_path, "w", encoding="utf-8") as out:
+              out.write("\n".join(lines))
+          PY
+
+          if find "$stage" -type f \( -name '*.pdb' -o -name '*.cer' -o -name '*.pfx' -o -name '*.pvk' -o -name '*.key' -o -name '*.pem' \) | grep -q .; then
+            echo "error: forbidden files found in staging directory" >&2
+            exit 1
+          fi
+
+          tar -czf "dist/$tar_name" -C "$stage" "${items[@]}"
+          cp "dist/$tar_name" "dist/$latest_tar_name"
+
+          hash=$(sha256sum "dist/$tar_name" | awk '{print $1}')
+          printf '%s  %s\n' "$hash" "$tar_name" > "dist/${tar_name}.sha256"
+          printf '%s  %s\n' "$hash" "$latest_tar_name" > "dist/${latest_tar_name}.sha256"
+          rm -rf "$stage"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mqa-detector-dist-linux-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    needs: [test, build-windows, build-macos, build-linux]
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download packaged release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mqa-detector-dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify checksums & build combined SHA256SUMS
+        env:
+          REL_TAG: ${{ needs.test.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          tag="$REL_TAG"
+          archives=(
+            "mqa-detector-${tag}-win-x64.zip"
+            "mqa-detector-win-x64.zip"
+            "mqa-detector-${tag}-macos-universal.tar.gz"
+            "mqa-detector-macos-universal.tar.gz"
+            "mqa-detector-${tag}-linux-x64.tar.gz"
+            "mqa-detector-linux-x64.tar.gz"
+          )
+          for f in "${archives[@]}"; do
+            test -f "$f"
+            test -f "${f}.sha256"
+            sha256sum -c "${f}.sha256"
+          done
+          LC_ALL=C sha256sum "${archives[@]}" | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/mqa-detector-${{ needs.test.outputs.tag }}-win-x64.zip
+            dist/mqa-detector-win-x64.zip
+            dist/mqa-detector-${{ needs.test.outputs.tag }}-macos-universal.tar.gz
+            dist/mqa-detector-macos-universal.tar.gz
+            dist/mqa-detector-${{ needs.test.outputs.tag }}-linux-x64.tar.gz
+            dist/mqa-detector-linux-x64.tar.gz
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ needs.test.outputs.tag }}
+          REL_VER: ${{ needs.test.outputs.version }}
+          IS_PRERELEASE: ${{ needs.test.outputs.prerelease }}
+          ALLOW_CLOBBER: ${{ inputs.allow_clobber }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="$REL_TAG"
+          ver="$REL_VER"
+          win_zip="mqa-detector-${tag}-win-x64.zip"
+          win_latest="mqa-detector-win-x64.zip"
+          mac_tar="mqa-detector-${tag}-macos-universal.tar.gz"
+          mac_latest="mqa-detector-macos-universal.tar.gz"
+          lin_tar="mqa-detector-${tag}-linux-x64.tar.gz"
+          lin_latest="mqa-detector-linux-x64.tar.gz"
+
+          assets=(
+            "dist/${win_zip}"
+            "dist/${win_zip}.sha256"
+            "dist/${win_latest}"
+            "dist/${win_latest}.sha256"
+            "dist/${mac_tar}"
+            "dist/${mac_tar}.sha256"
+            "dist/${mac_latest}"
+            "dist/${mac_latest}.sha256"
+            "dist/${lin_tar}"
+            "dist/${lin_tar}.sha256"
+            "dist/${lin_latest}"
+            "dist/${lin_latest}.sha256"
+            "dist/SHA256SUMS"
+          )
+
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## mqa-detector ${tag}
+
+          ### Which file?
+          | Platform | Download | Notes |
+          |---|---|---|
+          | **Windows x64** | [${win_zip}](https://github.com/${REPO}/releases/download/${tag}/${win_zip}) | Unzip and run \`mqa-detector.exe\`. Static CRT (\`+crt-static\`): no VC++ Redistributable or Rust required. |
+          | **macOS (Apple Silicon + Intel)** | [${mac_tar}](https://github.com/${REPO}/releases/download/${tag}/${mac_tar}) | Universal2 binary (\`arm64\` + \`x86_64\`). Unsigned: if Gatekeeper blocks it, run \`xattr -d com.apple.quarantine ./mqa-detector\`. |
+          | **Linux x64** | [${lin_tar}](https://github.com/${REPO}/releases/download/${tag}/${lin_tar}) | Static \`musl\` binary (no glibc version requirement). |
+
+          Version-less copies (\`${win_latest}\`, \`${mac_latest}\`, \`${lin_latest}\`) are identical bytes for stable \`releases/latest/download/\` links. Windows binaries are unsigned (SmartScreen may show "Windows protected your PC" — click **More info → Run anyway**). All archives include \`SHA256SUMS\` and GitHub Build Provenance attestations.
+
+          ### Highlights
+          - Read-only FLAC library scanner with 27 detectors (MQA, DTS/IEC 61937 surround bitstreams, lossy origin, fake hi-res/24-bit, dynamic range, defects, polarity, clipping, AccurateRip, HDCD) and 0–100 (A–F) scoring.
+          - Bundled SQLite database layer (schema v4) kept outside music folders; retag/move fast path with expanded tag allowlist and sub-second mtime freshness.
+          - Read-only MCP stdio server (6 tools) for AI assistants.
+          - \`THIRD-PARTY-LICENSES.txt\` included in every archive (bundled SQLite is public domain).
+
+          ### Build Provenance
+          - \`mqa_detector\`: \`${SHA}\`
+
+          Verify provenance with GitHub CLI:
+          \`\`\`sh
+          gh attestation verify ${win_zip} -R ${REPO}
+          \`\`\`
+          EOF
+
+          prerelease_args=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            prerelease_args=(--prerelease --latest=false)
+          fi
+
+          if gh release view "$tag" --repo "$REPO" --json assets >dist/view.json 2>dist/view.err; then
+            count=$(python3 -c 'import json; print(len(json.load(open("dist/view.json")).get("assets", [])))')
+            upload_args=()
+            if [ "$count" -gt 0 ]; then
+              if [ "$ALLOW_CLOBBER" != "true" ]; then
+                echo "error: refusing to overwrite existing assets on release '$tag' without workflow_dispatch allow_clobber=true" >&2
+                exit 1
+              fi
+              upload_args+=(--clobber)
+            fi
+            gh release upload "$tag" --repo "$REPO" "${assets[@]}" "${upload_args[@]}"
+            gh release edit "$tag" --repo "$REPO" --title "mqa-detector ${tag}" --notes-file dist/RELEASE_NOTES.md "${prerelease_args[@]}"
+          elif grep -qiE 'release not found|HTTP 404' dist/view.err; then
+            create_pre=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              create_pre=(--prerelease)
+            fi
+            gh release create "$tag" --repo "$REPO" --target "$SHA" --draft --title "mqa-detector ${tag}" --notes-file dist/RELEASE_NOTES.md "${create_pre[@]}" "${assets[@]}"
+            uploaded=$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name')
+            for p in "${assets[@]}"; do
+              base=$(basename "$p")
+              if ! printf '%s\n' "$uploaded" | grep -Fxq "$base"; then
+                echo "error: expected asset '$base' missing from draft release '$tag'" >&2
+                exit 1
+              fi
+            done
+            gh release edit "$tag" --repo "$REPO" --draft=false "${prerelease_args[@]}"
+          else
+            cat dist/view.err >&2
+            exit 1
+          fi
+
+  publish-crates:
+    needs: [test, publish-release]
+    if: ${{ needs.test.outputs.prerelease != 'true' && (github.event_name == 'push' || inputs.publish_crates) && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-latest
+    # All 5 crates already exist on crates.io (since v0.1.2). If a future new crate triggers
+    # HTTP 429 rate limiting and the short-lived OIDC token expires, re-running this job is safe
+    # because scripts/publish-crates.sh skips already-published versions.
     timeout-minutes: 150
     # crates.io Trusted Publishing (OIDC), no long-lived token secret. Configure EVERY crate on
     # crates.io -> Settings -> Trusted Publishing: repo androxylo/mqa_detector,
@@ -24,21 +661,18 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout mqa_detector
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Check tag matches workspace version
-        if: github.event_name == 'push'
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          ver=$(cargo pkgid -p mqa-detector); ver=${ver##*[@#]}
-          [ "v$ver" = "$TAG" ] || { echo "tag $TAG != Cargo.toml version $ver"; exit 1; }
-      - run: cargo test --workspace --locked
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
       - name: Authenticate to crates.io (trusted publishing)
         id: crates-io-auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: Publish crates (dependency order, skips already-published)
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}

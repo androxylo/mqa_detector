@@ -35,7 +35,20 @@ When detector code changes, `code_checksum` changes automatically on rebuild:
 - `scan` automatically purges stale-code records **scoped to the root being scanned**, skips unchanged files, re-keys moved or retagged files via `file_sha256` / `streaminfo_md5` without re-decoding audio, and safely purges missing files (skipping unreadable subtrees and guarding against >20% sudden disappearance unless `--force` is given).
 - `purge` defaults to `--stale-code` only; `--missing` is opt-in and automatically skips unmounted/inaccessible roots.
 
-## Installing from crates.io
+## Download
+
+No compiler or Rust toolchain needed — grab the prebuilt binary for your platform from the [latest release](https://github.com/androxylo/mqa_detector/releases/latest):
+
+| Platform | Download | Notes |
+|---|---|---|
+| **Windows x64** | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | Static CRT (`+crt-static`) — unzip and run `mqa-detector.exe`. No VC++ Redistributable required. Unsigned: SmartScreen may ask — click **More info → Run anyway**. |
+| **macOS (Apple Silicon + Intel)** | [mqa-detector-macos-universal.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-macos-universal.tar.gz) | Universal2 (`arm64` + `x86_64`). Unsigned: if Gatekeeper blocks it, run `xattr -d com.apple.quarantine ./mqa-detector`. |
+| **Linux x64** | [mqa-detector-linux-x64.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-linux-x64.tar.gz) | Static `musl` binary — runs on any x86_64 Linux distro. |
+| **Prebuilt via Rust** | `cargo binstall mqa-detector` | Installs the matching release archive without compiling. |
+
+Checksums are published in `SHA256SUMS` and every archive carries a GitHub Build Provenance attestation (`gh attestation verify <archive> -R androxylo/mqa_detector`). Each archive includes `THIRD-PARTY-LICENSES.txt`.
+
+## Build from source / crates.io
 
 Prerequisites: Rust 1.88+ and a C compiler (SQLite is bundled and compiled from source: Xcode Command Line Tools on macOS, MSVC Build Tools on Windows, gcc/clang on Linux):
 
@@ -45,8 +58,6 @@ mqa-detector --help
 ```
 
 Use `cargo install mqa-detector --locked --no-default-features --features system-sqlite` to link the system SQLite instead.
-
-## Building
 
 ### Standard (macOS / Linux / Windows MSVC with Windows SDK / MinGW with gcc)
 
