@@ -284,9 +284,9 @@ jobs:
           grep -q 'x86_64' <<<"$info"
 
           echo "--- otool -L ---"
-          libs=$(otool -L target/universal/mqa-detector | tail -n +2 | awk '{print $1}' | grep -v ':' || true)
+          libs=$(otool -L target/universal/mqa-detector | grep -E '^[[:space:]]' | awk '{print $1}' | sort -u || true)
           echo "$libs"
-          if printf '%s\n' "$libs" | grep -qvE '^(/usr/lib/|/System/Library/)'; then
+          if [ -n "$libs" ] && printf '%s\n' "$libs" | grep -qvE '^(/usr/lib/|/System/Library/)'; then
             echo "error: non-system dynamic library detected" >&2
             exit 1
           fi
