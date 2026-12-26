@@ -169,6 +169,7 @@ fn corpus_decoder_differential() {
 
         let mut compared = 0usize;
         let mut ref_buf = Vec::new();
+        let mut ref_skipped = false;
         while let Some(ours) = our_reader.next_frame().unwrap() {
             let take = match max_samples {
                 Some(lim) => ours.len().min(lim.saturating_sub(compared)),
@@ -184,8 +185,29 @@ fn corpus_decoder_differential() {
                 match ref_reader.read(&mut ref_buf[filled..take]) {
                     Ok(0) => panic!("{rel}: reference decoder EOF early at sample {compared}"),
                     Ok(n) => filled += n,
-                    Err(e) => panic!("{rel}: reference decoder error: {e:?}"),
+                    Err(e) => {
+                        // Third-party `flac-codec` can reject valid non-subset/partition-order
+                        // frames. Only tolerate a reference-decoder error when our own decoder
+                        // cleanly verifies the file's STREAMINFO MD5.
+                        let verified = analyze_flac_file(p).ok().is_some_and(|a| {
+                            matches!(
+                                (a.header.streaminfo_md5.as_deref(), a.audio_md5.as_deref()),
+                                (Some(s), Some(d)) if s.eq_ignore_ascii_case(d)
+                            )
+                        });
+                        if verified {
+                            common::corpus::note(&format!(
+                                "corpus_decoder_differential: {rel}: flac-codec rejected MD5-verified FLAC ({e:?}); skipping ref comparison"
+                            ));
+                            ref_skipped = true;
+                            break;
+                        }
+                        panic!("{rel}: reference decoder error on unverified FLAC: {e:?}");
+                    }
                 }
+            }
+            if ref_skipped {
+                break;
             }
             assert_eq!(
                 &ours[..take],

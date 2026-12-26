@@ -76,7 +76,12 @@ fn walk(dir: &Path, exts: &[&str], max_bytes: u64, out: &mut Vec<PathBuf>, cap: 
         let Ok(ft) = e.file_type() else {
             continue;
         };
-        if ft.is_symlink() || name.starts_with('.') || name == "target" {
+        if ft.is_symlink()
+            || name.starts_with('.')
+            || name == "target"
+            || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+            || name.eq_ignore_ascii_case("System Volume Information")
+        {
             continue;
         }
         let p = e.path();

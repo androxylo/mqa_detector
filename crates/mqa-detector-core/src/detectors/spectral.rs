@@ -53,7 +53,9 @@ pub struct SpectralAnalyzer {
     // and AAC (1024) MDCT quantization-sparsity & sfb21 toggling analysis.
     grid_started: bool,
     grid_start_frame: Option<u64>,
-    frames_seen: u64,
+    grid_gate_block_start: u64,
+    grid_gate_mid: Vec<f64>,
+    grid_gate_side: Vec<f64>,
     grid_mid: Vec<f64>,
     grid_side: Vec<f64>,
     grid_mid_energy: f64,
@@ -63,6 +65,7 @@ pub struct SpectralAnalyzer {
 const AAC_FRAME_LEN: usize = 1_024;
 const MAX_AAC_CHECK_FRAMES: u64 = 5_200; // ~120 seconds at 44.1 kHz
 const FRAME_GRID_CAPTURE_LEN: usize = 131_072; // ~2.97 s at 44.1 kHz, ~2.73 s at 48 kHz
+const FRAME_GRID_GATE_BLOCK: usize = 1_024; // Fixed gate block size, invariant to FLAC framing
 const FRAME_GRID_MAX_FRAMES: usize = 24;
 const FRAME_GRID_MIN_ACTIVE_RMS_SQ: f64 = 3.162e-5; // ~ -45 dBFS
 
@@ -125,7 +128,13 @@ impl SpectralAnalyzer {
             aac_hf_ratios_db: Vec::new(),
             grid_started: false,
             grid_start_frame: None,
-            frames_seen: 0,
+            grid_gate_block_start: 0,
+            grid_gate_mid: Vec::with_capacity(if enable_aac { FRAME_GRID_GATE_BLOCK } else { 0 }),
+            grid_gate_side: Vec::with_capacity(if enable_aac && !is_mono {
+                FRAME_GRID_GATE_BLOCK
+            } else {
+                0
+            }),
             grid_mid: Vec::with_capacity(if enable_aac {
                 FRAME_GRID_CAPTURE_LEN
             } else {
@@ -289,50 +298,74 @@ impl SpectralAnalyzer {
         }
 
         // Capture a contiguous active excerpt (~3.0 s) at 44.1/48 kHz for MP3 (576) / AAC (1024)
-        // offset-aligned MDCT frame-grid analysis.
+        // offset-aligned MDCT frame-grid analysis. The active-RMS gate runs on fixed-size
+        // FRAME_GRID_GATE_BLOCK windows so results are strictly invariant to FLAC block framing.
         if self.r2c_1024.is_some() && self.grid_mid.len() < FRAME_GRID_CAPTURE_LEN && n > 0 {
-            let mut start = 0usize;
-            if !self.grid_started {
-                let mut sq = 0.0;
-                for i in 0..n {
-                    let m = if self.is_mono {
-                        left[i]
-                    } else {
-                        0.5 * (left[i] + right[i])
-                    };
-                    let sd = if self.is_mono {
-                        0.0
-                    } else {
-                        0.5 * (left[i] - right[i])
-                    };
-                    sq += m * m + sd * sd;
+            for i in 0..n {
+                if self.grid_mid.len() >= FRAME_GRID_CAPTURE_LEN {
+                    break;
                 }
-                if sq / (n as f64) >= FRAME_GRID_MIN_ACTIVE_RMS_SQ {
-                    self.grid_started = true;
-                    self.grid_start_frame = Some(self.frames_seen);
+                let m = if self.is_mono {
+                    left[i]
                 } else {
-                    start = n;
-                }
-            }
-            if self.grid_started && start < n {
-                let take = (FRAME_GRID_CAPTURE_LEN - self.grid_mid.len()).min(n - start);
-                for i in start..start + take {
-                    let m = if self.is_mono {
-                        left[i]
-                    } else {
-                        0.5 * (left[i] + right[i])
-                    };
+                    0.5 * (left[i] + right[i])
+                };
+                let sd = if self.is_mono {
+                    0.0
+                } else {
+                    0.5 * (left[i] - right[i])
+                };
+                if self.grid_started {
                     self.grid_mid_energy += m * m;
                     self.grid_mid.push(m);
                     if !self.is_mono {
-                        let sd = 0.5 * (left[i] - right[i]);
                         self.grid_side_energy += sd * sd;
                         self.grid_side.push(sd);
+                    }
+                } else {
+                    self.grid_gate_mid.push(m);
+                    if !self.is_mono {
+                        self.grid_gate_side.push(sd);
+                    }
+                    if self.grid_gate_mid.len() == FRAME_GRID_GATE_BLOCK {
+                        let mut sq = 0.0;
+                        if self.is_mono {
+                            for &gm in &self.grid_gate_mid {
+                                sq += gm * gm;
+                            }
+                        } else {
+                            for (&gm, &gs) in self.grid_gate_mid.iter().zip(&self.grid_gate_side) {
+                                sq += gm * gm + gs * gs;
+                            }
+                        }
+                        if sq / (FRAME_GRID_GATE_BLOCK as f64) >= FRAME_GRID_MIN_ACTIVE_RMS_SQ {
+                            self.grid_started = true;
+                            self.grid_start_frame = Some(self.grid_gate_block_start);
+                            let take = (FRAME_GRID_CAPTURE_LEN - self.grid_mid.len())
+                                .min(self.grid_gate_mid.len());
+                            for j in 0..take {
+                                let gm = self.grid_gate_mid[j];
+                                self.grid_mid_energy += gm * gm;
+                                self.grid_mid.push(gm);
+                                if !self.is_mono {
+                                    let gs = self.grid_gate_side[j];
+                                    self.grid_side_energy += gs * gs;
+                                    self.grid_side.push(gs);
+                                }
+                            }
+                            self.grid_gate_mid.clear();
+                            self.grid_gate_side.clear();
+                        } else {
+                            self.grid_gate_mid.clear();
+                            self.grid_gate_side.clear();
+                            self.grid_gate_block_start = self
+                                .grid_gate_block_start
+                                .saturating_add(FRAME_GRID_GATE_BLOCK as u64);
+                        }
                     }
                 }
             }
         }
-        self.frames_seen = self.frames_seen.saturating_add(n as u64);
     }
 
     /// Finalize all spectral detectors; returns `spectral_mqa_hint` for the MQA detector.
@@ -2075,5 +2108,49 @@ mod review_tests {
             let s = w[i] * w[i] + w[i + n] * w[i + n];
             assert!((s - 1.0).abs() < 1e-12, "PB violated at {i}: {s}");
         }
+    }
+
+    /// Regression test: frame-grid active-RMS gating must be strictly invariant to incoming FLAC
+    /// block sizes (e.g. 4096 vs 1152 samples) even on tracks with a quiet fade-in intro.
+    #[test]
+    fn frame_grid_capture_invariant_to_chunk_size_with_quiet_intro() {
+        let fs = 44_100u32;
+        let total = 200_000usize;
+        let mut left = vec![0.0f64; total];
+        let mut right = vec![0.0f64; total];
+        // ~0.12 s quiet fade-in crossing -45 dBFS mid-block, followed by broadband music-like content.
+        for i in 0..total {
+            let env = if i < 6_000 {
+                (i as f64 / 6_000.0).powi(3) * 0.25
+            } else {
+                0.25
+            };
+            let t = i as f64 / fs as f64;
+            left[i] = env * ((2.0 * PI * 440.0 * t).sin() + 0.5 * (2.0 * PI * 6_311.0 * t).sin());
+            right[i] = env * ((2.0 * PI * 660.0 * t).sin() + 0.5 * (2.0 * PI * 8_191.0 * t).sin());
+        }
+
+        let run_chunked = |chunk: usize| {
+            let mut sa = SpectralAnalyzer::new(fs, false);
+            let mut pos = 0;
+            while pos < total {
+                let end = (pos + chunk).min(total);
+                sa.push_stereo(&left[pos..end], &right[pos..end]);
+                pos = end;
+            }
+            (sa.grid_start_frame, sa.grid_mid, sa.grid_side)
+        };
+
+        let (start_4096, mid_4096, side_4096) = run_chunked(4096);
+        let (start_1152, mid_1152, side_1152) = run_chunked(1152);
+        let (start_333, mid_333, side_333) = run_chunked(333);
+
+        assert!(start_4096.is_some(), "expected active gate to trigger");
+        assert_eq!(start_4096, start_1152);
+        assert_eq!(start_4096, start_333);
+        assert_eq!(mid_4096, mid_1152);
+        assert_eq!(side_4096, side_1152);
+        assert_eq!(mid_4096, mid_333);
+        assert_eq!(side_4096, side_333);
     }
 }

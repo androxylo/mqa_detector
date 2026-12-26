@@ -144,7 +144,7 @@ fn corpus_cli_library_mcp_consistency() {
             "method": "tools/call",
             "params": {
                 "name": "explain_track",
-                "arguments": { "query": rel }
+                "arguments": { "file": rel }
             }
         });
         let mcp_resp = handle_jsonrpc_message(&db_path, &mcp_req).unwrap();
