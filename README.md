@@ -41,12 +41,12 @@ No compiler or Rust toolchain needed — grab the prebuilt binary for your platf
 
 | Platform | Download | Notes |
 |---|---|---|
-| **Windows x64** | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | Static CRT (`+crt-static`) — unzip and run `mqa-detector.exe`. No VC++ Redistributable required. Unsigned: SmartScreen may ask — click **More info → Run anyway**. |
+| **Windows x64** | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | Static CRT (`+crt-static`) — unzip and run `mqa-detector.exe`. No VC++ Redistributable required. Unsigned: SmartScreen may ask — click **More info → Run anyway** (clean Win 11 PCs with **Smart App Control** on can build from source via Cargo). |
 | **macOS (Apple Silicon + Intel)** | [mqa-detector-macos-universal.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-macos-universal.tar.gz) | Universal2 (`arm64` + `x86_64`). Unsigned: if Gatekeeper blocks it, run `xattr -d com.apple.quarantine ./mqa-detector`. |
 | **Linux x64** | [mqa-detector-linux-x64.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-linux-x64.tar.gz) | Static `musl` binary — runs on any x86_64 Linux distro. |
-| **Prebuilt via Rust** | `cargo binstall mqa-detector` | Installs the matching release archive without compiling. |
+| **Prebuilt via Rust / winget / Scoop** | `cargo binstall mqa-detector` | Installs the matching release archive without compiling (`winget install androxylo.MQADetector` / `scoop install mqa-detector` once submitted; templates in `packaging/`). |
 
-Checksums are published in `SHA256SUMS` and every archive carries a GitHub Build Provenance attestation (`gh attestation verify <archive> -R androxylo/mqa_detector`). Each archive includes `THIRD-PARTY-LICENSES.txt`.
+Checksums are published in `SHA256SUMS` and every archive carries a GitHub Build Provenance attestation (`gh attestation verify <archive> -R androxylo/mqa_detector`). Each archive includes `THIRD-PARTY-LICENSES.txt`. See [Releasing](docs/RELEASING.md) for release steps.
 
 ## Build from source / crates.io
 
