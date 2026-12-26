@@ -5,7 +5,7 @@ A **read-only**, standalone Rust scanner for **Free Lossless Audio Codec (FLAC)*
 ## Hard Safety Rule
 
 **`mqa-detector` NEVER modifies, tags, renames, moves, or deletes any audio file.**
-- All analysis data is stored in a single SQLite database outside the music folders (default: `%APPDATA%\mqa_detector\library.db` on Windows, `$XDG_DATA_HOME/mqa_detector/library.db` on Unix/macOS, falling back to `$HOME/.local/share/mqa_detector/library.db`; or `--db <path>`, a global flag). Because write commands (`scan`, `rank`, `compare`, `purge`) use SQLite Write-Ahead Logging (WAL) mode, store the database file on a local writable disk rather than a network share (your music folders themselves may reside anywhere, including read-only or network shares).
+- All analysis data is stored in a single SQLite database outside the music folders (default: `%LOCALAPPDATA%\mqa_detector\library.db` on Windows, falling back to an existing legacy `%APPDATA%\mqa_detector\library.db` if present; `$XDG_DATA_HOME/mqa_detector/library.db` when absolute on Unix/macOS, else `$HOME/.local/share/mqa_detector/library.db`; or `--db <path>`, a global flag). Run `mqa-detector doctor` to see the exact resolved path. Because write commands (`scan`, `rank`, `compare`, `purge`) use SQLite Write-Ahead Logging (WAL) mode, store the database file on a local writable disk rather than a network share (your music folders themselves may reside anywhere, including read-only or network shares).
 - `scan`, `purge`, `rank`, and `compare` refuse to write to a `--db` inside any scanned or registered music folder; `purge`, `rank`, and `compare` refuse to create a new empty database at a nonexistent `--db` path; `purge --all` and `purge --older-than 0` require `--force` (unless `--dry-run` is passed).
 - `report --out` resolves symlinks before checking forbidden audio file extensions, registered music roots, and the active SQLite database (plus its `-wal`/`-shm`/`-journal` sidecars), writes atomically via a temporary file + rename, and refuses to overwrite existing files unless `--force` is passed.
 - Read-only subcommands (`status`, `stats`, `trends`, `report`, `explain`, and `mcp`) open SQLite with `SQLITE_OPEN_READ_ONLY` (automatically falling back to immutable read-only mode `?mode=ro&immutable=1` on read-only media or non-writable directories) and never create, migrate, or write to the database.
@@ -35,18 +35,42 @@ When detector code changes, `code_checksum` changes automatically on rebuild:
 - `scan` automatically purges stale-code records **scoped to the root being scanned**, skips unchanged files, re-keys moved or retagged files via `file_sha256` / `streaminfo_md5` without re-decoding audio, and safely purges missing files (skipping unreadable subtrees and guarding against >20% sudden disappearance unless `--force` is given).
 - `purge` defaults to `--stale-code` only; `--missing` is opt-in and automatically skips unmounted/inaccessible roots.
 
-## Download
+## Install
 
-No compiler or Rust toolchain needed — grab the prebuilt binary for your platform from the [latest release](https://github.com/androxylo/mqa_detector/releases/latest):
+`mqa-detector` is one self-contained executable (SQLite built in, no config files).
 
-| Platform | Download | Notes |
+| Platform / channel | Command / link | Status |
 |---|---|---|
-| **Windows x64** | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | Static CRT (`+crt-static`) — unzip and run `mqa-detector.exe`. No VC++ Redistributable required. Unsigned: SmartScreen may ask — click **More info → Run anyway** (clean Win 11 PCs with **Smart App Control** on can build from source via Cargo). |
-| **macOS (Apple Silicon + Intel)** | [mqa-detector-macos-universal.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-macos-universal.tar.gz) | Universal2 (`arm64` + `x86_64`). Unsigned: if Gatekeeper blocks it, run `xattr -d com.apple.quarantine ./mqa-detector`. |
-| **Linux x64** | [mqa-detector-linux-x64.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-linux-x64.tar.gz) | Static `musl` binary — runs on any x86_64 Linux distro. |
-| **Prebuilt via Rust / winget / Scoop** | `cargo binstall mqa-detector` | Installs the matching release archive without compiling (`winget install androxylo.MQADetector` / `scoop install mqa-detector` once submitted; templates in `packaging/`). |
+| **Windows x64** | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | Available |
+| **macOS (Apple Silicon + Intel)** | [mqa-detector-macos-universal.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-macos-universal.tar.gz) | Available |
+| **Linux x64 (static musl)** | [mqa-detector-linux-x64.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-linux-x64.tar.gz) | Available |
+| **cargo-binstall** | `cargo binstall mqa-detector` | Available |
+| **Build from source** | `cargo install mqa-detector --locked` (Rust 1.88+ and a C compiler) | Available |
+| **mise** | `mise use -g ubi:androxylo/mqa_detector` | Available |
+| **winget** | `winget install --id androxylo.MQADetector -e` | Coming soon |
+| **Scoop** | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`; `scoop install androxylo/mqa-detector` | Coming soon |
+| **Homebrew tap** | `brew install androxylo/tap/mqa-detector` | Coming soon |
 
-Checksums are published in `SHA256SUMS` and every archive carries a GitHub Build Provenance attestation (`gh attestation verify <archive> -R androxylo/mqa_detector`). Each archive includes `THIRD-PARTY-LICENSES.txt`. See [Releasing](docs/RELEASING.md) for release steps.
+### Windows & macOS warnings (unsigned)
+
+Release binaries are **not code-signed** (see [SECURITY.md](SECURITY.md)).
+- **Windows SmartScreen:** verify `SHA256SUMS`, then click **More info → Run anyway**.
+- **Windows 11 Smart App Control (SAC):** when set to **On**, unsigned executables are blocked with no per-app bypass (including executables compiled from source). Turn SAC off in Windows Security → App & browser control → Smart App Control to run unsigned software.
+- **macOS Gatekeeper:** browser downloads carry quarantine; after verifying `SHA256SUMS`, run `xattr -d com.apple.quarantine ./mqa-detector`.
+
+### Verifying downloads
+
+Download `SHA256SUMS` from the same release:
+- Windows: `(Get-FileHash .\mqa-detector-vX.Y.Z-win-x64.zip -Algorithm SHA256).Hash.ToLower()`
+- macOS: `grep ' mqa-detector-vX.Y.Z-macos-universal.tar.gz$' SHA256SUMS | shasum -a 256 -c`
+- Linux: `sha256sum -c --ignore-missing SHA256SUMS`
+- Provenance: `gh attestation verify <archive> -R androxylo/mqa_detector`
+
+Embedded third-party notices: `mqa-detector licenses`. See [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), and [Releasing](docs/RELEASING.md).
+
+### Uninstall
+
+Delete the executable, the database folder (shown by `mqa-detector doctor`), and any MCP client entry.
 
 ## Build from source / crates.io
 
@@ -125,24 +149,24 @@ mqa-detector mcp [--db /path/to/library.db]
 
 ## Model Context Protocol (MCP) Server (`mqa-detector mcp`)
 
-Register it with an MCP client after a first `scan` (add `"--db", "/path/to/library.db"` to the args if you use a custom database).
+Always use the **full absolute path** to both the executable and `--db` (GUI clients such as Claude Desktop do not inherit your shell `PATH`). Run `mqa-detector mcp config --client claude-desktop` to print the exact snippet, or `mqa-detector mcp install --client claude-desktop` to register automatically (atomic write + `.bak`).
 
 Claude Code:
 
 ```sh
-claude mcp add mqa-detector -- mqa-detector mcp
+claude mcp add mqa-detector -- "/full/path/to/mqa-detector" mcp --db "/full/path/to/library.db"
 ```
 
 `mcpServers` clients (Claude Desktop, Cursor, ...):
 
 ```json
-{ "mcpServers": { "mqa-detector": { "command": "mqa-detector", "args": ["mcp"] } } }
+{ "mcpServers": { "mqa-detector": { "command": "C:\\Tools\\mqa-detector.exe", "args": ["mcp", "--db", "C:\\Users\\you\\AppData\\Local\\mqa_detector\\library.db"] } } }
 ```
 
 VS Code, `.vscode/mcp.json`:
 
 ```json
-{ "servers": { "mqa-detector": { "type": "stdio", "command": "mqa-detector", "args": ["mcp"] } } }
+{ "servers": { "mqa-detector": { "type": "stdio", "command": "C:\\Tools\\mqa-detector.exe", "args": ["mcp", "--db", "C:\\Users\\you\\AppData\\Local\\mqa_detector\\library.db"] } } }
 ```
 
 Speaks newline-delimited JSON-RPC 2.0 over standard input/output (negotiates `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`), strictly read-only toward both audio files and SQLite.
@@ -163,6 +187,10 @@ During `initialize`, the server returns plain-English `instructions` expanding a
 ## Community
 
 Support forum: [diyAudio — author's support thread (shared with roomfir)](https://www.diyaudio.com/community/threads/roomfir-open-source-crossover-and-convolution-filter-mcp-ai-companion.446986/)
+
+## Trademarks
+
+MQA, AccurateRip, HDCD, DTS, Dolby, Apple, macOS, Microsoft, and Windows are trademarks or registered trademarks of their respective owners. They are used here only to describe format detection or platform compatibility. This project is independent and is not affiliated with, sponsored by, or endorsed by any of these owners.
 
 ## License
 

@@ -232,32 +232,78 @@ impl Database {
     }
 
     /// Default OS-standard database location outside any music folder:
-    /// - Windows: `%APPDATA%\mqa_detector\library.db`
-    /// - Unix/macOS: `$XDG_DATA_HOME/mqa_detector/library.db` or `$HOME/.local/share/mqa_detector/library.db`
+    /// - Windows: `%LOCALAPPDATA%\mqa_detector\library.db` (falls back to legacy `%APPDATA%` DB if present)
+    /// - Unix/macOS: `$XDG_DATA_HOME/mqa_detector/library.db` (when absolute) or `$HOME/.local/share/mqa_detector/library.db`
     pub fn default_db_path() -> PathBuf {
-        #[cfg(windows)]
-        {
-            if let Ok(appdata) = std::env::var("APPDATA") {
-                return PathBuf::from(appdata)
-                    .join("mqa_detector")
-                    .join("library.db");
+        Self::default_db_path_with_source().0
+    }
+
+    /// Return `(path, source_rule)` describing how the default database path was resolved.
+    pub fn default_db_path_with_source() -> (PathBuf, &'static str) {
+        let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        resolve_default_db_path(
+            cfg!(windows),
+            local_appdata.as_deref(),
+            appdata.as_deref(),
+            xdg.as_deref(),
+            home.as_deref(),
+            std::env::temp_dir().as_path(),
+            |p| p.exists(),
+        )
+    }
+}
+
+/// Pure testable resolver avoiding empty/relative `XDG_DATA_HOME` and Roaming `%APPDATA%` bugs.
+pub fn resolve_default_db_path(
+    is_windows: bool,
+    local_appdata: Option<&Path>,
+    appdata: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    home: Option<&Path>,
+    temp_dir: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> (PathBuf, &'static str) {
+    if is_windows {
+        if let Some(lad) = local_appdata.filter(|p| !p.as_os_str().is_empty()) {
+            let preferred = lad.join("mqa_detector").join("library.db");
+            if !exists(&preferred)
+                && let Some(ad) = appdata.filter(|p| !p.as_os_str().is_empty())
+            {
+                let legacy = ad.join("mqa_detector").join("library.db");
+                if exists(&legacy) {
+                    return (legacy, "APPDATA (legacy fallback)");
+                }
             }
+            return (preferred, "LOCALAPPDATA");
         }
-        #[cfg(not(windows))]
-        {
-            if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-                return PathBuf::from(xdg).join("mqa_detector").join("library.db");
-            }
-            if let Ok(home) = std::env::var("HOME") {
-                return PathBuf::from(home)
-                    .join(".local")
+        if let Some(ad) = appdata.filter(|p| !p.as_os_str().is_empty()) {
+            return (ad.join("mqa_detector").join("library.db"), "APPDATA");
+        }
+    } else {
+        let is_unix_abs = |p: &&Path| {
+            let s = p.to_string_lossy();
+            !s.is_empty() && s.starts_with('/')
+        };
+        if let Some(xdg) = xdg_data_home.filter(is_unix_abs) {
+            return (xdg.join("mqa_detector").join("library.db"), "XDG_DATA_HOME");
+        }
+        if let Some(h) = home.filter(is_unix_abs) {
+            return (
+                h.join(".local")
                     .join("share")
                     .join("mqa_detector")
-                    .join("library.db");
-            }
+                    .join("library.db"),
+                "HOME/.local/share",
+            );
         }
-        std::env::temp_dir().join("mqa_detector").join("library.db")
     }
+    (
+        temp_dir.join("mqa_detector").join("library.db"),
+        "temp-fallback (warning: may be cleared on reboot; pass --db)",
+    )
 }
 
 fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1428,5 +1474,61 @@ mod tests {
             error.is_none() && old == 3000 && new == 0,
             "reader error {error:?}; rows seen: {old} old + {new} new"
         );
+    }
+
+    #[test]
+    fn resolve_default_db_path_handles_edge_cases() {
+        let tmp = Path::new("/tmp/mqd-test");
+        // Empty or relative XDG_DATA_HOME must be ignored on Unix.
+        let (p_empty, src_empty) = resolve_default_db_path(
+            false,
+            None,
+            None,
+            Some(Path::new("")),
+            Some(Path::new("/home/alice")),
+            tmp,
+            |_| false,
+        );
+        assert_eq!(
+            p_empty,
+            PathBuf::from("/home/alice/.local/share/mqa_detector/library.db")
+        );
+        assert_eq!(src_empty, "HOME/.local/share");
+
+        let (p_rel, src_rel) = resolve_default_db_path(
+            false,
+            None,
+            None,
+            Some(Path::new("relative/xdg")),
+            Some(Path::new("/home/alice")),
+            tmp,
+            |_| false,
+        );
+        assert_eq!(
+            p_rel,
+            PathBuf::from("/home/alice/.local/share/mqa_detector/library.db")
+        );
+        assert_eq!(src_rel, "HOME/.local/share");
+
+        // Missing HOME/XDG warns via temp-fallback source tag.
+        let (p_tmp, src_tmp) =
+            resolve_default_db_path(false, None, None, None, None, tmp, |_| false);
+        assert_eq!(p_tmp, tmp.join("mqa_detector").join("library.db"));
+        assert!(src_tmp.starts_with("temp-fallback"));
+
+        // Windows prefers LOCALAPPDATA, falling back to legacy APPDATA only when it exists.
+        let lad = Path::new(r"C:\Users\u\AppData\Local");
+        let ad = Path::new(r"C:\Users\u\AppData\Roaming");
+        let (p_new, src_new) =
+            resolve_default_db_path(true, Some(lad), Some(ad), None, None, tmp, |_| false);
+        assert_eq!(p_new, lad.join("mqa_detector").join("library.db"));
+        assert_eq!(src_new, "LOCALAPPDATA");
+
+        let (p_leg, src_leg) =
+            resolve_default_db_path(true, Some(lad), Some(ad), None, None, tmp, |p| {
+                p == ad.join("mqa_detector").join("library.db")
+            });
+        assert_eq!(p_leg, ad.join("mqa_detector").join("library.db"));
+        assert_eq!(src_leg, "APPDATA (legacy fallback)");
     }
 }

@@ -12,7 +12,7 @@ homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "FLAC streaming decoder, checksums, audio-quality detectors (MQA, surround, clipping, upsampling, dynamic range) and scoring engine for mqa-detector"
 readme = "README.md"
-keywords = ["flac", "mqa", "audio-quality", "dynamic-range", "audio"]
+keywords = ["flac", "audio-quality", "dynamic-range", "audio"]
 categories = ["multimedia::audio"]
 rust-version.workspace = true
 include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]

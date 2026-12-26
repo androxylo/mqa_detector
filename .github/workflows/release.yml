@@ -480,10 +480,12 @@ jobs:
 
           tar -czf "dist/$tar_name" -C "$stage" "${items[@]}"
           cp "dist/$tar_name" "dist/$latest_tar_name"
+          cp "dist/$tar_name" "dist/mqa-detector-${tag}-x86_64-unknown-linux-musl.tar.gz"
 
           hash=$(sha256sum "dist/$tar_name" | awk '{print $1}')
           printf '%s  %s\n' "$hash" "$tar_name" > "dist/${tar_name}.sha256"
           printf '%s  %s\n' "$hash" "$latest_tar_name" > "dist/${latest_tar_name}.sha256"
+          printf '%s  %s\n' "$hash" "mqa-detector-${tag}-x86_64-unknown-linux-musl.tar.gz" > "dist/mqa-detector-${tag}-x86_64-unknown-linux-musl.tar.gz.sha256"
           rm -rf "$stage"
 
       - name: Upload Linux release artifact
@@ -494,8 +496,76 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-linux-arm64:
+    name: Build Linux arm64 (static musl)
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout mqa_detector
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install musl-tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Setup Rust toolchain (aarch64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Build static musl binary & package Linux arm64 tar.gz
+        env:
+          REL_VER: ${{ needs.test.outputs.version }}
+          REL_TAG: ${{ needs.test.outputs.tag }}
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release --bin mqa-detector --target aarch64-unknown-linux-musl --locked
+          bin="target/aarch64-unknown-linux-musl/release/mqa-detector"
+          finfo=$(file "$bin")
+          echo "$finfo"
+          if printf '%s\n' "$finfo" | grep -qi 'dynamically linked'; then
+            echo "error: expected static musl binary, got dynamically linked executable" >&2
+            exit 1
+          fi
+          chmod +x "$bin"
+          "$bin" --version
+          tag="$REL_TAG"
+          tar_name="mqa-detector-${tag}-linux-arm64.tar.gz"
+          latest_tar_name="mqa-detector-linux-arm64.tar.gz"
+          triple_tar_name="mqa-detector-${tag}-aarch64-unknown-linux-musl.tar.gz"
+          stage="dist/stage"
+          mkdir -p "$stage/docs"
+          cp "$bin" "$stage/mqa-detector"
+          cp README.md LICENSE crates/mqa-detector/THIRD-PARTY-LICENSES.txt "$stage/"
+          [ -f docs/GLOSSARY.md ] && cp docs/GLOSSARY.md "$stage/docs/GLOSSARY.md"
+          tar -czf "dist/$tar_name" -C "$stage" .
+          cp "dist/$tar_name" "dist/$latest_tar_name"
+          cp "dist/$tar_name" "dist/$triple_tar_name"
+          hash=$(sha256sum "dist/$tar_name" | awk '{print $1}')
+          for n in "$tar_name" "$latest_tar_name" "$triple_tar_name"; do
+            printf '%s  %s\n' "$hash" "$n" > "dist/${n}.sha256"
+          done
+          rm -rf "$stage"
+
+      - name: Upload Linux arm64 release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mqa-detector-dist-linux-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
   publish-release:
-    needs: [test, build-windows, build-macos, build-linux]
+    needs: [test, build-windows, build-macos, build-linux, build-linux-arm64]
     if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -525,6 +595,10 @@ jobs:
             "mqa-detector-macos-universal.tar.gz"
             "mqa-detector-${tag}-linux-x64.tar.gz"
             "mqa-detector-linux-x64.tar.gz"
+            "mqa-detector-${tag}-x86_64-unknown-linux-musl.tar.gz"
+            "mqa-detector-${tag}-linux-arm64.tar.gz"
+            "mqa-detector-linux-arm64.tar.gz"
+            "mqa-detector-${tag}-aarch64-unknown-linux-musl.tar.gz"
           )
           for f in "${archives[@]}"; do
             test -f "$f"
@@ -683,3 +757,60 @@ jobs:
           mqa-detector-match
           mqa-detector-mcp
           mqa-detector
+
+  # Automated Scoop bucket + winget PR updates after first manual submission and setup.
+  publish-packages:
+    needs: [test, publish-release]
+    if: >-
+      ${{ vars.ENABLE_PACKAGE_PUBLISH == 'true'
+          && needs.publish-release.result == 'success'
+          && needs.test.outputs.prerelease != 'true'
+          && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: packaging
+    permissions:
+      contents: read
+    env:
+      VER: ${{ needs.test.outputs.version }}
+      TAG: ${{ needs.test.outputs.tag }}
+    steps:
+      - name: Download SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "$TAG" --repo "${{ github.repository }}" --pattern SHA256SUMS --dir .
+      - name: Extract win-x64 hash
+        id: h
+        run: |
+          zip_hash=$(awk -v f="mqa-detector-v${VER}-win-x64.zip" '$2==f{print $1}' SHA256SUMS)
+          [ -n "$zip_hash" ] || { echo "hash missing"; exit 1; }
+          echo "zip=$zip_hash" >> "$GITHUB_OUTPUT"
+      - name: Update Scoop bucket
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: androxylo/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          path: bucket
+      - name: Commit Scoop manifest
+        env:
+          ZIP_HASH: ${{ steps.h.outputs.zip }}
+        run: |
+          f=bucket/bucket/mqa-detector.json
+          jq --arg v "$VER" --arg h "$ZIP_HASH" '
+            .version = $v
+            | .architecture."64bit".url = "https://github.com/androxylo/mqa_detector/releases/download/v\($v)/mqa-detector-v\($v)-win-x64.zip"
+            | .architecture."64bit".hash = $h' "$f" > "$f.tmp"
+          mv "$f.tmp" "$f"
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || { git commit -am "mqa-detector: Update to version $VER"; git push; }
+      - name: Install komac (pinned)
+        run: cargo install komac --version 2.17.2 --locked
+      - name: Submit winget update PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_PAT }}
+        run: |
+          komac update androxylo.MQADetector --version "$VER" \
+            --urls "https://github.com/androxylo/mqa_detector/releases/download/v${VER}/mqa-detector-v${VER}-win-x64.zip" \
+            --submit

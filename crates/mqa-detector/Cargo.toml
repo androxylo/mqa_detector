@@ -12,10 +12,10 @@ homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Read-only FLAC library scanner: detects MQA encoding and surround bitstreams, measures dynamic range and defects, ranks quality, exposes results over MCP"
 readme = "README.md"
-keywords = ["flac", "mqa", "audio-quality", "dynamic-range", "scanner"]
+keywords = ["flac", "lossless", "audio-quality", "dynamic-range", "scanner"]
 categories = ["multimedia::audio", "command-line-utilities"]
 rust-version.workspace = true
-include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE", "/THIRD-PARTY-LICENSES.txt"]
 # --- end crates.io metadata ---
 
 [[bin]]
@@ -67,5 +67,15 @@ pkg-fmt = "tgz"
 
 [package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-linux-x64.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-linux-arm64.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-linux-arm64.tar.gz"
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"

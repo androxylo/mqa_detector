@@ -6,6 +6,7 @@
 
 mod report;
 mod scanner;
+mod setup;
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -34,12 +35,12 @@ use crate::scanner::{SampleMode, ScanOptions, scan_folder};
 #[command(
     name = "mqa-detector",
     version,
-    about = "Read-only Free Lossless Audio Codec (FLAC) scanner for Master Quality Authenticated (MQA) encoding, surround bitstreams, dynamic range, audio defects, and quality ranking",
-    after_help = "Run 'mqa-detector --help' for plain-English explanations of all detected audio defects and quality metrics.",
+    about = "Read-only Free Lossless Audio Codec (FLAC) library auditor: detects fake hi-res, lossy origin, MQA encoding, surround bitstreams, dynamic range, defects, and ranks quality",
+    after_help = "QUICK START:\n  1. mqa-detector scan <folder>\n  2. mqa-detector report --format table --only flagged\n  3. mqa-detector mcp config --client claude-desktop\n\nThird-party format names (e.g. MQA, AccurateRip, HDCD, DTS, Dolby) are trademarks of their owners, used only to describe detection/compatibility.",
     after_long_help = CLI_DEFECT_AND_METRIC_GLOSSARY
 )]
 struct Cli {
-    /// Path to SQLite database file (defaults to the operating-system app-data directory outside music folders)
+    /// Path to SQLite database file (run `mqa-detector doctor` to see resolved OS-standard default)
     #[arg(long, global = true)]
     db: Option<PathBuf>,
 
@@ -193,9 +194,39 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run a strictly read-only Model Context Protocol (MCP) server over standard input/output (stdio) for AI assistants
+    /// Check database path resolution, SQLite status, PATH visibility, and MCP client registration
+    Doctor {
+        /// Output JSON diagnostics
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print embedded third-party Rust crate license notices
+    Licenses,
+    /// Run a strictly read-only Model Context Protocol (MCP) server over stdio, or generate/install client config
     #[command(after_long_help = CLI_DEFECT_AND_METRIC_GLOSSARY)]
-    Mcp,
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Print an MCP client config snippet using absolute executable and database paths
+    Config {
+        /// Client format (`claude-desktop`, `claude-code`, `cursor`, `vscode`, `generic`)
+        #[arg(long, default_value = "claude-desktop")]
+        client: String,
+    },
+    /// Merge this MCP server into a client config file atomically (keeps other servers + writes .bak)
+    Install {
+        /// Client to configure (`claude-desktop`, or prints command for `claude-code`)
+        #[arg(long, default_value = "claude-desktop")]
+        client: String,
+        /// Print the merged JSON without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -529,9 +560,10 @@ fn write_stdout_ln(s: &str) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let db_path = cli.db.unwrap_or_else(Database::default_db_path);
+    let db_override = cli.db.as_deref();
+    let db_path = cli.db.clone().unwrap_or_else(Database::default_db_path);
 
-    match run(cli.command, &db_path) {
+    match run(cli.command, &db_path, db_override) {
         Ok(code) => code,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "error: {}", sanitize_terminal(&e));
@@ -540,13 +572,35 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cmd: Commands, db_path: &Path) -> Result<ExitCode, String> {
+fn run(cmd: Commands, db_path: &Path, db_override: Option<&Path>) -> Result<ExitCode, String> {
     match cmd {
         // Strictly read-only commands: NEVER create or mutate the SQLite database.
-        Commands::Mcp => {
-            mqa_detector_mcp::run_stdio_server(db_path)?;
+        Commands::Doctor { json } => {
+            let ok = setup::run_doctor(db_override, json)?;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Commands::Licenses => {
+            setup::run_licenses();
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Mcp { action } => match action {
+            None => {
+                mqa_detector_mcp::run_stdio_server(db_path)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Some(McpAction::Config { client }) => {
+                setup::run_mcp_config(&client, db_path)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Some(McpAction::Install { client, dry_run }) => {
+                setup::run_mcp_install(&client, db_path, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
 
         Commands::Trends {
             by,

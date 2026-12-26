@@ -8,6 +8,8 @@ Part of [mqa_detector](https://github.com/androxylo/mqa_detector); published so 
 
 ## Usage
 
+**Library crate only:** install the `mqa-detector` binary (`cargo install mqa-detector --locked` or `cargo binstall mqa-detector`) and run `mqa-detector mcp`. Installing `mqa-detector-mcp` directly installs no executable.
+
 `mqa_detector_mcp::run_stdio_server(db_path)` serves six read-only tools over stdio for an AI assistant; the `mqa-detector mcp` subcommand calls it.
 
 ## Community

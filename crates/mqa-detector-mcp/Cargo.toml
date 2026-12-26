@@ -12,7 +12,7 @@ homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Read-only Model Context Protocol (MCP) stdio server for querying mqa-detector scan results"
 readme = "README.md"
-keywords = ["mcp", "flac", "audio", "mqa", "llm"]
+keywords = ["mcp", "flac", "audio", "llm"]
 categories = ["multimedia::audio"]
 rust-version.workspace = true
 include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]

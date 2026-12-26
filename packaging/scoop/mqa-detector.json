@@ -1,6 +1,6 @@
 {
   "version": "0.1.4",
-  "description": "Read-only FLAC library scanner detecting MQA encoding, bitstreams, dynamic range, and audio quality defects (CLI + read-only MCP server).",
+  "description": "Read-only FLAC library auditor detecting fake hi-res, lossy origin, MQA encoding, bitstreams, dynamic range, and audio quality defects (CLI + read-only MCP server).",
   "homepage": "https://github.com/androxylo/mqa_detector",
   "license": "GPL-3.0-or-later",
   "architecture": {
@@ -18,7 +18,11 @@
       }
     },
     "hash": {
-      "url": "$baseurl/SHA256SUMS"
+      "url": "$url.sha256"
     }
-  }
+  },
+  "notes": [
+    "Run 'mqa-detector scan <folder>' first, then 'mqa-detector doctor' or 'mqa-detector mcp config --client claude-desktop'.",
+    "In GUI MCP clients, always use the stable absolute path: $dir\\mqa-detector.exe"
+  ]
 }
