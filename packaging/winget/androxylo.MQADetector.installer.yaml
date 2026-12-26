@@ -11,6 +11,6 @@ NestedInstallerFiles:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/androxylo/mqa_detector/releases/download/v0.1.4/mqa-detector-v0.1.4-win-x64.zip
-    InstallerSha256: REPLACE_WITH_SHA256_FROM_SHA256SUMS
+    InstallerSha256: 98CE8FF287EDB12330C91D2A28A2B3F9C49D55B876AB01265D7A4820D8EB8604
 ManifestType: installer
 ManifestVersion: 1.6.0

@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/androxylo/mqa_detector/releases/download/v0.1.4/mqa-detector-v0.1.4-win-x64.zip",
-      "hash": "REPLACE_WITH_SHA256_FROM_SHA256SUMS"
+      "hash": "98ce8ff287edb12330c91d2a28a2b3f9c49d55b876ab01265d7a4820d8eb8604"
     }
   },
   "bin": "mqa-detector.exe",
