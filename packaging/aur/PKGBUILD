@@ -1,8 +1,7 @@
 # Maintainer: androxylo <noreply@users.noreply.github.com>
-# Update pkgver and sha256sums_* from release SHA256SUMS, then run:
-#   makepkg --printsrcinfo > .SRCINFO
+# Generated from release SHA256SUMS by .github/workflows/release.yml (publish-aur).
 pkgname=mqa-detector-bin
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc="Read-only FLAC library auditor (fake hi-res, lossy origin, MQA, bitstreams, DR, defects) with MCP server"
 arch=('x86_64' 'aarch64')
@@ -12,10 +11,9 @@ provides=('mqa-detector')
 conflicts=('mqa-detector')
 options=('!strip' '!debug')
 source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/mqa-detector-v$pkgver-linux-x64.tar.gz")
-sha256sums_x86_64=('51d7bf0d21bb7f56218c4229fb41db2813e13e557df199c3cf0d669cc1d4f461')
-# Populate after v0.1.5+ ships linux-arm64:
 source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/mqa-detector-v$pkgver-linux-arm64.tar.gz")
-sha256sums_aarch64=('SKIP')
+sha256sums_x86_64=('995df9d8a482b1d3028194af455b4c67178f224859fad30da3397258bc895ec2')
+sha256sums_aarch64=('927b74e8d8f2d15c3eea389c488f2ea7d60f4c9f430ba7174b2f32902757a8c6')
 
 package() {
   install -Dm755 mqa-detector "$pkgdir/usr/bin/mqa-detector"

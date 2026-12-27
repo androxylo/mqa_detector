@@ -114,6 +114,13 @@ jobs:
           print(f"Validated version={ver}, tag={tag}, prerelease={bool(pre_suffix)}")
           PY
 
+      - name: Check MCP server.json version sync
+        env:
+          REL_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          v=$(jq -r .version packaging/mcp/server.json)
+          [ "$v" = "$REL_VER" ] || echo "::warning file=packaging/mcp/server.json::server.json version $v != $REL_VER (rewritten at publish time)"
+
       - name: Run release workspace tests
         run: cargo test --release --workspace --locked
 
@@ -877,7 +884,8 @@ jobs:
           mqa-detector-mcp
           mqa-detector
 
-  # Automated Scoop bucket + winget PR updates after first manual submission and setup.
+  # Automated winget PR updates after the first manual submission merges.
+  # Scoop is updated independently by Excavator in androxylo/scoop-bucket.
   publish-packages:
     needs: [test, publish-release]
     if: >-
@@ -892,38 +900,7 @@ jobs:
       contents: read
     env:
       VER: ${{ needs.test.outputs.version }}
-      TAG: ${{ needs.test.outputs.tag }}
     steps:
-      - name: Download SHA256SUMS
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download "$TAG" --repo "${{ github.repository }}" --pattern SHA256SUMS --dir .
-      - name: Extract win-x64 hash
-        id: h
-        run: |
-          zip_hash=$(awk -v f="mqa-detector-v${VER}-win-x64.zip" '$2==f{print $1}' SHA256SUMS)
-          [ -n "$zip_hash" ] || { echo "hash missing"; exit 1; }
-          echo "zip=$zip_hash" >> "$GITHUB_OUTPUT"
-      - name: Update Scoop bucket
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: androxylo/scoop-bucket
-          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
-          path: bucket
-      - name: Commit Scoop manifest
-        env:
-          ZIP_HASH: ${{ steps.h.outputs.zip }}
-        run: |
-          f=bucket/bucket/mqa-detector.json
-          jq --indent 4 --arg v "$VER" --arg h "$ZIP_HASH" '
-            .version = $v
-            | .architecture."64bit".url = "https://github.com/androxylo/mqa_detector/releases/download/v\($v)/mqa-detector-v\($v)-win-x64.zip"
-            | .architecture."64bit".hash = $h' "$f" | awk '{printf "%s\r\n", $0}' > "$f.tmp"
-          mv "$f.tmp" "$f"
-          cd bucket
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git diff --quiet || { git commit -am "mqa-detector: Update to version $VER"; git push; }
       - name: Install komac (pinned)
         run: cargo install komac --version 2.17.2 --locked
       - name: Submit winget update PR
@@ -933,3 +910,101 @@ jobs:
           komac update androxylo.MQADetector --version "$VER" \
             --urls "https://github.com/androxylo/mqa_detector/releases/download/v${VER}/mqa-detector-v${VER}-win-x64.zip" \
             --submit
+
+  publish-homebrew:
+    needs: [test, publish-release]
+    if: >-
+      ${{ vars.ENABLE_HOMEBREW_PUBLISH == 'true'
+          && needs.publish-release.result == 'success'
+          && needs.test.outputs.prerelease != 'true'
+          && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: packaging
+    permissions:
+      contents: read
+    env:
+      VER: ${{ needs.test.outputs.version }}
+      TAG: ${{ needs.test.outputs.tag }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Download SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "$TAG" --repo "$REPO" --pattern SHA256SUMS --dir .
+      - name: Check out the tap
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: androxylo/homebrew-tap
+          token: ${{ secrets.PACKAGING_REPOS_TOKEN }}
+          path: tap
+      - name: Bump formula and push
+        run: |
+          set -euo pipefail
+          python3 tap/.github/scripts/bump_formula.py tap/Formula/mqa-detector.rb SHA256SUMS "$VER"
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || { git commit -am "mqa-detector ${VER}"; git push; }
+
+  publish-aur:
+    needs: [test, publish-release]
+    if: >-
+      ${{ vars.ENABLE_AUR_PUBLISH == 'true'
+          && needs.publish-release.result == 'success'
+          && needs.test.outputs.prerelease != 'true'
+          && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: packaging
+    permissions:
+      contents: read
+    env:
+      VER: ${{ needs.test.outputs.version }}
+      TAG: ${{ needs.test.outputs.tag }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout (PKGBUILD template)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Render PKGBUILD from SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$REPO" --pattern SHA256SUMS --dir .
+          x64=$(awk -v f="mqa-detector-v${VER}-linux-x64.tar.gz" '$2==f{print $1}' SHA256SUMS)
+          arm=$(awk -v f="mqa-detector-v${VER}-linux-arm64.tar.gz" '$2==f{print $1}' SHA256SUMS)
+          [ -n "$x64" ] && [ -n "$arm" ] || { echo "hash missing"; exit 1; }
+          mkdir -p aur-out
+          sed -E \
+            -e "s/^pkgver=.*/pkgver=${VER}/" \
+            -e "s/^pkgrel=.*/pkgrel=1/" \
+            -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('${x64}')/" \
+            -e "s/^sha256sums_aarch64=.*/sha256sums_aarch64=('${arm}')/" \
+            packaging/aur/PKGBUILD > aur-out/PKGBUILD
+          cat aur-out/PKGBUILD
+      - name: Publish to AUR
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
+        with:
+          pkgname: mqa-detector-bin
+          pkgbuild: ./aur-out/PKGBUILD
+          commit_username: androxylo
+          commit_email: noreply@users.noreply.github.com
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: "Update to ${{ needs.test.outputs.version }}"
+          test: true
+
+  publish-mcp-registry:
+    needs: [test, publish-crates]
+    if: >-
+      ${{ vars.ENABLE_MCP_PUBLISH == 'true'
+          && needs.publish-crates.result == 'success'
+          && needs.test.outputs.prerelease != 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/mcp-registry.yml
+    with:
+      version: ${{ needs.test.outputs.version }}

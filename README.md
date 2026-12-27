@@ -190,6 +190,19 @@ During `initialize`, the server returns plain-English `instructions` expanding a
 
 Support forum: [diyAudio — author's support thread (shared with roomfir)](https://www.diyaudio.com/community/threads/roomfir-open-source-crossover-and-convolution-filter-mcp-ai-companion.446986/)
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (onboarding in progress; releases before onboarding completes remain unsigned).
+
+| Role | Maintainer |
+|---|---|
+| Author / Committer | `androxylo` |
+| Reviewer | `androxylo` |
+| Approver | `androxylo` |
+
+- **Build & approval:** Release binaries are built exclusively by GitHub Actions on GitHub-hosted runners from public git tags; each signing request is manually approved by the approver.
+- **Privacy:** `mqa-detector` is strictly read-only and offline; it sends no telemetry or network requests. See [SECURITY.md](SECURITY.md#code-signing-policy).
+
 ## Trademarks
 
 MQA, AccurateRip, HDCD, DTS, Dolby, Apple, macOS, Microsoft, and Windows are trademarks or registered trademarks of their respective owners. They are used here only to describe format detection or platform compatibility. This project is independent and is not affiliated with, sponsored by, or endorsed by any of these owners.

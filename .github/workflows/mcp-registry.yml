@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Publish to MCP Registry
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Crate version already on crates.io (X.Y.Z)'
+        required: true
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VER: ${{ inputs.version }}
+      CRATE: mqa-detector
+      SERVER_NAME: io.github.androxylo/mqa-detector
+      MCP_PUBLISHER_VERSION: v1.8.45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl -fsSL --max-time 60 -o "$archive" "$base_url/$archive"
+          curl -fsSL --max-time 60 -o "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+      - name: Render server.json for this version
+        run: |
+          set -euo pipefail
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $VER"; exit 1; }
+          jq --arg v "$VER" '
+            .version = $v
+            | .packages |= map(
+                if .registryType == "cargo" then .version = $v
+                elif .registryType == "oci" then .identifier |= sub(":[^:/]+$"; ":" + $v)
+                else . end)' packaging/mcp/server.json > server.json
+          cat server.json
+      - name: Wait for the crates.io README with the mcp-name token
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          ua="androxylo-release-ci (+https://github.com/${GITHUB_REPOSITORY})"
+          while :; do
+            url=$(curl -fsS --max-time 20 -A "$ua" -H 'Accept: application/json' \
+                  "https://crates.io/api/v1/crates/${CRATE}/${VER}/readme" | jq -r '.url // empty' || true)
+            if [ -n "$url" ] && curl -fsS --max-time 20 -A "$ua" "$url" | grep -q "mcp-name: ${SERVER_NAME}"; then
+              echo "README OK: $url"; break
+            fi
+            echo "waiting for crates.io ${CRATE} ${VER} README..."; sleep 20
+          done
+      - name: Log in (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+      - name: Validate
+        run: ./mcp-publisher validate server.json
+      - name: Publish
+        run: ./mcp-publisher publish server.json
