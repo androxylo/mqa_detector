@@ -8,11 +8,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Read-only FLAC library scanner: detects MQA encoding and surround bitstreams, measures dynamic range and defects, ranks quality, exposes results over MCP"
 readme = "README.md"
-keywords = ["flac", "lossless", "audio-quality", "dynamic-range", "scanner"]
+keywords = ["flac", "mqa", "audio-quality", "mcp-server", "lossless"]
 categories = ["multimedia::audio", "command-line-utilities"]
 rust-version.workspace = true
 include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE", "/THIRD-PARTY-LICENSES.txt"]

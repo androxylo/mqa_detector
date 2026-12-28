@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # nfpm packaging config for .deb and .rpm archives built from static musl binaries.
 # Usage:
-#   VERSION=0.1.4 NFPM_ARCH=amd64 nfpm pkg -f packaging/nfpm.yaml -p deb -t dist/
-#   VERSION=0.1.4 NFPM_ARCH=arm64 nfpm pkg -f packaging/nfpm.yaml -p rpm -t dist/
+#   VERSION=0.1.6 NFPM_ARCH=amd64 nfpm pkg -f packaging/nfpm.yaml -p deb -t dist/
+#   VERSION=0.1.6 NFPM_ARCH=arm64 nfpm pkg -f packaging/nfpm.yaml -p rpm -t dist/
 name: mqa-detector
 arch: ${NFPM_ARCH}
 platform: linux

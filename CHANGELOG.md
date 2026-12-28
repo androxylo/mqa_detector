@@ -4,6 +4,18 @@ All notable changes to this project are documented here (Keep a Changelog format
 
 ## [Unreleased]
 
+### Added
+- Per-user checksum-verified installer one-liners (`scripts/install.ps1` for Windows x64/ARM64, `install.sh` for macOS/Linux) attached to releases and verified in CI.
+- Linux `.deb` and `.rpm` release packages (`amd64` + `arm64`) built from verified static `musl` archives via `nfpm`.
+- Automated multi-arch GHCR container publishing (`ghcr.io/androxylo/mqa-detector`, `linux/amd64` + `linux/arm64`, provenance + SBOM + attestation, gated by `ENABLE_DOCKER_PUBLISH`).
+- Nix CI workflow (`.github/workflows/nix.yml`) plus `checks` and `overlays.default` outputs in `flake.nix`.
+
+### Changed
+- Bare invocation (`mqa-detector` with no arguments) now prints help and exits `0` instead of exit `2`.
+- Removed stale `[workspace.package] homepage` in `Cargo.toml` (defaults cleanly to `repository` without Cargo warnings) and updated crates.io keywords (`flac`, `mqa`, `audio-quality`, `mcp-server`, `lossless`).
+- Fixed `Dockerfile.release` `data-init` stage to `FROM --platform=$BUILDPLATFORM alpine:3.21` (avoids QEMU emulation on `arm64`) and added `.dockerignore`.
+- Expanded `README.md` with one-liner install commands, Docker usage, other installers, and per-client absolute-path MCP snippets.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added

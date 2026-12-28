@@ -246,6 +246,10 @@ jobs:
           Set-Content -LiteralPath "$latestZipPath.sha256" -Value "$hash  $latestZipName" -Encoding ASCII
           Remove-Item -Recurse -Force "dist\stage"
 
+      - name: Stage install.ps1 asset
+        shell: pwsh
+        run: Copy-Item -Force scripts\install.ps1 dist\install.ps1
+
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -495,6 +499,13 @@ jobs:
           printf '%s  %s\n' "$hash" "mqa-detector-${tag}-x86_64-unknown-linux-musl.tar.gz" > "dist/mqa-detector-${tag}-x86_64-unknown-linux-musl.tar.gz.sha256"
           rm -rf "$stage"
 
+      - name: Lint and stage install.sh asset
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          shellcheck -s sh install.sh
+          cp install.sh dist/install.sh
+
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -657,8 +668,68 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  package-linux:
+    name: Build .deb/.rpm (nfpm)
+    needs: [test, build-linux, build-linux-arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      NFPM_VERSION: '2.49.2'
+      VER: ${{ needs.test.outputs.version }}
+      TAG: ${{ needs.test.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download Linux release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mqa-detector-dist-linux-*
+          merge-multiple: true
+          path: dist-in
+
+      - name: Install nfpm (checksum-verified)
+        run: |
+          set -euo pipefail
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          curl -fsSL --max-time 60 -o nfpm.deb "$base/nfpm_${NFPM_VERSION}_amd64.deb"
+          curl -fsSL --max-time 60 -o nfpm-checksums.txt "$base/checksums.txt"
+          want=$(awk -v f="nfpm_${NFPM_VERSION}_amd64.deb" '$2==f{print $1}' nfpm-checksums.txt)
+          echo "${want}  nfpm.deb" | sha256sum -c -
+          sudo dpkg -i nfpm.deb
+          nfpm --version
+
+      - name: Build packages
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for pair in "amd64 x86_64-unknown-linux-musl" "arm64 aarch64-unknown-linux-musl"; do
+            set -- $pair
+            rm -rf dist/stage && mkdir -p dist/stage
+            tar -xzf "dist-in/mqa-detector-${TAG}-$2.tar.gz" -C dist/stage
+            for fmt in deb rpm; do
+              VERSION="$VER" NFPM_ARCH="$1" nfpm pkg -f packaging/nfpm.yaml -p "$fmt" -t out/
+            done
+          done
+          cd out
+          for f in *.deb *.rpm; do sha256sum "$f" > "$f.sha256"; done
+          ls -l
+          sudo dpkg -i mqa-detector_*_amd64.deb && mqa-detector --version
+
+      - name: Upload packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mqa-detector-dist-pkgs
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
   publish-release:
-    needs: [test, build-windows, build-windows-arm64, build-macos, build-linux, build-linux-arm64]
+    needs: [test, build-windows, build-windows-arm64, build-macos, build-linux, build-linux-arm64, package-linux]
     if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -696,12 +767,19 @@ jobs:
             "mqa-detector-linux-arm64.tar.gz"
             "mqa-detector-${tag}-aarch64-unknown-linux-musl.tar.gz"
           )
+          shopt -s nullglob
+          pkgs=( *.deb *.rpm )
+          shopt -u nullglob
+          [ "${#pkgs[@]}" -eq 4 ] || { echo "expected 4 linux packages, got ${#pkgs[@]}"; exit 1; }
+          archives+=( "${pkgs[@]}" )
           for f in "${archives[@]}"; do
             test -f "$f"
             test -f "${f}.sha256"
             sha256sum -c "${f}.sha256"
           done
-          LC_ALL=C sha256sum "${archives[@]}" | sort -k2 > SHA256SUMS
+          test -f install.ps1
+          test -f install.sh
+          LC_ALL=C sha256sum "${archives[@]}" install.ps1 install.sh | sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Attest build provenance
@@ -721,6 +799,10 @@ jobs:
             dist/mqa-detector-${{ needs.test.outputs.tag }}-linux-arm64.tar.gz
             dist/mqa-detector-linux-arm64.tar.gz
             dist/mqa-detector-${{ needs.test.outputs.tag }}-aarch64-unknown-linux-musl.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/install.ps1
+            dist/install.sh
 
       - name: Create or update GitHub Release
         env:
@@ -776,8 +858,13 @@ jobs:
             "dist/${arm_latest}.sha256"
             "dist/${arm_triple}"
             "dist/${arm_triple}.sha256"
+            "dist/install.ps1"
+            "dist/install.sh"
             "dist/SHA256SUMS"
           )
+          for p in dist/*.deb dist/*.rpm; do
+            assets+=( "$p" "$p.sha256" )
+          done
 
           cat > dist/RELEASE_NOTES.md <<EOF
           ## mqa-detector ${tag}
@@ -785,11 +872,14 @@ jobs:
           ### Which file?
           | Platform | Download | Notes |
           |---|---|---|
+          | **Windows one-liner** | \`irm https://github.com/${REPO}/releases/download/${tag}/install.ps1 \| iex\` | Per-user install to \`%LOCALAPPDATA%\\Programs\\mqa-detector\`, SHA-256 verified, no admin. |
+          | **macOS / Linux one-liner** | \`curl -fsSL https://github.com/${REPO}/releases/download/${tag}/install.sh \| sh\` | Per-user install to \`~/.local/bin\`, SHA-256 verified, no sudo. |
           | **Windows x64** | [${win_zip}](https://github.com/${REPO}/releases/download/${tag}/${win_zip}) | Unzip and run \`mqa-detector.exe\`. Static CRT (\`+crt-static\`): no VC++ Redistributable or Rust required. |
           | **Windows ARM64** | [${win_arm_zip}](https://github.com/${REPO}/releases/download/${tag}/${win_arm_zip}) | Native ARM64 static CRT binary. Triple copy: \`${win_arm_triple}\`. |
           | **macOS (Apple Silicon + Intel)** | [${mac_tar}](https://github.com/${REPO}/releases/download/${tag}/${mac_tar}) | Universal2 binary (\`arm64\` + \`x86_64\`). Unsigned: if Gatekeeper blocks it, run \`xattr -d com.apple.quarantine ./mqa-detector\`. |
           | **Linux x64** | [${lin_tar}](https://github.com/${REPO}/releases/download/${tag}/${lin_tar}) | Static \`musl\` binary (no glibc version requirement). Triple copy: \`${lin_triple}\`. |
           | **Linux arm64** | [${arm_tar}](https://github.com/${REPO}/releases/download/${tag}/${arm_tar}) | Static \`musl\` binary for ARM64 NAS / Raspberry Pi / servers. Triple copy: \`${arm_triple}\`. |
+          | **Debian / Ubuntu / Fedora** | \`.deb\` and \`.rpm\` packages attached (\`amd64\` + \`arm64\`) | Built from the verified static \`musl\` binaries via \`nfpm\`. |
 
           Version-less copies (\`${win_latest}\`, \`${mac_latest}\`, \`${lin_latest}\`, \`${arm_latest}\`) are identical bytes for stable \`releases/latest/download/\` links. Windows binaries are unsigned (SmartScreen may show "Windows protected your PC" — click **More info → Run anyway**). All archives include \`SHA256SUMS\` and GitHub Build Provenance attestations.
 
@@ -1008,3 +1098,107 @@ jobs:
     uses: ./.github/workflows/mcp-registry.yml
     with:
       version: ${{ needs.test.outputs.version }}
+
+  verify-install-script:
+    needs: publish-release
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - name: Run the README one-liner pinned to this tag
+        shell: ${{ matrix.shell }}
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $u = "https://github.com/${{ github.repository }}/releases/download/$env:TAG/install.ps1"
+          & ([scriptblock]::Create((Invoke-RestMethod -TimeoutSec 60 $u))) -Version $env:TAG
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed: $LASTEXITCODE" }
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\mqa-detector\mqa-detector.exe'
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "mqa-detector --version failed: $LASTEXITCODE" }
+          & ([scriptblock]::Create((Invoke-RestMethod -TimeoutSec 60 $u))) -Uninstall
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall failed: $LASTEXITCODE" }
+
+  publish-docker:
+    needs: [test, publish-release]
+    if: >-
+      ${{ vars.ENABLE_DOCKER_PUBLISH == 'true'
+          && needs.publish-release.result == 'success'
+          && needs.test.outputs.prerelease != 'true'
+          && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.test.outputs.tag }}
+      REPO: ${{ github.repository }}
+      IMAGE: ghcr.io/androxylo/mqa-detector
+    steps:
+      - name: Checkout (Dockerfile.release)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Download and verify released musl archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$REPO" --dir rel \
+            --pattern SHA256SUMS \
+            --pattern "mqa-detector-${TAG}-x86_64-unknown-linux-musl.tar.gz" \
+            --pattern "mqa-detector-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+          (cd rel && sha256sum -c --ignore-missing SHA256SUMS)
+          mkdir -p dist/amd64 dist/arm64
+          tar -xzf "rel/mqa-detector-${TAG}-x86_64-unknown-linux-musl.tar.gz" -C dist/amd64 mqa-detector THIRD-PARTY-LICENSES.txt
+          tar -xzf "rel/mqa-detector-${TAG}-aarch64-unknown-linux-musl.tar.gz" -C dist/arm64 mqa-detector
+          mv dist/amd64/THIRD-PARTY-LICENSES.txt ./THIRD-PARTY-LICENSES.txt
+          file dist/*/mqa-detector
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.licenses=GPL-3.0-or-later
+            org.opencontainers.image.title=mqa-detector
+            io.modelcontextprotocol.server.name=io.github.androxylo/mqa-detector
+      - name: Build and push (linux/amd64, linux/arm64)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: mode=max
+          sbom: true
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

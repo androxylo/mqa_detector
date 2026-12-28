@@ -559,6 +559,13 @@ fn write_stdout_ln(s: &str) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // Bare `mqa-detector` (also what winget validation runs): print help and exit 0 instead of clap's exit 2.
+    if std::env::args_os().len() == 1 {
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        let _ = cmd.print_help();
+        println!();
+        return ExitCode::SUCCESS;
+    }
     let cli = Cli::parse();
     let db_override = cli.db.as_deref();
     let db_path = cli.db.clone().unwrap_or_else(Database::default_db_path);

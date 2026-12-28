@@ -41,15 +41,56 @@ When detector code changes, `code_checksum` changes automatically on rebuild:
 
 | Platform / channel | Command / link | Status |
 |---|---|---|
-| **Windows x64** | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | Available |
+| **Windows one-liner (per-user, no admin)** | `irm https://github.com/androxylo/mqa_detector/releases/latest/download/install.ps1 \| iex` | Available |
+| **macOS / Linux one-liner (per-user, no sudo)** | `curl -fsSL https://github.com/androxylo/mqa_detector/releases/latest/download/install.sh \| sh` | Available |
+| **Homebrew tap (macOS / Linux)** | `brew install androxylo/tap/mqa-detector` | Available |
+| **Scoop (Windows x64 / ARM64)** | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`; `scoop install androxylo/mqa-detector` | Available |
+| **Windows x64 / ARM64 zip** | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) · [mqa-detector-win-arm64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-arm64.zip) | Available |
 | **macOS (Apple Silicon + Intel)** | [mqa-detector-macos-universal.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-macos-universal.tar.gz) | Available |
-| **Linux x64 (static musl)** | [mqa-detector-linux-x64.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-linux-x64.tar.gz) | Available |
+| **Linux x64 / arm64 (static musl)** | [mqa-detector-linux-x64.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-linux-x64.tar.gz) · [mqa-detector-linux-arm64.tar.gz](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-linux-arm64.tar.gz) · `.deb` / `.rpm` on Releases | Available |
+| **Docker (GHCR multi-arch)** | `docker pull ghcr.io/androxylo/mqa-detector:latest` | Available |
 | **cargo-binstall** | `cargo binstall mqa-detector` | Available |
 | **Build from source** | `cargo install mqa-detector --locked` (Rust 1.88+ and a C compiler) | Available |
-| **mise** | `mise use -g ubi:androxylo/mqa_detector` | Available |
 | **winget** | `winget install --id androxylo.MQADetector -e` | Coming soon |
-| **Scoop** | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`; `scoop install androxylo/mqa-detector` | Available |
-| **Homebrew tap** | `brew install androxylo/tap/mqa-detector` | Coming soon |
+
+> **What the one-liners run.** `install.ps1` and `install.sh` are attached to each GitHub Release by CI, listed in `SHA256SUMS`, and covered by GitHub build-provenance attestations. They verify the archive's SHA-256 before extracting, install per-user without admin/sudo, and are safe to re-run for updates. Because `SHA256SUMS` comes from the same release, it proves integrity; for authenticity, verify with `gh attestation verify install.ps1 -R androxylo/mqa_detector` (or `install.sh`) before running.
+
+### Other installers
+
+```bash
+# cargo-binstall (prebuilt from GitHub Releases)
+cargo binstall mqa-detector
+
+# mise
+mise use -g github:androxylo/mqa_detector
+mise use -g cargo:mqa-detector
+
+# ubi
+ubi --project androxylo/mqa_detector --exe mqa-detector --in ~/.local/bin
+
+# eget
+eget androxylo/mqa_detector --asset unknown-linux-musl.tar.gz --to ~/.local/bin
+eget androxylo/mqa_detector --asset macos-universal.tar.gz --to ~/.local/bin
+
+# Nix flakes
+nix run github:androxylo/mqa_detector -- --version
+nix profile install github:androxylo/mqa_detector
+```
+
+### Docker (GHCR, `linux/amd64` + `linux/arm64`)
+
+```bash
+# 1) Scan: mount music read-only, keep the SQLite database in a named volume (/data/mqa_detector/library.db)
+docker run --rm -v /path/to/music:/music:ro -v mqa-data:/data ghcr.io/androxylo/mqa-detector scan /music
+
+# 2) Query
+docker run --rm -v mqa-data:/data:ro ghcr.io/androxylo/mqa-detector stats
+
+# 3) MCP over stdio: -i is required (keep stdin open); do NOT pass -t (a TTY corrupts JSON-RPC)
+docker run -i --rm -v mqa-data:/data:ro ghcr.io/androxylo/mqa-detector mcp
+```
+
+The container runs as UID `65532` (with `/data` owned by `65532:65532`). If using a host bind mount instead of a named volume, make sure the host folder is writable by UID `65532` for `scan`; read-only commands (`stats`, `mcp`) work with `:ro`.
 
 ### Windows & macOS warnings (unsigned)
 
@@ -153,10 +194,36 @@ mcp-name: io.github.androxylo/mqa-detector
 
 Always use the **full absolute path** to both the executable and `--db` (GUI clients such as Claude Desktop do not inherit your shell `PATH`). Run `mqa-detector mcp config --client claude-desktop` to print the exact snippet, or `mqa-detector mcp install --client claude-desktop` to register automatically (atomic write + `.bak`).
 
+| Install method | Binary path |
+|---|---|
+| Windows `install.ps1` | `%LOCALAPPDATA%\Programs\mqa-detector\mqa-detector.exe` |
+| Homebrew (Apple Silicon / Intel / Linux) | `/opt/homebrew/bin/mqa-detector` · `/usr/local/bin/mqa-detector` · `/home/linuxbrew/.linuxbrew/bin/mqa-detector` |
+| `.deb` / `.rpm` / AUR | `/usr/bin/mqa-detector` |
+| `install.sh` | `~/.local/bin/mqa-detector` |
+| `cargo` / `binstall` | `~/.cargo/bin/mqa-detector` |
+
 Claude Code:
 
 ```sh
-claude mcp add mqa-detector -- "/full/path/to/mqa-detector" mcp --db "/full/path/to/library.db"
+claude mcp add --scope user mqa-detector -- "/opt/homebrew/bin/mqa-detector" mcp --db "$HOME/.local/share/mqa_detector/library.db"
+```
+
+Claude Desktop / Cursor (`~/.cursor/mcp.json`):
+
+```json
+{ "mcpServers": { "mqa-detector": { "command": "/opt/homebrew/bin/mqa-detector", "args": ["mcp", "--db", "/Users/you/.local/share/mqa_detector/library.db"] } } }
+```
+
+VS Code (`.vscode/mcp.json`):
+
+```json
+{ "servers": { "mqa-detector": { "type": "stdio", "command": "/opt/homebrew/bin/mqa-detector", "args": ["mcp", "--db", "/Users/you/.local/share/mqa_detector/library.db"] } } }
+```
+
+Docker MCP client entry (no `-t` flag):
+
+```json
+{ "mcpServers": { "mqa-detector": { "command": "/usr/local/bin/docker", "args": ["run", "-i", "--rm", "-v", "mqa-data:/data:ro", "ghcr.io/androxylo/mqa-detector:latest", "mcp"] } } }
 ```
 
 `mcpServers` clients (Claude Desktop, Cursor, ...):

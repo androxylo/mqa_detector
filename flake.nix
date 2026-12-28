@@ -31,5 +31,7 @@
             };
           };
         });
+      checks = forAllSystems (pkgs: { default = self.packages.${pkgs.system}.default; });
+      overlays.default = final: prev: { mqa-detector = self.packages.${prev.system}.default; };
     };
 }

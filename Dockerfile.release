@@ -12,7 +12,7 @@
 #   docker run --rm -v /path/to/music:/music:ro -v mqa-data:/data ghcr.io/androxylo/mqa-detector scan /music
 #   docker run -i  --rm -v mqa-data:/data:ro ghcr.io/androxylo/mqa-detector mcp
 
-FROM alpine:3.21 AS data-init
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS data-init
 RUN mkdir -p /data && chown 65532:65532 /data
 
 FROM scratch
