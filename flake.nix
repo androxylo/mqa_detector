@@ -21,7 +21,11 @@
             version = cargoToml.workspace.package.version;
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [ "--bin" "mqa-detector" ];
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
+            buildNoDefaultFeatures = true;
+            buildFeatures = [ "system-sqlite" ];
+            cargoBuildFlags = [ "-p" "mqa-detector" "--bin" "mqa-detector" ];
             doCheck = false;
             meta = with pkgs.lib; {
               description = "Read-only FLAC library auditor (fake hi-res, lossy origin, MQA, bitstreams, DR, defects) + MCP server";

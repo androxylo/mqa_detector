@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Publish Docker Image (GHCR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version already published on GitHub Releases (X.Y.Z, without v)'
+        required: true
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VER: ${{ inputs.version }}
+      REPO: ${{ github.repository }}
+      IMAGE: ghcr.io/androxylo/mqa-detector
+    steps:
+      - name: Checkout (Dockerfile.release)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download and verify released musl archives
+        id: dl
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $VER"; exit 1; }
+          echo "minor=${VER%.*}" >> "$GITHUB_OUTPUT"
+          TAG="v${VER}"
+          gh release download "$TAG" --repo "$REPO" --dir rel \
+            --pattern SHA256SUMS \
+            --pattern "mqa-detector-${TAG}-x86_64-unknown-linux-musl.tar.gz" \
+            --pattern "mqa-detector-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+          (cd rel && sha256sum -c --ignore-missing SHA256SUMS)
+          mkdir -p dist/amd64 dist/arm64
+          # Extract full archives so both `mqa-detector` and `./mqa-detector` member paths work.
+          tar -xzf "rel/mqa-detector-${TAG}-x86_64-unknown-linux-musl.tar.gz" -C dist/amd64
+          tar -xzf "rel/mqa-detector-${TAG}-aarch64-unknown-linux-musl.tar.gz" -C dist/arm64
+          test -f dist/amd64/mqa-detector
+          test -f dist/arm64/mqa-detector
+          test -f dist/amd64/THIRD-PARTY-LICENSES.txt
+          cp dist/amd64/THIRD-PARTY-LICENSES.txt ./THIRD-PARTY-LICENSES.txt
+          file dist/amd64/mqa-detector dist/arm64/mqa-detector
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=${{ inputs.version }}
+            type=raw,value=${{ steps.dl.outputs.minor }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.licenses=GPL-3.0-or-later
+            org.opencontainers.image.title=mqa-detector
+            io.modelcontextprotocol.server.name=io.github.androxylo/mqa-detector
+
+      - name: Build and push (linux/amd64, linux/arm64)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
