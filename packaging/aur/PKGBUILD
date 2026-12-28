@@ -1,7 +1,7 @@
 # Maintainer: androxylo <noreply@users.noreply.github.com>
 # Generated from release SHA256SUMS by .github/workflows/release.yml (publish-aur).
 pkgname=mqa-detector-bin
-pkgver=0.1.6
+pkgver=0.1.7
 pkgrel=1
 pkgdesc="Read-only FLAC library auditor (fake hi-res, lossy origin, MQA, bitstreams, DR, defects) with MCP server"
 arch=('x86_64' 'aarch64')

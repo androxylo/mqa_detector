@@ -1106,23 +1106,34 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    strategy:
-      matrix:
-        shell: [powershell, pwsh]
     steps:
-      - name: Run the README one-liner pinned to this tag
-        shell: ${{ matrix.shell }}
+      - name: Run the README one-liner in Windows PowerShell 5.1
+        shell: powershell
         env:
           TAG: ${{ github.ref_name }}
         run: |
           $u = "https://github.com/${{ github.repository }}/releases/download/$env:TAG/install.ps1"
           & ([scriptblock]::Create((Invoke-RestMethod -TimeoutSec 60 $u))) -Version $env:TAG
-          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed: $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed (powershell): $LASTEXITCODE" }
           $exe = Join-Path $env:LOCALAPPDATA 'Programs\mqa-detector\mqa-detector.exe'
           & $exe --version
-          if ($LASTEXITCODE -ne 0) { throw "mqa-detector --version failed: $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "mqa-detector --version failed (powershell): $LASTEXITCODE" }
           & ([scriptblock]::Create((Invoke-RestMethod -TimeoutSec 60 $u))) -Uninstall
-          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall failed: $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall failed (powershell): $LASTEXITCODE" }
+
+      - name: Run the README one-liner in PowerShell 7 (pwsh)
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $u = "https://github.com/${{ github.repository }}/releases/download/$env:TAG/install.ps1"
+          & ([scriptblock]::Create((Invoke-RestMethod -TimeoutSec 60 $u))) -Version $env:TAG
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed (pwsh): $LASTEXITCODE" }
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\mqa-detector\mqa-detector.exe'
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "mqa-detector --version failed (pwsh): $LASTEXITCODE" }
+          & ([scriptblock]::Create((Invoke-RestMethod -TimeoutSec 60 $u))) -Uninstall
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall failed (pwsh): $LASTEXITCODE" }
 
   publish-docker:
     needs: [test, publish-release]
