@@ -4,6 +4,8 @@ All notable changes to this project are documented here (Keep a Changelog format
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-28
+
 ### Added
 - Per-user checksum-verified installer one-liners (`scripts/install.ps1` for Windows x64/ARM64, `install.sh` for macOS/Linux) attached to releases and verified in CI.
 - Linux `.deb` and `.rpm` release packages (`amd64` + `arm64`) built from verified static `musl` archives via `nfpm`.
