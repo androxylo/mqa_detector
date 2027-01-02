@@ -51,7 +51,7 @@ When detector code changes, `code_checksum` changes automatically on rebuild:
 | **Docker (GHCR multi-arch)** | `docker pull ghcr.io/androxylo/mqa-detector:latest` | Available |
 | **cargo-binstall** | `cargo binstall mqa-detector` | Available |
 | **Build from source** | `cargo install mqa-detector --locked` (Rust 1.88+ and a C compiler) | Available |
-| **winget** | `winget install --id androxylo.MQADetector -e` | Coming soon |
+| **winget** | `winget install --id androxylo.MQADetector -e` | Available |
 
 > **What the one-liners run.** `install.ps1` and `install.sh` are attached to each GitHub Release by CI, listed in `SHA256SUMS`, and covered by GitHub build-provenance attestations. They verify the archive's SHA-256 before extracting, install per-user without admin/sudo, and are safe to re-run for updates. Because `SHA256SUMS` comes from the same release, it proves integrity; for authenticity, verify with `gh attestation verify install.ps1 -R androxylo/mqa_detector` (or `install.sh`) before running.
 

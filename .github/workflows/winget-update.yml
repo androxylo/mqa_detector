@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Manual catch-up workflow to submit a winget-pkgs update PR for an already-released version.
+# Requires WINGET_PAT in the `packaging` environment (allow branch `main` if dispatching from main).
+name: winget update (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without v (must already be released on GitHub Releases, e.g. 0.1.7)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  komac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: packaging
+    steps:
+      - name: Install komac (pinned)
+        run: cargo install komac --version 2.17.2 --locked
+
+      - name: Submit winget update PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_PAT }}
+          VER: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $VER"; exit 1; }
+          komac update androxylo.MQADetector --version "$VER" \
+            --urls "https://github.com/androxylo/mqa_detector/releases/download/v${VER}/mqa-detector-v${VER}-win-x64.zip" \
+            --submit
